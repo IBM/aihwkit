@@ -9,7 +9,7 @@
 """Phenomenological noise models for ReRAM devices for inference."""
 
 from copy import deepcopy
-from typing import List, Optional, Dict
+from typing import List, Optional, Dict, Tuple
 
 from torch import randn_like, Tensor
 from torch.autograd import no_grad
@@ -150,6 +150,64 @@ class ReRamWan2022NoiseModel(BaseNoiseModel):
 
         """
         return g_target
+
+    @no_grad()
+    def apply_programming_noise(self, weights: Tensor) -> Tuple[Tensor, List[Tensor]]:
+        """Apply the expected programming noise to weights.
+
+        As in :meth:`BaseNoiseModel.apply_programming_noise`, but the
+        target weights are appended to the drift parameters (after the
+        target conductances of each slice). The drift step regenerates
+        the deviations from the target conductances and needs the
+        target conversion to map them back to weights, see
+        :meth:`apply_drift_noise`.
+
+        Args:
+            weights: weights tensor
+
+        Returns:
+            weight tensor with programming noise applied, and the list
+            of target conductances (per conductance slice) followed by
+            the target weights.
+        """
+        noisy_weights, drift_noise_parameters = super().apply_programming_noise(weights)
+        return noisy_weights, drift_noise_parameters + [weights.detach().clone()]
+
+    @no_grad()
+    def apply_drift_noise(
+        self, weights: Tensor, drift_noise_parameters: List[Optional[Tensor]], t_inference: float
+    ) -> Tensor:
+        r"""Apply the expected drift noise to weights.
+
+        The noise at ``t_inference`` is generated from the target
+        conductances (the programmed conductances are not used, see
+        :meth:`apply_drift_noise_to_conductance`), so the result is
+        converted back to weights with the conversion of the target
+        weights. Converting back with the conversion of the programmed
+        ``weights`` would scale every tile by
+        :math:`\max|w_\text{prog}| / \max|w_\text{target}|`.
+
+        Args:
+            weights: weights tensor with programming noise applied
+            drift_noise_parameters: as returned by
+                :meth:`apply_programming_noise`
+            t_inference: assumed time of inference (in sec)
+
+        Returns:
+            weight tensor with drift noise applied
+        """
+        n_slices = len(self.g_converter.convert_to_conductances(weights)[0])
+        if len(drift_noise_parameters) != n_slices + 1:
+            # parameters without the target weights (e.g. from older checkpoints)
+            return super().apply_drift_noise(weights, drift_noise_parameters, t_inference)
+
+        target_weights = drift_noise_parameters[-1]
+        _, params = self.g_converter.convert_to_conductances(target_weights)
+        noisy_conductances = [
+            self.apply_drift_noise_to_conductance(g_target, g_target, t_inference)
+            for g_target in drift_noise_parameters[:-1]
+        ]
+        return self.g_converter.convert_back_to_weights(noisy_conductances, params)
 
     @no_grad()
     def apply_drift_noise_to_conductance(
