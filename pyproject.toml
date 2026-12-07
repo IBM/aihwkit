@@ -2,7 +2,7 @@
 requires = [
   "setuptools >= 77.0.0",
   "wheel",
-  "scikit-build >= 0.18.1",
+  "scikit-build >= 0.18.1, < 1",
   "pybind11 >= 3.0.1",
   "ninja",
   "cmake >= 4.2.1",
@@ -15,7 +15,7 @@ name = "aihwkit"
 dynamic = ["version"]
 dependencies = [
   "cmake >= 4.2.1",
-  "scikit-build >= 0.18.1",
+  "scikit-build >= 0.18.1, < 1",
   "scikit-learn",
   "pybind11 >= 3.0.1",
   "torch",
