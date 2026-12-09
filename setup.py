@@ -52,7 +52,7 @@ setup(
     author_email="aihwkit@us.ibm.com",
     license="MIT",
     classifiers=[
-        "Development Status :: 4 - Beta",
+        "Development Status :: 5 - Production/Stable",
         "Environment :: Console",
         "Environment :: GPU :: NVIDIA CUDA",
         "Intended Audience :: Science/Research",
@@ -84,7 +84,7 @@ setup(
     packages=find_packages("src"),
     package_data={"aihwkit": ["VERSION.txt"]},
     install_requires=INSTALL_REQUIRES,
-    python_requires=">=3.7",
+    python_requires=">=3.12",
     zip_safe=False,
     extras_require={
         "visualization": ["matplotlib>=3.0"],
