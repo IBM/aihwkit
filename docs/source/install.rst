@@ -33,21 +33,12 @@ Installing with Conda
 ---------------------
 
 This package can also be installed using the ``Conda`` package for AIHWKIT
-available in Conda-forge. First create and activate an environment with a
-supported Python version (3.12, 3.13 or 3.14)::
+available in Conda-forge. Create and activate an environment with a
+supported Python version (3.12, 3.13 or 3.14), then install the package::
 
     conda create -n aihwkit_env python=3.12   # or python=3.13 / python=3.14
     conda activate aihwkit_env
-
-Then install the package:
-
-* CPU ::
-
-    conda install -c conda-forge aihwkit
-
-* GPU ::
-
-    conda install -c conda-forge aihwkit-gpu
+    conda install -c conda-forge aihwkit      # CPU, or aihwkit-gpu for GPU
 
 Similarly for GPU support, you can also build a ``docker`` container following the `CUDA Dockerfile instructions`_.
 You can then run a GPU enabled docker container using the following command from your project directory ::

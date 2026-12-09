@@ -214,27 +214,14 @@ for the interpreter you just checked.
 There is a conda package for aihwkit available in conda-forge. It can be
 installed in a conda environment on Linux, or on WSL on Windows.
 
-First create and activate an environment with a supported Python version
-(3.12, 3.13 or 3.14):
+Create and activate an environment with a supported Python version
+(3.12, 3.13 or 3.14), then install the package:
 
 ```shell
 conda create -n aihwkit_env python=3.12   # or python=3.13 / python=3.14
 conda activate aihwkit_env
+conda install -c conda-forge aihwkit-gpu  # GPU, or aihwkit for CPU-only
 ```
-
-Then install the package:
-
-* CPU
-
-  ```shell
-  conda install -c conda-forge aihwkit
-  ```
-
-* GPU 
-
-  ```shell
-  conda install -c conda-forge aihwkit-gpu
-  ```
 
 If you encounter any issues during download or want to compile the package
 for your environment, please take a look at the [advanced installation] guide.
