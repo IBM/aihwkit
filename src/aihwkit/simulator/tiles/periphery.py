@@ -893,6 +893,26 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
             return False
         return forward.is_perfect or forward.mv_type in (AnalogMVType.ONE_PASS, AnalogMVType.IDEAL)
 
+    def _is_plain_forward_equivalent(self, x_input: Tensor) -> bool:
+        """Whether the native ``forward`` can replace the clip mask forward.
+
+        The native ``forward`` takes the output shape from the input
+        shape with one axis replaced and uses the input size before
+        validating it. This is only the same as in
+        ``forward_with_output_clip_mask`` for an equal input and output
+        transposition and a valid input size. Otherwise, the clip mask
+        forward is used also if the mask is not needed.
+
+        Args:
+            x_input: input tensor for the analog MVM of the tile.
+
+        Returns:
+            Whether both native forward functions give the same output.
+        """
+        if self.in_trans != self.out_trans or x_input.dim() < 1:
+            return False
+        return x_input.size(0 if self.in_trans else -1) == self.in_size
+
     def post_forward(
         self, x_output: Tensor, dim: int, is_test: bool = False, ctx: Any = None
     ) -> Tensor:
@@ -912,7 +932,9 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
         bound = None
         if self.handle_output_bound:
             bound = self.get_forward_out_bound()  # pylint: disable=assignment-from-none
-        if bound is not None and ctx is not None:
+        # The mask is only used in the backward pass: skipped if the
+        # AnalogFunction knows that autograd does not record one.
+        if bound is not None and ctx is not None and getattr(ctx, "collect_output_mask", True):
             grad_zero_msk = getattr(ctx, "output_clip_mask", None)
             if grad_zero_msk is not None:
                 # ADC clip mask recorded by the native forward
@@ -1101,16 +1123,22 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
         """
         # We use no-grad as we do it explicitly in the optimizer.
         x_input = self.pre_forward(x_input, 0 if self.in_trans else x_input.dim() - 1, is_test, ctx)
-        if (
+        use_clip_mask_forward = (
             ctx is not None
             and self.handle_output_bound
             and self.get_forward_out_bound() is not None
             and self.supports_output_clip_mask()
+        )
+        collect_mask = use_clip_mask_forward and getattr(ctx, "collect_output_mask", True)
+        if use_clip_mask_forward and (
+            collect_mask or not self._is_plain_forward_equivalent(x_input)
         ):
-            # the mask is consumed by post_forward for the output gradient
-            x_output, ctx.output_clip_mask = self.tile.forward_with_output_clip_mask(
+            x_output, clip_mask = self.tile.forward_with_output_clip_mask(
                 x_input, self.analog_bias, self.in_trans, self.out_trans, is_test, self.non_blocking
             )
+            if collect_mask:
+                # the mask is consumed by post_forward for the output gradient
+                ctx.output_clip_mask = clip_mask
         else:
             x_output = self.tile.forward(
                 x_input, self.analog_bias, self.in_trans, self.out_trans, is_test, self.non_blocking

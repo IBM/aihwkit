@@ -10,11 +10,14 @@
 
 import os
 from itertools import product
+from types import SimpleNamespace
 
 from pytest import fixture, mark, raises, skip
 from torch import Tensor, allclose, equal, ones, rand, tensor, zeros
+from torch import enable_grad, inference_mode, logical_or, no_grad
 from torch import bool as torch_bool
 from torch import cuda as torch_cuda
+from torch.jit import trace as jit_trace
 
 from aihwkit.nn import AnalogConv2d, AnalogLinear
 from aihwkit.simulator.configs import (
@@ -31,7 +34,8 @@ from aihwkit.simulator.parameters.enums import (
     WeightNoiseType,
 )
 from aihwkit.simulator.rpu_base import cuda
-from aihwkit.simulator.tiles import AnalogTile
+from aihwkit.simulator.tiles import AnalogTile, InferenceTile, periphery
+from aihwkit.simulator.tiles.functions import AnalogFunction
 
 SKIP_CUDA_TESTS = os.getenv("SKIP_CUDA_TESTS") or not cuda.is_compiled()
 MASK_BINDING = "forward_with_output_clip_mask"
@@ -105,6 +109,25 @@ def forward_backward(layer, x_values):
     y_output = layer(x_input)
     y_output.sum().backward()
     return y_output.detach().cpu(), x_input.grad.cpu()
+
+
+def count_mask_calls(layer, monkeypatch):
+    """Count the native clip mask forwards and the comparisons of the previous mask."""
+    calls = {"native": 0, "previous": 0}
+    tile_class = type(getattr(layer, "analog_module", layer).tile)  # layer or tile module
+    native_forward = getattr(tile_class, MASK_BINDING)
+
+    def counting_native_forward(*args, **kwargs):
+        calls["native"] += 1
+        return native_forward(*args, **kwargs)
+
+    def counting_logical_or(*args, **kwargs):
+        calls["previous"] += 1
+        return logical_or(*args, **kwargs)
+
+    monkeypatch.setattr(tile_class, MASK_BINDING, counting_native_forward)
+    monkeypatch.setattr(periphery, "logical_or", counting_logical_or)
+    return calls
 
 
 def to_trans(values: Tensor, size: int) -> Tensor:
@@ -515,3 +538,352 @@ def test_convolution(device, use_indexed):
     indexed = use_indexed or (use_indexed is None and device == "cuda")
     assert allclose(y_output.detach().cpu(), 2.0 * ones(1, 1, 2, 2))
     assert allclose(x_input.grad.cpu(), (0.0 if indexed else 2.0) * ones(1, 1, 2, 2))
+
+
+# Layer: no output mask without a recorded backward pass
+
+
+@mark.parametrize("config", [single_config, inference_config])
+@mark.parametrize(
+    "training,grad_context", [(False, no_grad), (False, inference_mode), (True, no_grad)]
+)
+def test_no_mask_without_recorded_backward(device, monkeypatch, config, training, grad_context):
+    """Neither the native nor the previous mask is built if autograd records no backward."""
+    layer = linear_layer([[1.0, 1.0]], device, config()).train(training)
+    calls = count_mask_calls(layer, monkeypatch)
+    with grad_context():
+        y_output = layer(tensor([[1.0, 1.0], [0.2, 0.2]], device=device))
+    assert calls == {"native": 0, "previous": 0}
+    assert not y_output.requires_grad
+    assert allclose(y_output.cpu(), tensor([[1.0], [0.4]]))  # still clipped at the ADC
+
+
+@mark.parametrize("config", [single_config, inference_config])
+@mark.parametrize(
+    "kwargs,expected_y",
+    [
+        ({"bound_management": BoundManagementType.ITERATIVE}, [[2.0], [0.4]]),
+        ({"noise_management": NoiseManagementType.ABS_MAX}, [[1.0], [0.2]]),
+    ],
+)
+def test_output_unchanged_without_mask(device, monkeypatch, config, kwargs, expected_y):
+    """Skipping the mask does not change the bound or noise management of the output."""
+    layer = linear_layer([[1.0, 1.0]], device, config(**kwargs))
+    calls = count_mask_calls(layer, monkeypatch)
+    x_input = tensor([[1.0, 1.0], [0.2, 0.2]], device=device)
+    y_with_mask = layer(x_input)
+    with no_grad():
+        y_without_mask = layer(x_input)
+    assert calls == {"native": 1, "previous": 0}
+    assert equal(y_without_mask, y_with_mask.detach())
+    assert allclose(y_without_mask.cpu(), tensor(expected_y))
+
+
+def test_no_previous_mask_without_recorded_backward(device, monkeypatch):
+    """The previous mask of a fallback path (multi-pass forward) is skipped as well."""
+    rpu_config = single_config(mv_type=AnalogMVType.POS_NEG_SEPARATE)
+    layer = linear_layer([[1.0, 1.0]], device, rpu_config)
+    calls = count_mask_calls(layer, monkeypatch)
+    with no_grad():
+        layer(ones(1, 2, device=device))
+    assert calls == {"native": 0, "previous": 0}
+    _, x_grad = forward_backward(layer, [[1.0, 1.0]])
+    assert calls == {"native": 0, "previous": 1}
+    assert allclose(x_grad, zeros(1, 2))
+
+
+def test_no_previous_mask_without_recorded_backward_indexed(device, monkeypatch):
+    """The previous mask of the indexed convolution (default on CUDA) is skipped as well."""
+    if device == "cpu":
+        skip("indexed convolution is only used on CUDA")
+    layer = AnalogConv2d(1, 1, kernel_size=1, bias=False, rpu_config=single_config())
+    layer.set_weights(tensor([[2.0]]))
+    layer = layer.to(device)
+    calls = count_mask_calls(layer, monkeypatch)
+    with no_grad():
+        layer(ones(1, 1, 2, 2, device=device))
+    assert calls == {"native": 0, "previous": 0}
+    x_input = ones(1, 1, 2, 2, device=device, requires_grad=True)
+    layer(x_input).sum().backward()
+    assert calls == {"native": 0, "previous": 1}
+    assert allclose(x_input.grad.cpu(), zeros(1, 1, 2, 2))
+
+
+@mark.parametrize("config", [single_config, inference_config])
+def test_mask_kept_in_eval_mode(device, monkeypatch, config):
+    """``eval()`` alone does not skip the mask, as the backward is still recorded."""
+    layer = linear_layer([[1.0, 1.0]], device, config()).eval()
+    calls = count_mask_calls(layer, monkeypatch)
+    y_output, x_grad = forward_backward(layer, [[1.0, 1.0], [0.2, 0.2]])
+    assert calls == {"native": 1, "previous": 0}
+    assert allclose(y_output, tensor([[1.0], [0.4]]))
+    assert allclose(x_grad, tensor([[0.0, 0.0], [1.0, 1.0]]))
+
+
+@mark.parametrize("config", [single_config, inference_config])
+def test_mask_kept_without_input_gradient(device, monkeypatch, config):
+    """The backward is also recorded for the weights only (input without gradient)."""
+    layer = linear_layer([[1.0, 1.0]], device, config())
+    analog_tile = layer.analog_module
+    calls = count_mask_calls(layer, monkeypatch)
+    y_output = layer(tensor([[1.0, 1.0], [0.2, 0.2]], device=device))
+    y_output.sum().backward()
+    assert calls == {"native": 1, "previous": 0}
+    if analog_tile.shared_weights is not None:
+        # gradient of the shared weights (not masked)
+        assert allclose(analog_tile.shared_weights.grad.cpu().flatten(), tensor([1.2, 1.2]))
+    else:
+        # gradient stored for the analog update (not masked)
+        assert allclose(analog_tile.analog_ctx.analog_grad_output[-1].cpu(), ones(2, 1))
+
+
+def test_mask_kept_for_input_range_gradient(device, monkeypatch):
+    """The input range gradient uses the mask, also for an input without gradient."""
+    rpu_config = inference_config()
+    rpu_config.pre_post.input_range.enable = True
+    rpu_config.pre_post.input_range.init_value = 2.0
+    rpu_config.pre_post.input_range.init_from_data = 0
+    rpu_config.pre_post.input_range.decay = 0.0
+    rpu_config.pre_post.input_range.manage_output_clipping = True
+    layer = linear_layer([[1.0, 1.0]], device, rpu_config)
+    calls = count_mask_calls(layer, monkeypatch)
+    y_output = layer(tensor([[1.5, 1.5]], device=device))  # ADC value 1.5 is clipped
+    y_output.sum().backward()
+    assert calls == {"native": 1, "previous": 0}
+    assert allclose(y_output.detach().cpu(), tensor([[2.0]]))
+    # only the output clipping term of the input range gradient is not zero:
+    # one masked output for two input gradient values, times the input range
+    assert allclose(layer.analog_module.input_range.grad.cpu(), tensor([-1.0]))
+
+
+@mark.parametrize("config", [single_config, inference_config])
+def test_frozen_function_inputs(device, monkeypatch, config):
+    """With all parameters frozen, only an input with gradient records the backward."""
+    layer = linear_layer([[1.0, 1.0]], device, config())
+    layer.requires_grad_(False)
+    calls = count_mask_calls(layer, monkeypatch)
+    y_output = layer(ones(1, 2, device=device))  # gradients are enabled
+    assert calls == {"native": 0, "previous": 0}
+    assert not y_output.requires_grad
+    _, x_grad = forward_backward(layer, [[1.0, 1.0]])
+    assert calls == {"native": 1, "previous": 0}
+    assert allclose(x_grad, zeros(1, 2))  # clipped
+
+
+def test_no_mask_for_digital_bias_gradient(device, monkeypatch):
+    """A gradient for the digital bias only does not record the analog backward."""
+    layer = AnalogLinear(2, 1, bias=True, rpu_config=inference_config())
+    layer.set_weights(tensor([[1.0, 1.0]]), tensor([0.5]))
+    layer = layer.to(device)
+    layer.requires_grad_(False)
+    layer.analog_module.bias.requires_grad_(True)
+    calls = count_mask_calls(layer, monkeypatch)
+    y_output = layer(ones(1, 2, device=device))
+    y_output.sum().backward()
+    assert calls == {"native": 0, "previous": 0}
+    assert allclose(y_output.detach().cpu(), tensor([[1.5]]))
+    assert allclose(layer.analog_module.bias.grad.cpu(), ones(1))
+
+
+@mark.parametrize("config", [single_config, inference_config])
+def test_mask_kept_with_enable_grad_inside_no_grad(device, monkeypatch, config):
+    """The gradient mode at the time of the call decides."""
+    layer = linear_layer([[1.0, 1.0]], device, config())
+    calls = count_mask_calls(layer, monkeypatch)
+    with no_grad():
+        with enable_grad():
+            _, x_grad = forward_backward(layer, [[1.0, 1.0]])
+    assert calls == {"native": 1, "previous": 0}
+    assert allclose(x_grad, zeros(1, 2))  # clipped
+
+
+@mark.parametrize("config", [single_config, inference_config])
+def test_mask_decision_per_call(device, monkeypatch, config):
+    """Calls with and without a recorded backward do not affect each other."""
+    layer = linear_layer([[1.0, 1.0]], device, config())
+    calls = count_mask_calls(layer, monkeypatch)
+    x_clip = tensor([[1.0, 1.0]], device=device, requires_grad=True)
+    x_free = tensor([[0.2, 0.2]], device=device, requires_grad=True)
+    with no_grad():
+        layer(x_clip)
+    y_clip = layer(x_clip)
+    with no_grad():
+        layer(x_free)
+    y_free = layer(x_free)
+    with no_grad():
+        layer(x_clip)
+    assert calls == {"native": 2, "previous": 0}
+    (y_clip.sum() + y_free.sum()).backward()
+    assert allclose(x_clip.grad.cpu(), zeros(1, 2))
+    assert allclose(x_free.grad.cpu(), ones(1, 2))
+
+
+@mark.parametrize("config", [single_config, inference_config])
+def test_function_apply_without_grad_mode(device, monkeypatch, config):
+    """``AnalogFunction.apply`` without the gradient mode keeps the mask and the gradients."""
+    layer = linear_layer([[1.0, 1.0]], device, config())
+    analog_tile = layer.analog_module
+    calls = count_mask_calls(layer, monkeypatch)
+    x_input = tensor([[1.0, 1.0], [0.2, 0.2]], device=device, requires_grad=True)
+    y_output = AnalogFunction.apply(
+        analog_tile.get_analog_ctx(), analog_tile, x_input, analog_tile.shared_weights, False
+    )
+    y_output.sum().backward()
+    assert calls == {"native": 1, "previous": 0}
+    assert allclose(y_output.detach().cpu(), tensor([[1.0], [0.4]]))
+    assert allclose(x_input.grad.cpu(), tensor([[0.0, 0.0], [1.0, 1.0]]))
+    if analog_tile.shared_weights is not None:
+        assert allclose(analog_tile.shared_weights.grad.cpu().flatten(), tensor([1.2, 1.2]))
+
+
+def test_joint_forward_context_without_flag(device, monkeypatch):
+    """A context without the mask flag (direct ``joint_forward`` call) keeps the mask."""
+    layer = linear_layer([[1.0, 1.0]], device, single_config())
+    calls = count_mask_calls(layer, monkeypatch)
+    x_input = tensor([[1.0, 1.0], [0.2, 0.2]], device=device)
+    ctx = SimpleNamespace(saved_analog_tensors=[x_input])
+    with no_grad():
+        layer.analog_module.joint_forward(x_input, False, ctx)
+    assert calls == {"native": 1, "previous": 0}
+    assert equal(ctx.saved_analog_tensors[1].cpu(), tensor([[True], [False]]))
+
+
+# Tile: plain native forward only where it is the same as the clip mask forward
+
+
+def mixed_transposition_tile(tile_class, config, device, in_trans, out_trans):
+    """Return a tile (out_size 4, in_size 3), its weights and a batch of 2 inputs.
+
+    All three sizes differ, so that no axis can be confused with another one.
+    The batch size is the smallest one: an output allocated with the shape of
+    the input (one axis replaced) is then too large, and never too small.
+    """
+    weights = tensor([[0.5, -0.25, 0.75], [1.0, 1.0, 0.5], [-1.0, -0.5, -1.0], [0.25, 0.25, 0.25]])
+    x_values = tensor([[1.0, 0.5, -0.5], [0.8, 1.0, 0.4]])
+    analog_tile = tile_class(4, 3, config(), bias=False, in_trans=in_trans, out_trans=out_trans)
+    analog_tile.set_weights(weights)
+    if device == "cuda":
+        analog_tile = analog_tile.cuda()
+    return analog_tile, weights, x_values
+
+
+@mark.parametrize(
+    "tile_class,config", [(AnalogTile, single_config), (InferenceTile, inference_config)]
+)
+@mark.parametrize("in_trans,out_trans", [(False, True), (True, False)])
+def test_mixed_transposition_forward(device, tile_class, config, in_trans, out_trans):
+    """Same output shape and output with and without a recorded backward pass.
+
+    The expected values are computed from ``x @ w.T`` with the ADC clamp at the
+    output bound 1: the ideal outputs 1.25, 2.0 and -1.7 are clipped.
+
+    Note: only the forward pass is checked, as the native backward does not
+    support a different input and output transposition (independent of the
+    output mask).
+    """
+    analog_tile, weights, x_values = mixed_transposition_tile(
+        tile_class, config, device, in_trans, out_trans
+    )
+    ideal_y = x_values @ weights.t()  # [2, 4]
+    assert (ideal_y.abs() > 1.0).sum() == 3
+    expected_y = ideal_y.clamp(-1.0, 1.0)
+    if out_trans:
+        expected_y = to_trans(expected_y, 4)
+    if in_trans:
+        x_values = to_trans(x_values, 3)
+    x_input = x_values.to(device)
+
+    for grad_context in (enable_grad, no_grad, inference_mode):
+        with grad_context():
+            y_output = analog_tile(x_input)
+        assert y_output.shape == expected_y.shape
+        assert allclose(y_output.detach().cpu(), expected_y)
+
+
+@mark.parametrize(
+    "tile_class,config", [(AnalogTile, single_config), (InferenceTile, inference_config)]
+)
+@mark.parametrize("in_trans,out_trans,wrong_size", [(False, True, False), (False, False, True)])
+def test_no_plain_forward_if_not_equivalent(
+    device, monkeypatch, tile_class, config, in_trans, out_trans, wrong_size
+):
+    """The plain native forward is not used for a different transposition or a wrong size.
+
+    It would allocate the output with the shape of the input (one axis
+    replaced) and use the input size before validating it. The clip mask
+    forward is used instead, also without a recorded backward (mask not stored).
+    """
+    analog_tile, weights, x_values = mixed_transposition_tile(
+        tile_class, config, device, in_trans, out_trans
+    )
+    calls = count_mask_calls(analog_tile, monkeypatch)
+
+    def plain_forward(*_, **__):
+        raise AssertionError("plain native forward used")
+
+    monkeypatch.setattr(type(analog_tile.tile), "forward", plain_forward)
+
+    with no_grad():
+        if wrong_size:
+            with raises(RuntimeError, match="Invalid x_input dimensions"):
+                analog_tile(ones(2, 2, device=device))  # in_size is 3
+        else:
+            y_output = analog_tile(x_values.to(device))
+            expected_y = to_trans((x_values @ weights.t()).clamp(-1.0, 1.0), 4)
+            assert y_output.shape == expected_y.shape
+            assert allclose(y_output.cpu(), expected_y)
+    assert calls == {"native": 1, "previous": 0}
+
+
+# Layer: traced module
+
+
+@mark.parametrize("trace_context", [no_grad, enable_grad])
+def test_traced_module_keeps_mask(device, monkeypatch, trace_context):
+    """A module traced without gradients still masks the gradient of later calls.
+
+    ``torch.jit.trace`` stores the gradient mode passed to the function as a
+    constant. Enabled gradients are thus assumed while tracing. A traced module
+    called without gradients therefore still builds the mask if an input of the
+    function requires a gradient (here the analog context). The module itself
+    is not changed by tracing and still skips it.
+
+    With ``W=[1, 0.5]`` and the output bound 1: ``x=[1, 1]`` gives the clipped
+    output 1 (ideal 1.5) with a zero input gradient, ``x=[0.2, 0.4]`` gives the
+    output 0.4 with the input gradient ``W``.
+
+    Note: only ``SingleRPUConfig`` is used, as tracing a layer with the
+    ``InferenceRPUConfig`` fails inside of ``torch.jit.trace`` also without
+    the output mask.
+    """
+    layer = linear_layer([[1.0, 0.5]], device, single_config()).eval()
+    x_clip = tensor([[1.0, 1.0]], device=device)
+    x_free = tensor([[0.2, 0.4]], device=device)
+    with trace_context():
+        traced = jit_trace(layer, x_clip)
+    calls = count_mask_calls(layer, monkeypatch)
+
+    for module, no_grad_masks in ((layer, 0), (traced, 1)):
+        for x_values, expected_y, expected_dx in (
+            (x_clip, [[1.0]], [[0.0, 0.0]]),
+            (x_free, [[0.4]], [[1.0, 0.5]]),
+        ):
+            calls["native"] = 0
+            x_input = x_values.clone().requires_grad_(True)
+            y_output = module(x_input)
+            y_output.sum().backward()
+            assert allclose(y_output.detach().cpu(), tensor(expected_y))
+            assert allclose(x_input.grad.cpu(), tensor(expected_dx))
+            assert calls == {"native": 1, "previous": 0}
+
+        with no_grad():
+            calls["native"] = 0
+            assert allclose(module(x_clip).cpu(), ones(1, 1))
+            assert calls == {"native": no_grad_masks, "previous": 0}
+
+            # central difference of the output away from the bound
+            for idx, weight in enumerate([1.0, 0.5]):
+                delta = zeros(1, 2, device=device)
+                delta[0, idx] = 0.05
+                slope = (module(x_free + delta) - module(x_free - delta)) / 0.1
+                assert allclose(slope.cpu(), tensor([[weight]]), atol=1e-4)
