@@ -1,12 +1,45 @@
 Installation
 ============
 
-The preferred way to install this package is by using the `Python package index`_::
+Python version requirements
+---------------------------
 
-    pip install aihwkit
+The latest version of aihwkit requires **Python 3.12, 3.13 or 3.14**. Older
+Python versions are not supported. With an older interpreter, ``pip`` either
+installs an old release of aihwkit or fails with an error.
 
-Similarly this package can also be installed using ``Conda`` package for AIHWKIT
-available in Conda-forge,
+Installing with pip
+-------------------
+
+The preferred way to install this package is by using the `Python package index`_.
+Before you install, check that your Python interpreter is a supported version::
+
+    python3 --version   # must print Python 3.12.x, 3.13.x or 3.14.x
+
+If your system Python is older, install a supported version first (for example
+with ``pyenv``, your system package manager or the installers from python.org).
+We recommend installing into a virtual environment created with that
+interpreter::
+
+    python3.12 -m venv aihwkit_env      # or python3.13 / python3.14
+    source aihwkit_env/bin/activate     # on Windows: aihwkit_env\Scripts\activate
+    python -m pip install --upgrade pip
+    python -m pip install aihwkit
+
+Running ``python -m pip`` instead of plain ``pip`` ensures the package is
+installed for the interpreter you just checked.
+
+Installing with Conda
+---------------------
+
+This package can also be installed using the ``Conda`` package for AIHWKIT
+available in Conda-forge. First create and activate an environment with a
+supported Python version (3.12, 3.13 or 3.14)::
+
+    conda create -n aihwkit_env python=3.12   # or python=3.13 / python=3.14
+    conda activate aihwkit_env
+
+Then install the package:
 
 * CPU ::
 
