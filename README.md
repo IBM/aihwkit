@@ -179,29 +179,49 @@ learning models at reduced energy consumption.
 
 ## Installation
 
+### Python version requirements
+
+The latest version of aihwkit requires **Python 3.12, 3.13 or 3.14**. Older
+Python versions are not supported. With an older interpreter, `pip` either
+installs an old release of aihwkit or fails with an error.
+
 ### Installing from PyPI
 
 The preferred way to install this package is by using the
-[Python package index]:
+[Python package index]. Before you install, check that your Python
+interpreter is a supported version:
 
 ```shell
-pip install aihwkit
+python3 --version   # must print Python 3.12.x, 3.13.x or 3.14.x
 ```
 
+If your system Python is older, install a supported version (for example with
+[pyenv](https://github.com/pyenv/pyenv), your system package manager or the
+installers from [python.org](https://www.python.org/downloads/)). We recommend
+installing into a virtual environment created with that interpreter:
+
+```shell
+python3.12 -m venv aihwkit_env      # or python3.13 / python3.14
+source aihwkit_env/bin/activate     # on Windows: aihwkit_env\Scripts\activate
+python -m pip install --upgrade pip
+python -m pip install aihwkit
+```
+
+Running `python -m pip` instead of plain `pip` ensures the package is installed
+for the interpreter you just checked.
+
 ### Conda-based Installation
-There is a conda package for aihwkit available in conda-forge.   It can be  installed in a conda environment running on a Linux or WSL in a Windows system.  
+There is a conda package for aihwkit available in conda-forge. It can be
+installed in a conda environment on Linux, or on WSL on Windows.
 
-* CPU
+Create and activate an environment with a supported Python version
+(3.12, 3.13 or 3.14), then install the package:
 
-  ```shell
-  conda install -c conda-forge aihwkit
-  ```
-
-* GPU 
-
-  ```shell
-  conda install -c conda-forge aihwkit-gpu
-  ```
+```shell
+conda create -n aihwkit_env python=3.12   # or python=3.13 / python=3.14
+conda activate aihwkit_env
+conda install -c conda-forge aihwkit-gpu  # GPU, or aihwkit for CPU-only
+```
 
 If you encounter any issues during download or want to compile the package
 for your environment, please take a look at the [advanced installation] guide.
