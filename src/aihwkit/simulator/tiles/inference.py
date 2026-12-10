@@ -16,7 +16,7 @@ from torch.nn import Module
 from torch.autograd import no_grad
 
 from aihwkit.exceptions import ConfigError
-from aihwkit.simulator.tiles.functions import AnalogFunction
+from aihwkit.simulator.tiles.functions import AnalogFunction, caller_grad_enabled
 from aihwkit.simulator.tiles.periphery import TileWithPeriphery
 from aihwkit.simulator.tiles.module import TileModule
 from aihwkit.simulator.tiles.rpucuda import RPUCudaSimulatorTileWrapper
@@ -420,8 +420,15 @@ class InferenceTile(
         """Torch forward function that calls the analog forward"""
         # pylint: disable=arguments-differ
 
+        # The gradient mode is passed as it is always disabled inside
+        # of the function.
         out = AnalogFunction.apply(
-            self.get_analog_ctx(), self, x_input, self.shared_weights, not self.training
+            self.get_analog_ctx(),
+            self,
+            x_input,
+            self.shared_weights,
+            not self.training,
+            caller_grad_enabled(),
         )
 
         if tensor_view is None:
