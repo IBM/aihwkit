@@ -10,7 +10,7 @@ import pickle
 import warnings
 
 from parameterized import parameterized
-from torch import randn, full, manual_seed
+from torch import randn, full, linspace, manual_seed
 
 from aihwkit.inference import (
     PCMLikeNoiseModel,
@@ -79,6 +79,70 @@ class NoiseModelTest(AihwkitTestCase):
         noisy_weights = noise_model.apply_noise(weights, t_inference)
 
         self.assertNotAlmostEqualTensor(noisy_weights, weights)
+
+
+class ReRamWan2022DriftTest(AihwkitTestCase):
+    """Tests for the two-step (program, then drift) path of ``ReRamWan2022NoiseModel``."""
+
+    @parameterized.expand(
+        [
+            ("single_pair", SinglePairConductanceConverter(g_max=40.0)),
+            ("dual_pair", DualPairConductanceConverter(f_lst=[1.0, 3.0], g_max=40.0)),
+        ]
+    )
+    def test_drift_returns_target_when_drift_noise_is_zero(self, _, g_converter):
+        """Drift with zero noise gives the targets, not the targets times max|w_prog|."""
+        manual_seed(0)
+        weights = randn(64, 128)
+        noise_model = ReRamWan2022NoiseModel(
+            coeff_dic={1.0: [2.0], 3600.0: [0.0]}, g_converter=g_converter
+        )
+
+        programmed, drift_noise_parameters = noise_model.apply_programming_noise(weights)
+        drifted = noise_model.apply_drift_noise(programmed, drift_noise_parameters, 3600.0)
+
+        self.assertNotAlmostEqualTensor(programmed.abs().max(), weights.abs().max())
+        self.assertTensorAlmostEqual(drifted, weights)
+
+    def test_drift_has_no_tile_gain(self):
+        """The drifted weights scatter around the targets with unit gain."""
+        manual_seed(0)
+        weights = linspace(-1, 1, 81).repeat(512, 1).T.contiguous()
+        noise_model = ReRamWan2022NoiseModel()
+
+        programmed, drift_noise_parameters = noise_model.apply_programming_noise(weights)
+        drifted = noise_model.apply_drift_noise(programmed, drift_noise_parameters, 1.0)
+
+        large = weights.abs() > 0.5
+        gain = (drifted[large] / weights[large]).mean().item()
+        self.assertGreater(programmed.abs().max().item(), 1.05)
+        self.assertAlmostEqual(gain, 1.0, delta=0.01)
+
+    def test_drift_matches_apply_noise(self):
+        """The two-step path has the same error statistics as ``apply_noise``."""
+        manual_seed(0)
+        weights = linspace(-1, 1, 81).repeat(512, 1).T.contiguous()
+        noise_model = ReRamWan2022NoiseModel()
+
+        programmed, drift_noise_parameters = noise_model.apply_programming_noise(weights)
+        two_step = noise_model.apply_drift_noise(programmed, drift_noise_parameters, 86400.0)
+        combined = noise_model.apply_noise(weights, 86400.0)
+
+        self.assertAlmostEqual(
+            (two_step - weights).std().item() / (combined - weights).std().item(), 1.0, delta=0.05
+        )
+
+    def test_drift_accepts_parameters_without_target_weights(self):
+        """Drift parameters stored without the target weights still work."""
+        manual_seed(0)
+        weights = randn(10, 35)
+        noise_model = ReRamWan2022NoiseModel()
+
+        programmed, drift_noise_parameters = noise_model.apply_programming_noise(weights)
+        drifted = noise_model.apply_drift_noise(programmed, drift_noise_parameters[:-1], 1.0)
+
+        self.assertEqual(drifted.shape, weights.shape)
+        self.assertNotAlmostEqualTensor(drifted, weights)
 
 
 def _construct(model_cls, *args, **kwargs):
