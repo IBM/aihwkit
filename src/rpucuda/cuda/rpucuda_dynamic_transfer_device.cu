@@ -40,7 +40,8 @@ template <> __forceinline__ __device__ double atomicMaxFP(double *addr, double v
   do {
     assumed = old;
     old = __longlong_as_double(atomicCAS(
-        (long long int *)addr, __double_as_longlong(assumed), __double_as_longlong(value)));
+        (unsigned long long int *)addr, __double_as_longlong(assumed),
+        __double_as_longlong(value)));
   } while (old != assumed || old < value);
   return old;
 }
