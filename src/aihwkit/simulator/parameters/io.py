@@ -165,8 +165,9 @@ class IOParameters(_PrintableMixin):
     """Physical ratio of wire conductance from one cell to the next to
     physical max conductance of a device.
 
-    Default is compute with 5mS maximal conductance set state and 0.35
-    Ohm wire resistance.
+    The default uses a device maximum conductance of 5 microsiemens
+    and a wire resistance of 0.35 ohms between adjacent cells, giving
+    a dimensionless ratio of approximately 571,429.
     """
 
     out_nonlinearity: float = 0.0
