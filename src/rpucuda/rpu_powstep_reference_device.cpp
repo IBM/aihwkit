@@ -131,7 +131,14 @@ inline void update_once_reference(
   if (range == (T)0.0) {
     return;
   }
-  w += ref; // first add
+  // Compare in stored coordinates. Adding ref back can round to either side of a bound.
+  if (w >= max_bound - ref) {
+    w = max_bound;
+  } else if (w <= min_bound - ref) {
+    w = min_bound;
+  } else {
+    w += ref;
+  }
 
   if (sign > 0) {
     w -= scale_down * (T)powf((w - min_bound) / range, gamma_down) *
