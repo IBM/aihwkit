@@ -162,11 +162,16 @@ class IOParameters(_PrintableMixin):
     """
 
     ir_drop_g_ratio: float = 1.0 / 0.35 / 5e-6
-    """Physical ratio of wire conductance from one cell to the next to
-    physical max conductance of a device.
+    """Ratio of the conductance of one wire segment to the maximum
+    device conductance.
 
-    Default is compute with 5mS maximal conductance set state and 0.35
-    Ohm wire resistance.
+    The default assumes a wire resistance of 0.35 Ω per segment and a
+    maximum device conductance of 5 µS, giving a ratio of about 571,429.
+
+    When IR drop is enabled, the steady-state approximation can
+    overestimate the drop at high loads and produce a negative output
+    even for nonnegative weights and inputs. The error also depends on
+    which inputs are active.
     """
 
     out_nonlinearity: float = 0.0
