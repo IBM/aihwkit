@@ -18,6 +18,7 @@ from aihwkit.simulator.configs.compounds import VectorUnitCell, ReferenceUnitCel
 from aihwkit.simulator.parameters.enums import (
     VectorUnitCellUpdatePolicy,
     NoiseManagementType,
+    PulseType,
     BoundManagementType,
 )
 from aihwkit.simulator.configs.configs import PrePostProcessingRPU, FloatingPointRPUConfig
@@ -623,6 +624,60 @@ class TileTest(ParametrizedTestCase):
         meta_pars = analog_tile.tile.get_meta_parameters()
         self.assertAlmostEqual(meta_pars.forward_io.out_noise, 0.54)
         self.assertAlmostEqual(analog_tile.rpu_config.forward.out_noise, 0.54)
+
+
+@parametrize_over_tiles([PowStepReference, PowStepReferenceCuda])
+class PowStepReferenceTest(ParametrizedTestCase):
+    """Test updates at the physical bounds of a reference-shifted device."""
+
+    def _make_tile(self, limit: float, ref: float, gamma: float, step: float) -> AnalogTile:
+        config = self.get_rpu_config()
+        device = config.device
+        device.w_max, device.w_min = limit, -limit
+        device.reference_mean = ref
+        device.pow_gamma = gamma
+        device.pow_gamma_dtod = 0.0
+        device.dw_min = step
+        device.dw_min_dtod = 0.0
+        device.dw_min_std = 0.0
+        device.up_down_dtod = 0.0
+        config.update.pulse_type = PulseType.DETERMINISTIC_IMPLICIT
+        config.update.desired_bl = 1
+        config.update.update_management = False
+        config.update.update_bl_management = False
+        tile = self.get_tile(1, 1, rpu_config=config, bias=False)
+        tile.set_learning_rate(step)
+        return tile
+
+    def test_reference_round_trip_at_saturation(self) -> None:
+        """Outward pulses hold saturation and a reverse pulse moves away from it."""
+        for direction in (1, -1):
+            with self.subTest(direction=direction):
+                # In FP32, (0.8 + 0.15) - 0.15 is one ULP above 0.8.
+                ref = -direction * 0.15
+                tile = self._make_tile(0.8, ref, gamma=0.5, step=0.2)
+                tile.set_weights(zeros(1, 1))
+                x = ones(1, 1, device=tile.device)
+                d = -direction * x
+                for _ in range(16):
+                    tile.update(x, d)
+                bound = direction * 0.8 - ref
+                self.assertAlmostEqual(tile.get_weights()[0].item(), bound, places=6)
+                tile.update(x, d)
+                self.assertAlmostEqual(tile.get_weights()[0].item(), bound, places=6)
+                tile.update(x, -d)
+                self.assertAlmostEqual(
+                    tile.get_weights()[0].item(), bound - direction * 0.2, places=6
+                )
+
+    def test_reference_round_trip_rounding_inward(self) -> None:
+        """A stored endpoint must stay fixed even if adding the reference rounds inward."""
+        # In FP32, 0.79 - 0.29 rounds to 0.5, but 0.5 + 0.29 rounds below 0.79.
+        tile = self._make_tile(0.79, 0.29, gamma=1.5, step=0.01)
+        tile.set_weights(Tensor([[0.5]]))
+        x = ones(1, 1, device=tile.device)
+        tile.update(x, -x)
+        self.assertEqual(tile.get_weights()[0].item(), 0.5)
 
 
 @parametrize_over_tiles(
