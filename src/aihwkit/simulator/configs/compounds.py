@@ -383,10 +383,11 @@ class TransferCompound(UnitCell):
     transfer_every: float = 1.0
     """Transfers every :math:`n` mat-vec operations or :math:`n` batches.
 
-    Transfers every :math:`n` mat-vec operations (rounded to multiples/ratios
-    of ``m_batch`` for CUDA). If ``units_in_mbatch`` is set, then the units are
-    in ``m_batch`` instead of mat-vecs, which is equal to the overall the
-    weight re-use during a while mini-batch.
+    When ``units_in_mbatch`` is set, the period in samples is the batch
+    size times ``transfer_every``, rounded up. Otherwise the period is
+    rounded to the nearest number of samples. On CUDA the fast device
+    splits batches at its transfer points and applies any remaining
+    samples. Higher-order transfers occur at chunk boundaries.
 
     Note:
         If ``transfer_every`` is 0.0 *no transfer* will be made.
