@@ -1434,21 +1434,52 @@ BLMOutputFormat BitLineMaker<T>::getFormat(int use_bo64, bool implicit_pulses) {
   }
 }
 
+template <typename T>
+BitLineMaker<T>::BitLineMaker(const BitLineMaker<T> &source, int start, int count)
+    : chunk_source_(&source), chunk_start_(start), context_(source.context_),
+      x_size_(source.x_size_), d_size_(source.d_size_), current_BL_(source.current_BL_),
+      current_lr_(source.current_lr_), current_m_batch_(count), current_ublm_(source.current_ublm_),
+      current_um_(source.current_um_), format_(source.format_) {
+  if (source.current_out_trans_ ||
+      (format_ != BLMOutputFormat::FP && format_ != BLMOutputFormat::UI32)) {
+    RPU_FATAL("Transfer chunks require non-transposed implicit or 32-bit counts.");
+  }
+  if (start < 0 || count <= 0 || start > source.current_m_batch_ - count) {
+    RPU_FATAL("Transfer chunk outside the current batch.");
+  }
+}
+
 template <typename T> T *BitLineMaker<T>::getXData() const {
+  if (chunk_source_) {
+    auto *data = chunk_source_->getXData();
+    return data ? data + (size_t)chunk_start_ * x_size_ : nullptr;
+  }
   return format_ == BLMOutputFormat::FP ? dev_x_->getData() : nullptr;
 };
 
 template <typename T> T *BitLineMaker<T>::getDData() const {
+  if (chunk_source_) {
+    auto *data = chunk_source_->getDData();
+    return data ? data + (size_t)chunk_start_ * d_size_ : nullptr;
+  }
   return format_ == BLMOutputFormat::FP ? dev_d_->getData() : nullptr;
 };
 
 template <typename T> uint32_t *BitLineMaker<T>::getXCountsData() const {
+  if (chunk_source_) {
+    auto *data = chunk_source_->getXCountsData();
+    return data ? data + (size_t)chunk_start_ * x_size_ * getNK32Current() : nullptr;
+  }
   return (format_ == BLMOutputFormat::UI32 || format_ == BLMOutputFormat::UI32BO64)
              ? dev_x_counts_->getData()
              : nullptr;
 };
 
 template <typename T> uint32_t *BitLineMaker<T>::getDCountsData() const {
+  if (chunk_source_) {
+    auto *data = chunk_source_->getDCountsData();
+    return data ? data + (size_t)chunk_start_ * d_size_ * getNK32Current() : nullptr;
+  }
   return (format_ == BLMOutputFormat::UI32 || format_ == BLMOutputFormat::UI32BO64)
              ? dev_d_counts_->getData()
              : nullptr;
