@@ -406,7 +406,12 @@ void PulsedWeightUpdater<T>::update(
   // Retune if m_batch has grown beyond what was used during the last tuning.
   // This prevents a kernel valid only for small m_batch (e.g. SingleFunctor,
   // which has no batch loop) from being reused incorrectly for larger batches.
-  if (!force_tuning && m_batch > tuned_m_batch_) {
+  // A shorter transfer batch can need slices even when the previous batch was aligned.
+  const bool transfer_batch_changed =
+      (update_type == DeviceUpdateType::Transfer ||
+       update_type == DeviceUpdateType::BufferedTransfer) &&
+      m_batch != tuned_m_batch_;
+  if (!force_tuning && (m_batch > tuned_m_batch_ || transfer_batch_changed)) {
     force_tuning = true;
     valid_kernels_ = getValidUpdateKernels(rpucuda_device, m_batch, up);
     if (valid_kernels_.size() == 0) {

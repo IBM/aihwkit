@@ -25,6 +25,7 @@ enum BLMOutputFormat {
 };
 
 template <typename T> class ChoppedWeightOutput;
+template <typename T> class TransferRPUDeviceCuda;
 template <typename T> struct ChoppedWeightOutputParameter;
 
 template <typename T> class BitLineMaker {
@@ -112,6 +113,12 @@ public:
   T getAverageDSparsity() const;
 
 private:
+  // Borrow a contiguous slice for a fast-device launch. The original owns the buffers.
+  friend class TransferRPUDeviceCuda<T>;
+  BitLineMaker(const BitLineMaker<T> &source, int start, int count);
+  const BitLineMaker<T> *chunk_source_ = nullptr;
+  int chunk_start_ = 0;
+
   CudaContextPtr context_ = nullptr;
   int x_size_ = 0;
   int d_size_ = 0;

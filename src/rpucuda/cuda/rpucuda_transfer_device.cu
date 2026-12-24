@@ -7,7 +7,6 @@
 #include "forward_backward_pass.h"
 #include "rpu_pulsed_meta_parameter.h"
 #include "rpucuda_transfer_device.h"
-#include <limits>
 #include <memory>
 
 namespace RPU {
@@ -339,47 +338,23 @@ int TransferRPUDeviceCuda<T>::getTransferEvery(
 }
 
 /*********************************************************************************/
-template <typename T> inline int getNChunks(int m_batch, T every) {
-  if (every <= 0) {
-    return 1;
-  } else {
-    return MAX((int)(round((float)m_batch / every)), 1); // take next integer for period
-  }
-}
-
-inline int getChunkSize(int m_batch, int nchunks) {
-  return (m_batch + nchunks - 1) / nchunks; // to ensure not to have residual
-}
-
-inline uint64_t getNextTransfer(uint64_t current_update_idx, int transfer_every) {
-
-  if (transfer_every <= 0) {
-    return std::numeric_limits<uint64_t>::max();
-  }
-  return current_update_idx + transfer_every - (current_update_idx % transfer_every);
-}
-
-/*********************************************************************************/
 template <typename T>
 pwukpvec_t<T> TransferRPUDeviceCuda<T>::getUpdateKernels(
     int m_batch, int nK32, int use_bo64, bool out_trans, const PulsedUpdateMetaParameter<T> &up) {
 
-  pwukpvec_t<T> v;
+  // Size for the largest possible chunk, including batches that start between transfers.
+  const int every = getTransferEvery(0, m_batch, up);
+  const int chunk_size = every > 0 ? MIN(m_batch, every) : m_batch;
+  auto v = this->rpucuda_device_vec_[0]->getUpdateKernels(
+      chunk_size, nK32, use_bo64, out_trans, up);
 
-  // just get approx chunk size for tuning
-  int nchunks = getNChunks(m_batch, getTransferEvery(0, m_batch, up));
-  int chunk_size = getChunkSize(m_batch, nchunks);
-  // use the first device as the "FAST" device that gets updates with the true gradients.
-  v = this->rpucuda_device_vec_[0]->getUpdateKernels(chunk_size, nK32, use_bo64, out_trans, up);
-
-  if (nchunks > 1) {
-    for (auto &kpars : v) {
+  // A later batch of the same size can split even if this one does not.
+  const bool can_split = m_batch > 1 && every > 0 &&
+                         (every % m_batch != 0 || this->current_update_idx_ % m_batch != 0);
+  for (auto &kpars : v) {
+    if (can_split) {
       kpars->ensureChunk();
     }
-  }
-
-  // CWO not supported
-  for (auto &kpars : v) {
     kpars->disableCWO();
   }
 
@@ -420,89 +395,40 @@ void TransferRPUDeviceCuda<T>::runUpdateKernel(
     RPU_FATAL("A given CWO not allowed here.");
   }
 
-  // use chunking instead
+  // The first device sets the chunk boundaries. Always consume the final partial chunk.
+  const int every = getTransferEvery(0, m_batch, up);
+  int batch_start = 0;
+  while (batch_start < m_batch) {
+    const auto before = this->current_update_idx_;
+    const int remaining = m_batch - batch_start;
+    const int until_transfer = every > 0 ? every - (int)(before % every) : remaining;
+    const int count = MIN(remaining, until_transfer);
 
-  // only look at first device here as it makes no sense to transfer
-  // the higer order devices more often
-  int transfer_every = getTransferEvery(0, m_batch, up);
-  auto next_transfer = getNextTransfer(this->current_update_idx_, transfer_every);
-
-  if (next_transfer >= m_batch + this->current_update_idx_) {
-
-    // just update the whole batch we do not call kpars directly to
-    // also make possible to have non-pulsed devices. Note that only
-    // one device is directly updated with the gradients, thus
-    // tuning kpars are always unique (and valid to that rpu_device
-    // only). However, the other RPU device kernels will be tuned
-    // during transfer, since we use a seperate PWU object
-
-    this->rpucuda_device_vec_[0]->runUpdateKernel(
-        kpars, c, this->dev_weights_ptrs_[0], m_batch, blm, up, lr, dev_states, one_sided);
-
+    if (count == m_batch) {
+      // Keep the original layout, including BO64, for a single whole-batch launch.
+      this->rpucuda_device_vec_[0]->runUpdateKernel(
+          kpars, c, this->dev_weights_ptrs_[0], count, blm, up, lr, dev_states, one_sided);
+    } else {
+      const BitLineMaker<T> chunk(*blm, batch_start, count);
+      this->rpucuda_device_vec_[0]->runUpdateKernel(
+          kpars, c, this->dev_weights_ptrs_[0], count, &chunk, up, lr, dev_states, one_sided);
+    }
     if (up._currently_tuning) {
       return;
     }
 
-    this->current_update_idx_ += m_batch; // first update idx
-
-    // transfer
-    if (next_transfer == this->current_update_idx_) {
+    this->current_update_idx_ += count;
+    batch_start += count;
+    if (every > 0 && count == until_transfer) {
       transfer(1, 0, up, lr, blm->getCurrentLR());
     }
 
-    // other higher order devices
+    // Higher-order transfers remain rounded up to the end of the containing chunk.
     for (int j = 1; j < this->n_devices_ - 1; j++) {
-      // all transfer periods will be rounded up to chunk_sizes
-      auto higher_order_next_transfer =
-          getNextTransfer(this->current_update_idx_ - m_batch, getTransferEvery(j, m_batch, up));
-      if (higher_order_next_transfer <= this->current_update_idx_) {
+      const int period = getTransferEvery(j, m_batch, up);
+      if (period > 0 && period - (int)(before % period) <= count) {
         transfer(j + 1, j, up, lr, 1.0);
       }
-    }
-
-  } else {
-    // transfer is inbetween the mbatch, we need to chunk in some way
-
-    // need to do it chunkwise
-    int batch_start = 0;
-    int nK32 = blm->getNK32Current();
-    auto x_counts = blm->getXCountsData();
-    auto d_counts = blm->getDCountsData();
-    uint64_t final_update_idx = this->current_update_idx_ + m_batch;
-
-    while (next_transfer <= final_update_idx) {
-
-      int current_m_batch = (int)(next_transfer - this->current_update_idx_);
-
-      this->rpucuda_device_vec_[0]->runUpdateKernel(
-          kpars,
-          c, // same context since sequence important
-          this->dev_weights_ptrs_[0], current_m_batch, blm, up, lr, dev_states, one_sided,
-          x_counts + batch_start * this->x_size_ * nK32, // always non-trans
-          d_counts + batch_start * this->d_size_ * nK32);
-
-      if (up._currently_tuning) {
-        return;
-      }
-
-      this->current_update_idx_ += current_m_batch; // first update idx
-      batch_start += current_m_batch;
-
-      // transfer
-      if (next_transfer == this->current_update_idx_) {
-        transfer(1, 0, up, lr, blm->getCurrentLR());
-      }
-
-      // other higher order devices
-      for (int j = 1; j < this->n_devices_ - 1; j++) {
-        // all transfer periods will be rounded up to chunk_sizes
-        auto higher_order_next_transfer = getNextTransfer(
-            this->current_update_idx_ - current_m_batch, getTransferEvery(j, m_batch, up));
-        if (higher_order_next_transfer <= this->current_update_idx_) {
-          transfer(j + 1, j, up, lr, 1.0);
-        }
-      }
-      next_transfer = getNextTransfer(this->current_update_idx_, transfer_every);
     }
   }
   // only reduce at end
