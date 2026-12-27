@@ -371,3 +371,55 @@ class AnalogTileTest(ParametrizedTestCase):
             f"m_batch={m_batch} — check tuned_m_batch_ tracking in "
             f"pulsed_weight_updater.cu.",
         )
+
+    def test_update_noise_mixed_sign_counts(self):
+        """Regression test: ``dw_min_std`` must act on count words with pulses of both signs.
+
+        For ``m_batch >= 1000`` only kernels with the 64-bit count format are offered, in
+        which one word holds the pulses of several samples. The SumBoundCheck kernels apply
+        such a word in one step and dropped the Gaussian number drawn for it (issue #837).
+
+        Here every sample gives one pulse and the sign alternates from sample to sample, so
+        every word has 16 pulses up and 16 down. Without the noise no weight moves at all;
+        with it each weight change is a sum of ``m_batch`` noisy pulses with zero mean.
+
+        The update tuner picks the kernel by timing. Where it picks another kernel than
+        ``SumBC``, this test passes without exercising the fix. The tile is large enough
+        that ``SumBC`` was picked in every run on the card the test was written on.
+        """
+        if not self.use_cuda or SKIP_CUDA_TESTS:
+            raise SkipTest("64-bit count words are only used by CUDA tiles")
+
+        in_size, out_size, m_batch = 512, 64, 1024
+        dw_min, dw_min_std = 2.0**-10, 0.3
+
+        rpu_config = SingleRPUConfig(
+            device=ConstantStepDevice(
+                dw_min=dw_min,
+                dw_min_std=dw_min_std,
+                dw_min_dtod=0.0,
+                up_down_dtod=0.0,
+                w_max=1.0,
+                w_min=-1.0,
+                w_max_dtod=0.0,
+                w_min_dtod=0.0,
+            )
+        )
+
+        python_tile = self.get_tile(out_size, in_size, rpu_config)
+        # lr == dw_min: pulse trains of length 1 that always fire for |x| = |d| = 1.
+        python_tile.set_learning_rate(dw_min)
+        python_tile.set_weights(Tensor(out_size, in_size).fill_(0.0).cuda())
+
+        x_t = Tensor(m_batch, in_size).fill_(1.0)
+        x_t[1::2] = -1.0
+        d_t = Tensor(m_batch, out_size).fill_(1.0)
+        python_tile.update(x_t.cuda(), d_t.cuda())
+
+        steps = python_tile.get_weights()[0] / dw_min
+        expected_std = dw_min_std * m_batch**0.5
+        std_error_mean = expected_std / (in_size * out_size) ** 0.5
+
+        self.assertLess(abs(steps.mean().item()), 6 * std_error_mean)
+        self.assertGreater(steps.std().item(), 0.8 * expected_std)
+        self.assertLess(steps.std().item(), 1.2 * expected_std)
