@@ -132,6 +132,48 @@ TEST_P(RPUDeviceCudaTestFixture, createDevice) {
   ASSERT_TRUE(dynamic_cast<TransferRPUDeviceCuda<num_t> *>(&*rpucuda_device) != nullptr);
 }
 
+TEST_P(RPUDeviceCudaTestFixture, ReuseKernelsAcrossBatchSizes) {
+  // Count candidate queries rather than depending on GPU timing or the winning kernel.
+  struct CountingTransferDevice : TransferRPUDeviceCuda<num_t> {
+    using TransferRPUDeviceCuda<num_t>::TransferRPUDeviceCuda;
+    int queries = 0;
+
+    pwukpvec_t<num_t> getUpdateKernels(
+        int batch, int nK32, int use_bo64, bool out_trans,
+        const PulsedUpdateMetaParameter<num_t> &update) override {
+      ++queries;
+      return TransferRPUDeviceCuda<num_t>::getUpdateKernels(
+          batch, nK32, use_bo64, out_trans, update);
+    }
+  };
+
+  dp->units_in_mbatch = true;
+  dp->transfer_every = 1;
+  TransferRPUDevice<num_t> cpu(x_size, d_size, *dp, &rw_rng);
+  cpu.onSetWeights(weights);
+  CountingTransferDevice device(context, cpu);
+  CudaArray<num_t> x(context, x_size * 1001);
+  CudaArray<num_t> d(context, d_size * 1001);
+  x.setConst(1);
+  d.setConst(-1);
+  auto update = [&](int batch) {
+    up_pwu->update(
+        x.getDataConst(), d.getDataConst(), dev_weights->getData(), &device, up, 0.01, batch);
+  };
+
+  update(1000);
+  update(990); // May require switching away from transposed or BO64 counts.
+  const int warm_queries = device.queries;
+  ASSERT_GT(warm_queries, 0);
+  for (int batch : {1000, 990, 1000, 990, 1, 1000}) {
+    update(batch);
+    EXPECT_EQ(device.queries, warm_queries);
+  }
+  update(1001);
+  EXPECT_GT(device.queries, warm_queries);
+  context->synchronize();
+}
+
 TEST_P(RPUDeviceCudaTestFixture, onSetWeights) {
 
   for (int i = 0; i < this->x_size * this->d_size; i++) {

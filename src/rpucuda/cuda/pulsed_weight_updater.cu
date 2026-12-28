@@ -68,7 +68,8 @@ template <typename T>
 pwukpvec_t<T> PulsedWeightUpdater<T>::getValidUpdateKernels(
     PulsedRPUDeviceCudaBase<T> *rpucuda_device,
     int m_batch,
-    const PulsedUpdateMetaParameter<T> &up) {
+    const PulsedUpdateMetaParameter<T> &up,
+    bool require_chunk) {
   pwukpvec_t<T> v;
   for (int use_bo64 : {1, 0}) { // omit 2 (ie bo64 translation)
     for (int out_trans : {true, false}) {
@@ -76,6 +77,9 @@ pwukpvec_t<T> PulsedWeightUpdater<T>::getValidUpdateKernels(
       pwukpvec_t<T> v2 =
           rpucuda_device->getUpdateKernels(m_batch, up.getNK32Default(), use_bo64, out_trans, up);
       for (int i = 0; i < v2.size(); i++) {
+        if (require_chunk) {
+          v2[i]->ensureChunk();
+        }
         if (v2[i]->isValid()) {
           v.push_back(v2[i]);
         }
@@ -403,17 +407,19 @@ void PulsedWeightUpdater<T>::update(
     }
   }
 
-  // Retune if m_batch has grown beyond what was used during the last tuning.
-  // This prevents a kernel valid only for small m_batch (e.g. SingleFunctor,
-  // which has no batch loop) from being reused incorrectly for larger batches.
-  // A shorter transfer batch can need slices even when the previous batch was aligned.
-  const bool transfer_batch_changed =
+  // A shorter transfer batch can split even if the previous batch was aligned.
+  // Contiguous counts already support slices. Replace other layouts only once.
+  const bool need_chunk_layout =
+      m_batch < tuned_m_batch_ &&
       (update_type == DeviceUpdateType::Transfer ||
        update_type == DeviceUpdateType::BufferedTransfer) &&
-      m_batch != tuned_m_batch_;
-  if (!force_tuning && (m_batch > tuned_m_batch_ || transfer_batch_changed)) {
+      (kernel_pars_->getOutTrans() || kernel_pars_->getUseBo64());
+  // Select for the largest batch seen, but time only the actual input below.
+  // This rules out undersized kernels (e.g. SingleFunctor) when the batch grows back.
+  const int selection_batch = std::max(tuned_m_batch_, m_batch);
+  if (!force_tuning && (m_batch > tuned_m_batch_ || need_chunk_layout)) {
     force_tuning = true;
-    valid_kernels_ = getValidUpdateKernels(rpucuda_device, m_batch, up);
+    valid_kernels_ = getValidUpdateKernels(rpucuda_device, selection_batch, up, need_chunk_layout);
     if (valid_kernels_.size() == 0) {
       RPU_FATAL("Cannot find valid update kernels");
     }
@@ -430,7 +436,7 @@ void PulsedWeightUpdater<T>::update(
     this->tuneUpdate(
         kernel_pars_, valid_kernels_, x_in, d_in, dev_weights, rpucuda_device, up, lr, m_batch,
         x_trans, d_trans);
-    tuned_m_batch_ = m_batch;
+    tuned_m_batch_ = selection_batch;
   }
 
   // do update
