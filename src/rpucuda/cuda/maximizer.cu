@@ -36,12 +36,12 @@ template <> __forceinline__ __device__ float atomicMaxFP(float *addr, float valu
 
 #ifdef RPU_USE_DOUBLE
 template <> __forceinline__ __device__ double atomicMaxFP(double *addr, double value) {
-  longlong *address_as_i = (longlong *)addr;
-  longlong old = *address_as_i, assumed;
+  unsigned long long int *address_as_i = (unsigned long long int *)addr;
+  unsigned long long int old = *address_as_i, assumed;
   do {
     assumed = old;
     old = ::atomicCAS(
-        address_as_i, assumed, __double_as_longlong(::fmaxf(value, __longlong_as_double(assumed))));
+        address_as_i, assumed, __double_as_longlong(::fmax(value, __longlong_as_double(assumed))));
   } while (assumed != old);
   return __longlong_as_double(old);
 }
