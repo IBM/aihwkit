@@ -9,10 +9,18 @@ from sys import version_info
 from unittest import SkipTest
 
 from aihwkit.exceptions import ConfigError
+from aihwkit.simulator.configs import (
+    ConstantStepDevice,
+    DigitalRankUpdateRPUConfig,
+    MixedPrecisionCompound,
+    UnitCellRPUConfig,
+    VectorUnitCell,
+)
 from aihwkit.simulator.parameters import IOParameters, UpdateParameters
+from aihwkit.simulator.rpu_base import devices
 
 from .helpers.decorators import parametrize_over_tiles
-from .helpers.testcases import ParametrizedTestCase
+from .helpers.testcases import AihwkitTestCase, ParametrizedTestCase
 from .helpers.tiles import (
     FloatingPoint,
     Ideal,
@@ -168,3 +176,46 @@ class RPUConfigurationsTest(ParametrizedTestCase):
                 # exclude weights as these are not governed by construction seed
                 continue
             self.assertTrue(old.allclose(new))
+
+
+class VectorUnitCellWithoutDevicesTest(AihwkitTestCase):
+    """Tests that a vector unit cell without devices is rejected."""
+
+    def test_vector_unit_cell_without_devices(self):
+        """Test that a ``VectorUnitCell`` without devices raises an error."""
+        rpu_config = UnitCellRPUConfig(device=VectorUnitCell())
+
+        with self.assertRaises(ConfigError):
+            rpu_config.device.as_bindings(rpu_config.runtime.data_type)
+
+    def test_mixed_precision_default_device(self):
+        """Test that the default device of ``MixedPrecisionCompound`` raises an error."""
+        rpu_config = DigitalRankUpdateRPUConfig(device=MixedPrecisionCompound())
+
+        with self.assertRaises(ConfigError):
+            rpu_config.device.as_bindings(rpu_config.runtime.data_type)
+
+    def test_devices_set_after_construction(self):
+        """Test that the devices can still be set after the construction."""
+        rpu_config = UnitCellRPUConfig(device=VectorUnitCell())
+        rpu_config.device.unit_cell_devices.append(ConstantStepDevice())
+
+        tile_params = rpu_config.as_bindings()
+        device_params = rpu_config.device.as_bindings(rpu_config.runtime.data_type)
+        _ = tile_params.create_array(10, 20, device_params)
+
+        rpu_config = DigitalRankUpdateRPUConfig(device=MixedPrecisionCompound())
+        rpu_config.device.device = ConstantStepDevice()
+
+        tile_params = rpu_config.as_bindings()
+        device_params = rpu_config.device.as_bindings(rpu_config.runtime.data_type)
+        _ = tile_params.create_array(10, 20, device_params)
+
+    def test_bindings_without_devices(self):
+        """Test that the simulator rejects a vector device parameter without devices."""
+        tile_params = UnitCellRPUConfig().as_bindings()
+        device_params = devices.VectorResistiveDeviceParameter()
+
+        with self.assertRaises(RuntimeError) as context:
+            tile_params.create_array(10, 20, device_params)
+        self.assertIn("non-empty vec par", str(context.exception))

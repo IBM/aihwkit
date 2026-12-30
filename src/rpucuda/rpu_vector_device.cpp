@@ -400,6 +400,10 @@ void VectorRPUDevice<T>::populate(const VectorRPUDeviceMetaParameter<T> &p, Real
   PulsedRPUDeviceBase<T>::populate(p, rng);
 
   auto &par = getPar();
+  if (par.vec_par.empty()) {
+    // Array_3D_Get cannot allocate the weights of zero devices
+    RPU_FATAL("Expect non-empty vec par");
+  }
   allocateContainers((int)par.vec_par.size()); // will set n_devices
   resetCounters(true);
 

@@ -99,6 +99,9 @@ class VectorUnitCell(UnitCell):
         if not isinstance(self.unit_cell_devices, list):
             raise ConfigError("unit_cell_devices should be a list of devices")
 
+        if not self.unit_cell_devices:
+            raise ConfigError("VectorUnitCell needs at least one device in unit_cell_devices")
+
         for param in self.unit_cell_devices:
             device_parameters = param.as_bindings(data_type)
             if not vector_parameters.append_parameter(device_parameters):
@@ -1069,7 +1072,13 @@ class DigitalRankUpdateCell(_PrintableMixin):
     device: Union["PulsedDevice", OneSidedUnitCell, VectorUnitCell, ReferenceUnitCell] = field(
         default_factory=VectorUnitCell
     )
-    """(Analog) device that are used for forward and backward."""
+    """(Analog) device that are used for forward and backward.
+
+    Note:
+        A device needs to be given. The default is a
+        :class:`VectorUnitCell` without devices, for which a
+        ``ConfigError`` is raised when the analog tile is created.
+    """
 
     construction_seed: int = 0
     """If not ``0``, set a unique seed for hidden parameters during
