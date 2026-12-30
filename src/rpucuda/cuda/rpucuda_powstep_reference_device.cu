@@ -36,8 +36,14 @@ template <typename T> struct UpdateFunctorPowStepReference {
     }
     T &w = weight;
 
-    // first add reference:
-    w += ref;
+    // Compare in stored coordinates. Adding ref back can round to either side of a bound.
+    if (w >= wmax - ref) {
+      w = wmax;
+    } else if (w <= wmin - ref) {
+      w = wmin;
+    } else {
+      w += ref;
+    }
 
     // negative > 0 means sign < 0 and thus up-direction
     T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);                //[3] (up), [1] (down)
