@@ -183,6 +183,15 @@ class PulsedDevice(_PrintableMixin):
         relative units. For instance e.g. a setting of ``dw_min_std`` of 0.1
         would mean 10% spread around the mean and thus a resulting standard
         deviation (:math:`\sigma_\text{c-to-c}`) of ``dw_min`` * ``dw_min_std``.
+
+    Note:
+        On the GPU, the normal random numbers :math:`\xi` of the pulsed update
+        (also for ``write_noise_std``) have a reduced precision to make the
+        update faster. They closely follow the normal distribution, but never
+        exceed 4.85 standard deviations. This does not depend on the noise
+        level. For studies of very rare events, compile with the option
+        ``-DRPU_USE_EXACT_PULSE_NOISE=ON`` to use exact, but slower, normal
+        random numbers.
     """
 
     enforce_consistency: bool = True
@@ -499,6 +508,10 @@ class LinearStepDevice(PulsedDevice):
 
     and the update is done on :math:`w_{ij}` but the forward sees the
     :math:`w_\text{apparent}`.
+
+    Note:
+        On the GPU, :math:`\xi` never exceeds 4.85 standard deviations, see
+        the note for ``dw_min_std``.
     """
 
     apply_write_noise_on_set: bool = True
@@ -565,6 +578,10 @@ class SoftBoundsDevice(PulsedDevice):
 
     and the update is done on :math:`w_{ij}` but the forward sees the
     :math:`w_\text{apparent}`.
+
+    Note:
+        On the GPU, :math:`\xi` never exceeds 4.85 standard deviations, see
+        the note for ``dw_min_std``.
     """
 
     apply_write_noise_on_set: bool = True
@@ -727,6 +744,10 @@ class SoftBoundsReferenceDevice(PulsedDevice):
 
     and the update is done on :math:`w_{ij}` but the forward sees the
     :math:`w_\text{apparent}`.
+
+    Note:
+        On the GPU, :math:`\xi` never exceeds 4.85 standard deviations, see
+        the note for ``dw_min_std``.
     """
 
     apply_write_noise_on_set: bool = True
@@ -874,6 +895,10 @@ class ExpStepDevice(PulsedDevice):
 
     and the update is done on :math:`w_{ij}` but the forward sees the
     :math:`w_\text{apparent}`.
+
+    Note:
+        On the GPU, :math:`\xi` never exceeds 4.85 standard deviations, see
+        the note for ``dw_min_std``.
     """
 
     apply_write_noise_on_set: bool = True
@@ -996,6 +1021,10 @@ class PowStepDevice(PulsedDevice):
 
     and the update is done on :math:`w_{ij}` but the forward sees the
     :math:`w_\text{apparent}`.
+
+    Note:
+        On the GPU, :math:`\xi` never exceeds 4.85 standard deviations, see
+        the note for ``dw_min_std``.
     """
 
     apply_write_noise_on_set: bool = True
@@ -1230,6 +1259,10 @@ class PiecewiseStepDevice(PulsedDevice):
 
     and the update is done on :math:`w_{ij}` but the forward sees the
     :math:`w_\text{apparent}`.
+
+    Note:
+        On the GPU, :math:`\xi` never exceeds 4.85 standard deviations, see
+        the note for ``dw_min_std``.
     """
 
     apply_write_noise_on_set: bool = True

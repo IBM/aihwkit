@@ -293,8 +293,13 @@ __device__ __forceinline__ void prepareFunctor(UpdateFunctor &, const param4_t &
 
    -- The radius and the angle use 16 bits each, so that only one random integer is needed.
       The largest possible absolute value is 4.85.
-   -- Uses the fast hardware approximations of log, sqrt, sin, and cos. */
+   -- Uses the fast hardware approximations of log, sqrt, sin, and cos.
+
+   Compile with RPU_USE_EXACT_PULSE_NOISE to use curand_normal instead. */
 __device__ __forceinline__ float fastNormal(curandState *state) {
+#ifdef RPU_USE_EXACT_PULSE_NOISE
+  return curand_normal(state);
+#else
   if (state->boxmuller_flag == EXTRA_FLAG_NORMAL) {
     state->boxmuller_flag = 0;
     return state->boxmuller_extra;
@@ -309,6 +314,7 @@ __device__ __forceinline__ float fastNormal(curandState *state) {
   state->boxmuller_extra = radius * __cosf(angle);
   state->boxmuller_flag = EXTRA_FLAG_NORMAL;
   return radius * __sinf(angle);
+#endif
 }
 
 /*********************************************************************************/

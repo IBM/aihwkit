@@ -16,6 +16,8 @@ option(RPU_USE_DOUBLE "EXPERIMENTAL: Build DOUBLE support" OFF)
 option(RPU_PARAM_FP16 "EXPERIMENTAL: Use FP16 for (4 + 2) CUDA params" OFF)
 option(RPU_BFLOAT_AS_FP16 "EXPERIMENTAL: Use bfloat instead of half for FP16 (only supported for A100+, CUDA 12)" OFF)
 
+option(RPU_USE_EXACT_PULSE_NOISE "Use the exact (but slower) normal random numbers for the noise of the pulsed CUDA update" OFF)
+
 option(RPU_DEBUG "Enable debug printing" OFF)
 option(RPU_USE_FASTMOD "Use fast mod" OFF)
 option(RPU_USE_FASTRAND "Use fastrand" OFF)
@@ -123,6 +125,11 @@ if(USE_CUDA)
     add_compile_definitions(RPU_PARAM_FP16)
     message(STATUS "Use FP16 parameters for CUDA (for all RPU number types).")
   endif(RPU_PARAM_FP16)
+
+  if (RPU_USE_EXACT_PULSE_NOISE)
+    add_compile_definitions(RPU_USE_EXACT_PULSE_NOISE)
+    message(STATUS "Use exact normal random numbers for the pulsed CUDA update.")
+  endif(RPU_USE_EXACT_PULSE_NOISE)
 
   target_link_libraries(RPU_GPU RPU_CPU cublas curand ${RPU_DEPENDENCY_LIBS})
   if(WIN32)

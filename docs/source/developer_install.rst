@@ -335,26 +335,28 @@ Compilation flags
 There are several ``cmake`` options that can be used for customizing the
 compilation process:
 
-==========================  ========================================================  ==================
-Flag                        Description                                               Default
-==========================  ========================================================  ==================
-``USE_CUDA``                Build with CUDA support                                   ``$USE_CUDA`` env
-                                                                                      (``OFF`` if unset)
-``RPU_BLAS``                BLAS backend of choice (``OpenBLAS``, ``MKL``, or         ``OpenBLAS``
-                            ``Accelerate`` on macOS)
-``RPU_CUDA_ARCHITECTURES``  Target CUDA architectures. Builds in the source tree      ``75;80;89;120``
-                            use the ones of the GPUs on the machine, if any
-``RPU_CXX_STANDARD``        C++ standard (``17`` or ``20``)                           auto-detected
-``BUILD_TEST``              Build the C++ test binaries                               ``OFF``
-``BUILD_EXTENSION``         Build the additional C++ torch operators
-                            (``aihwkit.extension``)                                   ``OFF``
-``RPU_USE_TORCH_BUFFERS``   Use torch (cached) memory buffers in the CUDA simulator   ``ON``
-``RPU_USE_FASTMOD``         Use fast mod                                              ``OFF``
-``RPU_USE_FASTRAND``        Use fastrand                                              ``OFF``
-``RPU_DEBUG``               Enable debug printing                                     ``OFF``
-``RPU_USE_DOUBLE``          Experimental: add ``double`` support                      ``OFF``
-``RPU_USE_FP16``            Experimental: add half precision support (CUDA only)      ``OFF``
-==========================  ========================================================  ==================
+=============================  ========================================================  ==================
+Flag                           Description                                               Default
+=============================  ========================================================  ==================
+``USE_CUDA``                   Build with CUDA support                                   ``$USE_CUDA`` env
+                                                                                         (``OFF`` if unset)
+``RPU_BLAS``                   BLAS backend of choice (``OpenBLAS``, ``MKL``, or         ``OpenBLAS``
+                               ``Accelerate`` on macOS)
+``RPU_CUDA_ARCHITECTURES``     Target CUDA architectures. Builds in the source tree      ``75;80;89;120``
+                               use the ones of the GPUs on the machine, if any
+``RPU_CXX_STANDARD``           C++ standard (``17`` or ``20``)                           auto-detected
+``BUILD_TEST``                 Build the C++ test binaries                               ``OFF``
+``BUILD_EXTENSION``            Build the additional C++ torch operators
+                               (``aihwkit.extension``)                                   ``OFF``
+``RPU_USE_TORCH_BUFFERS``      Use torch (cached) memory buffers in the CUDA simulator   ``ON``
+``RPU_USE_FASTMOD``            Use fast mod                                              ``OFF``
+``RPU_USE_FASTRAND``           Use fastrand                                              ``OFF``
+``RPU_USE_EXACT_PULSE_NOISE``  Exact (but slower) normal random numbers for the noise    ``OFF``
+                               of the pulsed update (CUDA only)
+``RPU_DEBUG``                  Enable debug printing                                     ``OFF``
+``RPU_USE_DOUBLE``             Experimental: add ``double`` support                      ``OFF``
+``RPU_USE_FP16``               Experimental: add half precision support (CUDA only)      ``OFF``
+=============================  ========================================================  ==================
 
 The C++ standard is taken from the installed ``PyTorch`` headers when
 ``RPU_CXX_STANDARD`` is not set: ``torch`` releases up to ``2.13`` are built
