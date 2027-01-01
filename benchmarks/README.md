@@ -47,3 +47,26 @@ are also soft-bounds devices, but with other parameters (used for `baseline.json
 
 `--dw-min-std 0` and `--write-noise-std 0` switch off the pulse noise / write noise of the
 devices, which shows how much of the update is spent on random numbers.
+
+## `bench_lenet5_training.py`
+
+Trains LeNet5 on MNIST as in `examples/04_lenet5_training.py` with AGAD, Chopped-TTv2, TTv2, and
+in floating point (`fp`) as reference. It prints the time of a training step and of its forward,
+backward and update, the test error, and the slowest CUDA kernels of the update:
+
+```bash
+python benchmarks/bench_lenet5_training.py --label new --output lenet5.json
+```
+
+To compare with another version of the kernels, compile that version in a second folder, and run
+the same script with it:
+
+```bash
+git worktree add ../aihwkit_old <commit>
+(cd ../aihwkit_old && USE_CUDA=ON python setup.py build_ext --inplace)
+PYTHONPATH=../aihwkit_old/src python benchmarks/bench_lenet5_training.py \
+    --label old --output lenet5_old.json
+```
+
+The `commit` in the output is the one of the library that was used. `--transfer-every` changes the
+number of vectors between two transfers, which is 1 in the example.

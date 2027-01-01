@@ -1,0 +1,289 @@
+# -*- coding: utf-8 -*-
+
+# (C) Copyright 2026 IBM. All Rights Reserved.
+#
+# Licensed under the MIT license. See LICENSE file in the project root for details.
+
+"""Benchmark the training of LeNet5 on MNIST with AGAD, Chopped-TTv2, and TTv2.
+
+Network, devices, and hyper-parameters are those of ``examples/04_lenet5_training.py``. The only
+difference is that the images are kept in GPU memory, so that loading them does not take time.
+
+For each learning rule, it measures
+
+1. the time of a training step, and the test error, when training for some epochs,
+2. the time of forward, backward, and update, with the GPU synchronized in between, and
+3. the CUDA kernels that take most of the update, with the torch profiler.
+
+The convolutions update their (small) matrices with one vector for each position of the kernel,
+so that a mini-batch of 8 images has 4608 vectors for the first layer.
+
+Example::
+
+    python benchmarks/bench_lenet5_training.py --output lenet5.json
+"""
+
+import argparse
+import json
+import os
+import statistics
+import subprocess
+import tempfile
+import time
+from typing import Any, Callable, Dict, List, Tuple
+
+import torch
+from torch import Tensor, nn
+from torch.nn.functional import cross_entropy
+from torch.profiler import ProfilerActivity, profile, record_function
+from torchvision import datasets
+
+import aihwkit
+from aihwkit.nn import AnalogConv2d, AnalogLinear, AnalogSequential
+from aihwkit.optim import AnalogSGD
+from aihwkit.simulator.configs import (
+    FloatingPointRPUConfig,
+    SoftBoundsReferenceDevice,
+    build_config,
+)
+from bench_transfer_update import RANGE_PREFIX, aihwkit_has_cuda, analyze_trace, get_environment
+
+CONFIGS = {"agad": "agad", "cttv2": "c-ttv2", "ttv2": "ttv2", "fp": None}  # fp: as reference
+PHASES = ("forward", "backward", "update")
+Data = Tuple[Tensor, Tensor]
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse the command line."""
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--configs", nargs="+", choices=list(CONFIGS), default=list(CONFIGS))
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--max-steps", type=int, help="stop each epoch early, for a quick check")
+    parser.add_argument("--learning-rate", type=float, default=0.01)
+    parser.add_argument("--dw-min", type=float, default=0.05, help="step size of the devices")
+    parser.add_argument("--transfer-every", type=float, help="override, in number of vectors")
+    parser.add_argument("--warmup", type=int, default=100, help="first steps, not timed")
+    parser.add_argument("--phase-steps", type=int, default=200, help="steps to time the phases")
+    parser.add_argument("--profile-steps", type=int, default=5, help="0 disables the profiler")
+    parser.add_argument("--top", type=int, default=8, help="number of kernels to print")
+    parser.add_argument("--data", default=os.path.join("data", "DATASET"), help="MNIST folder")
+    parser.add_argument("--device", default="cuda", help="'cpu' only checks that the script runs")
+    parser.add_argument("--label", default="", help="free text stored in the output")
+    parser.add_argument("--output", help="write all results to this JSON file")
+    return parser.parse_args()
+
+
+def get_library_commit() -> str:
+    """Commit of the aihwkit that is used, which might be in another folder than this script."""
+    command = ["git", "describe", "--always", "--dirty"]
+    folder = os.path.dirname(os.path.abspath(aihwkit.__file__))
+    try:
+        result = subprocess.run(command, cwd=folder, capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return result.stdout.strip()
+
+
+def load_mnist(path: str, train: bool, device: torch.device) -> Data:
+    """Load all images and labels to the device."""
+    data = datasets.MNIST(path, download=True, train=train)
+    return data.data.unsqueeze(1).float().div(255).to(device), data.targets.to(device)
+
+
+def create_rpu_config(name: str, args: argparse.Namespace) -> Any:
+    """Create the configuration as in the example."""
+    if CONFIGS[name] is None:
+        return FloatingPointRPUConfig()
+    rpu_config = build_config(CONFIGS[name], device=SoftBoundsReferenceDevice(dw_min=args.dw_min))
+    if args.transfer_every is not None:
+        rpu_config.device.transfer_every = args.transfer_every
+    return rpu_config
+
+
+def create_network(rpu_config: Any) -> nn.Module:
+    """LeNet5 of the example."""
+    return AnalogSequential(
+        AnalogConv2d(1, 16, kernel_size=5, stride=1, rpu_config=rpu_config),
+        nn.Tanh(),
+        nn.MaxPool2d(kernel_size=2),
+        AnalogConv2d(16, 32, kernel_size=5, stride=1, rpu_config=rpu_config),
+        nn.Tanh(),
+        nn.MaxPool2d(kernel_size=2),
+        nn.Tanh(),
+        nn.Flatten(),
+        AnalogLinear(512, 128, rpu_config=rpu_config),
+        nn.Tanh(),
+        AnalogLinear(128, 10, rpu_config=rpu_config),
+        nn.LogSoftmax(dim=1),
+    )
+
+
+class Trainer:
+    """Trains one network."""
+
+    def __init__(self, rpu_config: Any, train_data: Data, args: argparse.Namespace):
+        torch.manual_seed(1)
+        self.args = args
+        self.images, self.labels = train_data
+        self.device = self.images.device
+        self.model = create_network(rpu_config).to(self.device)
+        self.optimizer = AnalogSGD(self.model.parameters(), lr=args.learning_rate)
+        self.optimizer.regroup_param_groups(self.model)
+        self.loss = torch.zeros((), device=self.device)
+
+    def sync(self) -> None:
+        """Wait for the GPU."""
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+
+    def get_batches(self) -> List[Tensor]:
+        """Shuffled indices of the images, without an incomplete last mini-batch."""
+        batches = torch.randperm(len(self.images), device=self.device).split(self.args.batch_size)
+        n_steps = len(self.images) // self.args.batch_size
+        return list(batches[: min(n_steps, self.args.max_steps or n_steps)])
+
+    def get_phases(self, batch: Tensor) -> Dict[str, Callable]:
+        """The phases of one training step, to be called one after the other."""
+
+        def forward() -> None:
+            self.optimizer.zero_grad()
+            self.loss = cross_entropy(self.model(self.images[batch]), self.labels[batch])
+
+        return {
+            "forward": forward,
+            "backward": lambda: self.loss.backward(),  # pylint: disable=unnecessary-lambda
+            "update": self.optimizer.step,
+        }
+
+    def train_epoch(self) -> Dict[str, float]:
+        """Train one epoch, and time all steps after the warm-up (kernel tuning) together."""
+        self.model.train()
+        batches = self.get_batches()
+        warmup = min(self.args.warmup, len(batches) // 2)
+        total_loss = torch.zeros((), device=self.device)
+        start = 0.0
+        for i, batch in enumerate(batches):
+            if i == warmup:
+                self.sync()
+                start = time.perf_counter()
+            for phase in self.get_phases(batch).values():
+                phase()
+            total_loss += self.loss.detach()
+        self.sync()
+        return {
+            "step_ms": 1e3 * (time.perf_counter() - start) / (len(batches) - warmup),
+            "train_loss": total_loss.item() / len(batches),
+        }
+
+    def get_test_error(self, test_data: Data) -> float:
+        """Test error in percent."""
+        self.model.eval()
+        n_correct = 0
+        with torch.no_grad():
+            for images, labels in zip(*(data.split(500) for data in test_data)):
+                n_correct += (self.model(images).argmax(dim=1) == labels).sum().item()
+        return 100 * (1 - n_correct / len(test_data[0]))
+
+    def time_phases(self) -> Dict[str, float]:
+        """Median wall-clock time in ms of each phase, synchronized before and after."""
+        self.model.train()
+        times: Dict[str, List[float]] = {phase: [] for phase in PHASES}
+        for batch in self.get_batches()[: self.args.phase_steps]:
+            for name, phase in self.get_phases(batch).items():
+                self.sync()
+                start = time.perf_counter()
+                phase()
+                self.sync()
+                times[name].append(1e3 * (time.perf_counter() - start))
+        return {name: statistics.median(values) for name, values in times.items()}
+
+    def profile_update(self) -> Dict[str, Any]:
+        """Average over the CUDA kernels of the update of all layers."""
+        self.model.train()
+        activities = [ProfilerActivity.CPU]
+        if self.device.type == "cuda":
+            activities.append(ProfilerActivity.CUDA)
+        with profile(activities=activities) as prof:
+            for i, batch in enumerate(self.get_batches()[: self.args.profile_steps]):
+                phases = self.get_phases(batch)
+                phases["forward"]()
+                phases["backward"]()
+                self.sync()
+                time.sleep(0.001)  # separates the phases, see RANGE_SLACK_US
+                with record_function("{}_{}".format(RANGE_PREFIX, i)):
+                    phases["update"]()
+                    self.sync()
+                time.sleep(0.001)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            trace_file = os.path.join(tmp_dir, "trace.json")
+            prof.export_chrome_trace(trace_file)
+            with open(trace_file, encoding="utf-8") as file:
+                return analyze_trace(json.load(file)["traceEvents"], staged=False)
+
+
+def run_config(
+    name: str, train_data: Data, test_data: Data, args: argparse.Namespace
+) -> Dict[str, Any]:
+    """Train with one learning rule."""
+    print("\n=== {}, batch {}".format(name, args.batch_size), flush=True)
+    trainer = Trainer(create_rpu_config(name, args), train_data, args)
+    result: Dict[str, Any] = {"config": name, "batch_size": args.batch_size, "epochs": []}
+    for i in range(args.epochs):
+        epoch = trainer.train_epoch()
+        epoch["test_error"] = trainer.get_test_error(test_data)
+        result["epochs"].append(epoch)
+        print(
+            "epoch {}: {:.3f} ms per step, train loss {:.4f}, test error {:.2f} %".format(
+                i + 1, epoch["step_ms"], epoch["train_loss"], epoch["test_error"]
+            ),
+            flush=True,
+        )
+    result["phases_ms"] = trainer.time_phases()
+    print("  ".join("{} {:.3f} ms".format(*item) for item in result["phases_ms"].items()))
+    if args.profile_steps > 0:
+        result["update_profile"] = trainer.profile_update()
+        for kernel in result["update_profile"]["kernels"][: args.top]:
+            print("{us:>10.1f} us {calls:>6.1f}x  ".format(**kernel) + kernel["name"][:110])
+    return result
+
+
+def print_summary(results: List[Dict[str, Any]]) -> None:
+    """Print one line for each learning rule."""
+    columns = ("config", "step ms", *(phase + " ms" for phase in PHASES), "test error %")
+    print("\n" + "".join("{:>14}".format(column) for column in columns))
+    for result in results:
+        values = [
+            result["epochs"][-1]["step_ms"],
+            *(result["phases_ms"][phase] for phase in PHASES),
+            result["epochs"][-1]["test_error"],
+        ]
+        line = "".join("{:>14.3f}".format(value) for value in values)
+        print("{:>14}".format(result["config"]) + line)
+
+
+def main() -> None:
+    """Train with all learning rules."""
+    args = parse_args()
+    device = torch.device(args.device)
+    if device.type == "cuda" and not (torch.cuda.is_available() and aihwkit_has_cuda()):
+        raise SystemExit("Needs a GPU and an aihwkit build with CUDA (see --device cpu).")
+
+    environment = get_environment(device, args)
+    environment["commit"] = get_library_commit()
+    print(json.dumps(environment, indent=2))
+    train_data = load_mnist(args.data, True, device)
+    test_data = load_mnist(args.data, False, device)
+    results = [run_config(name, train_data, test_data, args) for name in args.configs]
+    print_summary(results)
+
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as file:
+            json.dump({"environment": environment, "results": results}, file, indent=2)
+        print("\nWrote {}".format(args.output))
+
+
+if __name__ == "__main__":
+    main()
