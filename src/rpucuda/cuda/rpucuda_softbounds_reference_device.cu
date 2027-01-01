@@ -13,6 +13,17 @@ namespace RPU {
 
 template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
 
+  // the divisions are costly and thus only done once per weight
+  T slope_down = (T)0.0;
+  T slope_up = (T)0.0;
+
+  __device__ __forceinline__ void prepare(const param4_t &par_4) {
+    T wmin = par_4.x; // [0]
+    T wmax = par_4.z; // [2]
+    slope_down = (wmin < (T)0.0) ? (T)par_4.y / wmin : (T)0.0;
+    slope_up = (wmax > (T)0.0) ? -(T)par_4.w / wmax : (T)0.0;
+  }
+
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
       uint32_t n,
@@ -35,19 +46,8 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
     T ref = reference_2.x;
 
     // negative > 0 means going up here ...
-
-    T lin_a = (T)0.0, lin_dw = (T)0.0;
-    if (negative == 0) {
-      lin_dw = -(T)par_4.y; // [1]
-      if (wmin < (T)0.0) {
-        lin_a = -lin_dw / wmin;
-      }
-    } else {
-      lin_dw = (T)par_4.w; // [3]
-      if (wmax > (T)0.0) {
-        lin_a = -lin_dw / wmax;
-      }
-    }
+    T lin_dw = (negative == 0) ? -(T)par_4.y : (T)par_4.w;
+    T lin_a = (negative == 0) ? slope_down : slope_up;
 
     w += ref;
 
@@ -92,6 +92,17 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
 
 template <typename T> struct UpdateFunctorSoftBoundsReferenceAdd {
 
+  // the divisions are costly and thus only done once per weight
+  T slope_down = (T)0.0;
+  T slope_up = (T)0.0;
+
+  __device__ __forceinline__ void prepare(const param4_t &par_4) {
+    T wmin = par_4.x; // [0]
+    T wmax = par_4.z; // [2]
+    slope_down = (wmin < (T)0.0) ? (T)par_4.y / wmin : (T)0.0;
+    slope_up = (wmax > (T)0.0) ? -(T)par_4.w / wmax : (T)0.0;
+  }
+
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
       uint32_t n,
@@ -112,18 +123,9 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceAdd {
     T wmin = par_4.x; // [0]
     T ref = reference_2.x;
 
-    T lin_a = (T)0.0, lin_dw = (T)0.0;
-    if (negative == 0) {
-      lin_dw = -(T)par_4.y; // [1]
-      if (wmin < (T)0.0) {
-        lin_a = -lin_dw / wmin;
-      }
-    } else {
-      lin_dw = (T)par_4.w; // [3]
-      if (wmax > (T)0.0) {
-        lin_a = -lin_dw / wmax;
-      }
-    }
+    // negative > 0 means going up here ...
+    T lin_dw = (negative == 0) ? -(T)par_4.y : (T)par_4.w;
+    T lin_a = (negative == 0) ? slope_down : slope_up;
 
     w += ref;
 

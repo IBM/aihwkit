@@ -84,7 +84,7 @@ getIdxToLoad<false>(int batch_index, int count_index, int sz, int m_batch, int c
 #define DEFINE_GETNFROMCOUNT32(ONE_SIDED, OS_ADD)                                                  \
   template <>                                                                                      \
   __device__ __forceinline__ void getNfromCount<ONE_SIDED COMMA uint32_t>(                         \
-      uint32_t &n, uint32_t &negative, bool &mixed, uint32_t *x_ptr, uint32_t *d_ptr, int nK32,    \
+      uint32_t & n, uint32_t & negative, bool &mixed, uint32_t *x_ptr, uint32_t *d_ptr, int nK32,  \
       int shared_x_offset, int shared_d_offset, bool enforce_mixed) {                              \
     uint32_t x = *x_ptr;                                                                           \
     uint32_t d = *d_ptr;                                                                           \
@@ -129,7 +129,7 @@ DEFINE_GETNFROMCOUNT32(
 #define DEFINE_GETNFROMCOUNTFP(FPTYPE, ONE_SIDED, OS_ADD)                                          \
   template <>                                                                                      \
   __device__ __forceinline__ void getNfromCount<ONE_SIDED COMMA FPTYPE>(                           \
-      uint32_t &n, uint32_t &negative, bool &mixed, FPTYPE *x_ptr, FPTYPE *d_ptr, int nK32,        \
+      uint32_t & n, uint32_t & negative, bool &mixed, FPTYPE *x_ptr, FPTYPE *d_ptr, int nK32,      \
       int shared_x_offset, int shared_d_offset, bool enforce_mixed) {                              \
     FPTYPE x = *x_ptr;                                                                             \
     FPTYPE d = *d_ptr;                                                                             \
@@ -197,7 +197,7 @@ DEFINE_GETNFROMCOUNTFP(
 #define DEFINE_GETNFROMCOUNT64(ONE_SIDED, OS_ADD)                                                  \
   template <>                                                                                      \
   __device__ __forceinline__ void getNfromCount<ONE_SIDED COMMA uint64_t>(                         \
-      uint32_t &n, uint32_t &negative, bool &mixed, uint64_t *x_ptr, uint64_t *d_ptr, int nK32,    \
+      uint32_t & n, uint32_t & negative, bool &mixed, uint64_t *x_ptr, uint64_t *d_ptr, int nK32,  \
       int shared_x_offset, int shared_d_offset, bool enforce_mixed) {                              \
     /* -- nK32 is ignored (assumed 1). larger K will be in put into the batch order*/              \
     /* -- this is the bit-wise negative version */                                                 \
@@ -237,6 +237,16 @@ DEFINE_GETNFROMCOUNT64(1, data &= neg; neg = ~0;);
 #undef DEFINE_GETNFROMCOUNT64
 #undef COMMA
 
+// Functors can implement "prepare(par_4)" to pre-compute values for the current weight, which are
+// then used for all its pulses. It is called once after the parameters of the weight are loaded.
+template <typename UpdateFunctor>
+__device__ __forceinline__ auto prepareFunctor(UpdateFunctor &up_fun, const param4_t &par_4, int)
+    -> decltype(up_fun.prepare(par_4)) {
+  up_fun.prepare(par_4);
+}
+template <typename UpdateFunctor>
+__device__ __forceinline__ void prepareFunctor(UpdateFunctor &, const param4_t &, long) {}
+
 #define RPU_FUNCTOR_INIT_VARS                                                                      \
   T w = 0;                                                                                         \
   param4_t par_4;                                                                                  \
@@ -264,6 +274,7 @@ DEFINE_GETNFROMCOUNT64(1, data &= neg; neg = ~0;);
     if (use_par_1) {                                                                               \
       par_1 = params_1[idx];                                                                       \
     }                                                                                              \
+    prepareFunctor(up_fun, par_4, 0);                                                              \
   }
 
 /*********************************************************************************/
@@ -1120,25 +1131,13 @@ __global__ void kernelUpdateWBatchSharedFunctor(
 /*********************************************************************************/
 // general shared version for functor update with intermediate weight output
 
-// helper function: Test whether weight is to be stored
+// helper function: whether the weight belongs to the row / column that is currently read out
 __device__ __forceinline__ bool isWeightOutputVal(
-    const int x_index,
-    const int d_index,
-    const int i_weight_output,
-    const int val_start,
-    const bool wo_column,
-    const int x_size,
-    const int d_size) {
-  if (wo_column) {
-    // loops through x, all d
-    int val_weight_output = (i_weight_output + val_start) % x_size;
-    return x_index == val_weight_output;
-  } else {
-    // loops through d, all x
-    int val_weight_output = (i_weight_output + val_start) % d_size;
-    return d_index == val_weight_output;
-  }
+    const int x_index, const int d_index, const int val_weight_output, const bool wo_column) {
+  // column: loops through x, all d. Otherwise: loops through d, all x
+  return (wo_column ? x_index : d_index) == val_weight_output;
 }
+
 // helper function: whether after the current batch a weight output is needed
 template <typename count_t>
 __device__ __forceinline__ uint32_t isWeightOutputBatch(
@@ -1236,7 +1235,8 @@ __device__ __forceinline__ int getWeightOutputIdx(
 template <typename T>
 __device__ __forceinline__ void updateChopper(
     bool &current_chop_neg,
-    int i_weight_output,
+    const int i_weight_output,
+    const int val_weight_output, // equal to (i_weight_output + val_start) % in_size
     chop_t &x_chop,
     chop_t &d_chop,
     float *x_switching_probs,
@@ -1245,7 +1245,6 @@ __device__ __forceinline__ void updateChopper(
     const int d_index,
     const int x_size,
     const int d_size,
-    const int val_start,
     const bool wo_column,
     const T in_chop_prob,
     const T out_chop_prob,
@@ -1253,7 +1252,6 @@ __device__ __forceinline__ void updateChopper(
   if (wo_column) {
     // in is x, out is d
     // in chopper:
-    int val_weight_output = (i_weight_output + val_start) % x_size;
     if (x_index == val_weight_output && in_chop_prob > (T)0.0) {
       if (x_switching_probs == nullptr) {
         int i_every = (int)ceilf((T)1.0 / in_chop_prob);
@@ -1272,7 +1270,6 @@ __device__ __forceinline__ void updateChopper(
   } else {
     // in is d, out is x
     // in chopper:
-    int val_weight_output = (i_weight_output + val_start) % d_size;
     if (d_index == val_weight_output && in_chop_prob > (T)0.0) {
       if (d_switching_probs == nullptr) {
         int i_every = (int)ceil((T)1.0 / in_chop_prob);
@@ -1293,7 +1290,7 @@ __device__ __forceinline__ void updateChopper(
 }
 
 #define RPU_SAVE_WEIGHT_OUTPUT                                                                     \
-  if (isWeightOutputVal(x_index, d_index, i_weight_output, wo_val_start, wo_column, xsz, dsz)) {   \
+  if (isWeightOutputVal(x_index, d_index, val_weight_output, wo_column)) {                         \
     int wo_idx = getWeightOutputIdx(                                                               \
         x_index, d_index, i_weight_output, wo_column, xsz, dsz, n_wo, wo_val_start,                \
         wo_flexible_in_size);                                                                      \
@@ -1307,9 +1304,14 @@ __device__ __forceinline__ void updateChopper(
     }                                                                                              \
   }                                                                                                \
   updateChopper(                                                                                   \
-      current_chop_neg, i_weight_output, x_chop, d_chop, x_switching_probs, d_switching_probs,     \
-      x_index, d_index, xsz, dsz, wo_val_start, wo_column, in_chop_prob, out_chop_prob,            \
-      nwo_counter - n_weight_outputs);
+      current_chop_neg, i_weight_output, val_weight_output, x_chop, d_chop, x_switching_probs,     \
+      d_switching_probs, x_index, d_index, xsz, dsz, wo_column, in_chop_prob, out_chop_prob,       \
+      nwo_counter - n_weight_outputs);                                                             \
+  i_weight_output++;                                                                               \
+  val_weight_output++;                                                                             \
+  if (val_weight_output == wo_in_size) {                                                           \
+    val_weight_output = 0;                                                                         \
+  }
 
 template <
     typename T,
@@ -1407,6 +1409,12 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
   const T in_chop_prob = in_chop_prob_in;
   const T out_chop_prob = out_chop_prob_in;
 
+  // Counters, as the modulo would be costly when evaluated for each weight and each batch
+  const int wo_in_size = wo_column ? xsz : dsz;
+  int val_weight_output = wo_val_start % wo_in_size;
+  // number of batches until the next weight output. Zero means never
+  int wo_countdown = (n_wo > 0 && wo_every > 0) ? wo_every - wo_batch_start % wo_every : 0;
+
   if (within_range) {
     RPU_FUNCTOR_LOAD_PARAMS;
     if (x_chopper_in) {
@@ -1450,10 +1458,18 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
 
         RPU_UWBS_LOAD_COUNTS_N(count_t, true);
 
-        int current_batch = i_load_batch + i_stride;
-        uint32_t weight_output_signal = isWeightOutputBatch<count_t>(
-            current_batch, wo_every, wo_batch_start, n_wo, BL, weight_output_signals_shared,
-            i_load_batch, org_m_batch);
+        uint32_t weight_output_signal = 0;
+        if (std::is_same<count_t, uint64_t>::value) {
+          weight_output_signal = isWeightOutputBatch<count_t>(
+              i_load_batch + i_stride, wo_every, wo_batch_start, n_wo, BL,
+              weight_output_signals_shared, i_load_batch, org_m_batch);
+        } else if (wo_countdown > 0) {
+          wo_countdown--;
+          if (wo_countdown == 0) {
+            weight_output_signal = 1;
+            wo_countdown = wo_every;
+          }
+        }
 
         if (mixed) {
           // this is enforced for uint64 and never happens
@@ -1471,8 +1487,6 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
               // do the weight_output
 
               RPU_SAVE_WEIGHT_OUTPUT;
-
-              i_weight_output++;
             }
           }
         } else { // not mixed. This can only happen for u_int32 and
@@ -1496,8 +1510,6 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
           if (weight_output_signal) {
 
             RPU_SAVE_WEIGHT_OUTPUT;
-
-            i_weight_output++;
           }
         }
       } // batch
