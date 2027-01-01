@@ -942,7 +942,8 @@ __device__ __forceinline__ void getCountsSimpleLoop<uint32_t>(
   int nn = (nK32m1_local > 0) ? 31 : K;
   if (value >= 1.0f) {
     // All K pulses fire deterministically; avoid K RNG draws.
-    ballot |= (0xfffffffeu >> (31 - nn));
+    // Set bits 1..nn without touching bit 0 (the negative sign bit).
+    ballot |= ((0xffffffffu >> (32 - nn)) << 1);
     *c = ballot;
     if (nK32 > 1) {
       int offset = 0;
