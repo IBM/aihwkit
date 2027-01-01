@@ -15,7 +15,7 @@ else()
   target_link_libraries(${python_module_name} PRIVATE RPU_CPU)
 endif()
 
-install(TARGETS ${python_module_name} DESTINATION "src/aihwkit/simulator")
+install(TARGETS ${python_module_name} DESTINATION "aihwkit/simulator")
 
 add_custom_command(TARGET ${python_module_name} POST_BUILD
   COMMAND stubgen --module "src/aihwkit/simulator" --output .

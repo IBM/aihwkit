@@ -17,6 +17,13 @@ The format is based on [Keep a Changelog], and this project adheres to
 ### Added
 
 * Compile the C++/CUDA library with `pip install -e . --no-build-isolation`, optionally with CUDA (`USE_CUDA=ON`) for the detected GPU architectures, and with `cmake` options passed through the `CMAKE_ARGS` environment variable
+* Support Apple's Accelerate framework as BLAS backend on macOS with `-DRPU_BLAS=Accelerate`
+
+### Fixed
+
+* Support `scikit-build` 1.x, and stop with a clear message if it is missing when installing with `--no-build-isolation`
+* Find `OpenBLAS` installed with Homebrew on Apple silicon
+* Declare all packages needed for compiling (`setuptools`, `wheel`, `ninja`) as dependencies, add `datasets` and `wandb` to the `examples` extra, and add the missing `visualization` and `fitting` extras
 
 ## [1.2.0] - 2026/10/21
 

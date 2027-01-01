@@ -26,7 +26,7 @@ option(RPU_USE_TORCH_BUFFERS "Use torch buffers for RPUCuda" ON)
 # builds with C++17, torch >= 2.14 requires C++20.
 set(RPU_CXX_STANDARD "" CACHE STRING "C++ standard (17, 20). Empty: detect from torch headers")
 
-set(RPU_BLAS "OpenBLAS" CACHE STRING "BLAS backend of choice (OpenBLAS, MKL)")
+set(RPU_BLAS "OpenBLAS" CACHE STRING "BLAS backend of choice (OpenBLAS, MKL, Accelerate)")
 set(RPU_CUDA_ARCHITECTURES "75;80;89;120" CACHE STRING "Target CUDA architectures")
 
 # Append the virtualenv library path to cmake.
@@ -216,7 +216,7 @@ if (BUILD_EXTENSION)
     target_link_libraries(${extension_module_name} PRIVATE AIHWKIT_EXTENSION_OPS)
   endif()
 
-  install(TARGETS ${extension_module_name} DESTINATION "src/aihwkit/extension")
+  install(TARGETS ${extension_module_name} DESTINATION "aihwkit/extension")
 
   add_custom_command(TARGET ${extension_module_name} POST_BUILD
     COMMAND stubgen --module "src/aihwkit/extension" --output .

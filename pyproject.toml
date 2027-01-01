@@ -2,7 +2,7 @@
 requires = [
   "setuptools >= 77.0.0",
   "wheel",
-  "scikit-build >= 0.18.1, < 1",
+  "scikit-build >= 0.18.1",
   "pybind11 >= 3.0.1",
   "ninja",
   "cmake >= 4.2.1",
@@ -14,8 +14,13 @@ build-backend = "setuptools.build_meta"
 name = "aihwkit"
 dynamic = ["version"]
 dependencies = [
+  # Needed for compiling with `pip install -e . --no-build-isolation`, keep in
+  # sync with `build-system.requires`.
+  "setuptools >= 77.0.0",
+  "wheel",
+  "ninja",
   "cmake >= 4.2.1",
-  "scikit-build >= 0.18.1, < 1",
+  "scikit-build >= 0.18.1",
   "scikit-learn",
   "pybind11 >= 3.0.1",
   "torch",
@@ -81,11 +86,16 @@ examples = [
   "pyamg",
   "jupyter",
   "transformers",
+  "datasets",
+  "wandb",
   "evaluate",
   "accelerate",
   "lmfit",
   "tensorboard",
 ]
+
+visualization = ["matplotlib >= 3.10"]
+fitting = ["lmfit"]
 
 [project.urls]
 Homepage = "https://github.com/IBM/aihwkit"

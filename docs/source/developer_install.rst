@@ -93,6 +93,9 @@ The default BLAS backend is ``OpenBLAS``, for which the system package is enough
 
       $ sudo apt-get install libopenblas-dev
 
+On macOS, use ``brew install openblas``, or Apple's Accelerate framework with the
+``-DRPU_BLAS=Accelerate`` compilation flag, which needs no installation.
+
 If you want to use the ``-DRPU_BLAS=MKL`` compilation flag instead, install
 Intel MKL / oneAPI, or, in a conda environment, the ``mkl`` and ``mkl-include`` packages::
 
@@ -109,7 +112,8 @@ interpreted as a glob pattern.
 
 .. note::
     These commands use pip's build isolation, where ``torch`` is not visible to
-    the build. They only install the dependencies and do not compile the library.
+    the build. They only install the dependencies, including the ones needed for
+    compiling, and do not compile the library.
 
 
 Compile the library for development
@@ -120,10 +124,12 @@ After installing the requirements listed in the :ref:`Install-the-required-packa
 Via pip (editable install)
 """"""""""""""""""""""""""
 
-With ``torch`` and the packages in ``build-system.requires`` (see
-``pyproject.toml``) installed, the library can be compiled and installed in
-editable mode in one step::
+With ``--no-build-isolation``, ``pip`` does not install the packages needed for
+compiling (``scikit-build``, ``cmake``, ``torch``, ...). Hence, install the
+dependencies once with the first command, and then compile the library and
+install it in editable mode with the second one::
 
+    $ pip install -e .
     $ pip install -e . --no-build-isolation
 
 This compiles a ``Release`` build, places the shared library under
@@ -140,9 +146,13 @@ The library is then compiled for the architectures of the GPUs that ``nvidia-smi
 finds on the machine. If it finds none, the default ``RPU_CUDA_ARCHITECTURES`` are used.
 
 Other ``cmake`` options are passed with the ``CMAKE_ARGS`` environment variable.
-They take precedence, for example to compile for other architectures::
+They take precedence, and changing them recompiles everything. For example, to compile for other architectures::
 
     $ USE_CUDA=ON CMAKE_ARGS='-DRPU_CUDA_ARCHITECTURES="80;90"' pip install -e . --no-build-isolation
+
+on macOS, with Apple's Accelerate framework instead of ``OpenBLAS`` (macOS 13.3 or newer)::
+
+    $ CMAKE_ARGS="-DRPU_BLAS=Accelerate" pip install -e . --no-build-isolation
 
 or with a standalone ``MKL`` (add ``-DCMAKE_PREFIX_PATH=$CONDA_PREFIX`` instead for ``MKL`` from conda)::
 
@@ -308,7 +318,8 @@ Flag                        Description                                         
 ==========================  ========================================================  ==================
 ``USE_CUDA``                Build with CUDA support                                   ``$USE_CUDA`` env
                                                                                       (``OFF`` if unset)
-``RPU_BLAS``                BLAS backend of choice (``OpenBLAS`` or ``MKL``)          ``OpenBLAS``
+``RPU_BLAS``                BLAS backend of choice (``OpenBLAS``, ``MKL``, or         ``OpenBLAS``
+                            ``Accelerate`` on macOS)
 ``RPU_CUDA_ARCHITECTURES``  Target CUDA architectures                                 ``75;80;89;120``
 ``RPU_CXX_STANDARD``        C++ standard (``17`` or ``20``)                           auto-detected
 ``BUILD_TEST``              Build the C++ test binaries                               ``OFF``

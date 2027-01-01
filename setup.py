@@ -10,11 +10,22 @@ import importlib.util
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import sysconfig
+from functools import partial
 
-from setuptools import find_packages
-from skbuild import setup
+from setuptools import find_packages, setup as setuptools_setup
+
+try:
+    from skbuild import setup as skbuild_setup
+except ImportError as error:
+    sys.exit(
+        f"ERROR: {error}. The build requirements of aihwkit are not installed, and pip does not "
+        "install them with --no-build-isolation. Run `pip install -e .` once to install all "
+        "dependencies, and then `pip install -e . --no-build-isolation` to compile."
+    )
 
 INSTALL_REQUIRES = [
     "torch{}".format(os.getenv("TORCH_VERSION_SPECIFIER", ">=1.9")),
@@ -70,34 +81,33 @@ def detect_cuda_architectures() -> str:
     return ";".join(str(arch) for arch in sorted(architectures))
 
 
-def get_editable_cmake_args() -> str:
-    """Return ``CMAKE_ARGS`` with the defaults for the editable install prepended.
+def move_build_options_to_environment() -> None:
+    """Move ``-D<option>`` and ``-j<jobs>`` from the command line to the environment.
 
-    The options given by the user come last, and thus take precedence.
+    Only ``scikit-build < 1`` accepts them on the command line of ``setup.py``, whereas all
+    versions support the ``CMAKE_ARGS`` and ``CMAKE_BUILD_PARALLEL_LEVEL`` variables.
     """
-    # Always pass USE_CUDA, as cmake ignores a changed environment variable once cached.
-    cmake_args = [f"-DUSE_CUDA={os.getenv('USE_CUDA') or 'OFF'}"]
+    cmake_args = [arg for arg in sys.argv[1:] if re.match(r"-D\w", arg)]
+    jobs = [arg for arg in sys.argv[1:] if re.fullmatch(r"-j\d+", arg)]
+    sys.argv[1:] = [arg for arg in sys.argv[1:] if arg not in cmake_args + jobs]
 
-    architectures = detect_cuda_architectures()
-    if architectures:
-        print(f"Detected CUDA architectures: {architectures}", flush=True)
-        cmake_args.append(f"-DRPU_CUDA_ARCHITECTURES={architectures}")
-
-    return " ".join([shlex.join(cmake_args), os.getenv("CMAKE_ARGS", "")]).strip()
+    if cmake_args:
+        os.environ["CMAKE_ARGS"] = f"{os.getenv('CMAKE_ARGS', '')} {shlex.join(cmake_args)}"
+    if jobs:
+        os.environ["CMAKE_BUILD_PARALLEL_LEVEL"] = jobs[-1][2:]
 
 
-def build_inplace_for_editable_install() -> None:
-    """Compile the C++/CUDA library in the source tree for ``pip install -e``.
+def compile_inplace() -> None:
+    """Compile the C++/CUDA library and install it in the source tree with ``cmake``.
 
-    ``pip install -e`` uses the setuptools ``editable_wheel`` command, for which
-    scikit-build does not run ``cmake``. Hence run the in-place build explicitly.
-    ``USE_CUDA=ON`` in the environment enables CUDA, compiled for the GPUs of this
-    machine. Other ``cmake`` options can be set with the ``CMAKE_ARGS`` variable.
+    This calls ``cmake`` directly, as scikit-build does not run it for ``pip install -e`` in
+    versions < 1, and always recompiles all files in versions >= 1.
+
+    ``USE_CUDA=ON`` in the environment enables CUDA, compiled for the GPUs of this machine.
+    Other ``cmake`` options can be set with the ``CMAKE_ARGS`` variable.
     """
-    if "editable_wheel" not in sys.argv:
-        return
-
-    if importlib.util.find_spec("torch") is None:
+    torch_spec = importlib.util.find_spec("torch")
+    if torch_spec is None or not torch_spec.submodule_search_locations:
         # Always the case with build isolation: only install the dependencies.
         print(
             "WARNING: torch is not available at build time, skipping the compilation of aihwkit. "
@@ -105,17 +115,66 @@ def build_inplace_for_editable_install() -> None:
             file=sys.stderr,
         )
         return
+    torch_path = torch_spec.submodule_search_locations[0]
 
-    result = subprocess.run(
-        [sys.executable, "setup.py", "build_ext", "--inplace"],
-        env={**os.environ, "CMAKE_ARGS": get_editable_cmake_args()},
-        check=False,
-    )
-    if result.returncode != 0:
-        sys.exit("ERROR: compiling aihwkit for the editable install failed (see output above).")
+    # Find the tools of the Python environment, also if it is not activated.
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join([os.path.dirname(sys.executable), env.get("PATH", "")])
+    if shutil.which("ninja", path=env["PATH"]):
+        env.setdefault("CMAKE_GENERATOR", "Ninja")
+    cmake = shutil.which("cmake", path=env["PATH"])
+    if cmake is None:
+        sys.exit("ERROR: cmake is needed for compiling aihwkit. Run `pip install cmake`.")
+
+    cmake_args = [
+        "-DCMAKE_BUILD_TYPE=Release",
+        f"-DPYTHON_EXECUTABLE={sys.executable}",
+        f"-DPython_EXECUTABLE={sys.executable}",
+        f"-DPython3_EXECUTABLE={sys.executable}",
+        f"-DTorch_DIR={os.path.join(torch_path, 'share', 'cmake', 'Torch')}",
+    ]
+    if os.getenv("USE_CUDA"):
+        cmake_args.append(f"-DUSE_CUDA={os.environ['USE_CUDA']}")
+    architectures = detect_cuda_architectures()
+    if architectures:
+        print(f"Detected CUDA architectures: {architectures}", flush=True)
+        cmake_args.append(f"-DRPU_CUDA_ARCHITECTURES={architectures}")
+    # The last one of repeated options is used, so the ones given by the user take precedence.
+    cmake_args += shlex.split(os.getenv("CMAKE_ARGS", ""))
+
+    # Start from scratch if the options changed, as cmake keeps the previous ones otherwise.
+    build_dir = os.path.join("_skbuild", f"inplace-{sysconfig.get_config_var('SOABI')}")
+    args_path = os.path.join(build_dir, "aihwkit_cmake_args.txt")
+    if os.path.exists(build_dir):
+        previous_args = None
+        if os.path.exists(args_path):
+            with open(args_path, encoding="utf-8") as args_file:
+                previous_args = args_file.read()
+        if previous_args != shlex.join(cmake_args):
+            shutil.rmtree(build_dir)
+    os.makedirs(build_dir, exist_ok=True)
+    with open(args_path, "w", encoding="utf-8") as args_file:
+        args_file.write(shlex.join(cmake_args))
+
+    for command in (
+        [cmake, "-S", ".", "-B", build_dir, "--no-warn-unused-cli", *cmake_args],
+        [cmake, "--build", build_dir, "--config", "Release"],
+        [cmake, "--install", build_dir, "--config", "Release", "--prefix", "src"],
+    ):
+        print(shlex.join(command), flush=True)
+        if subprocess.run(command, env=env, check=False).returncode != 0:
+            sys.exit("ERROR: compiling aihwkit failed (see output above).")
 
 
-build_inplace_for_editable_install()
+move_build_options_to_environment()
+
+if "editable_wheel" in sys.argv or ("build_ext" in sys.argv and {"--inplace", "-i"} & {*sys.argv}):
+    compile_inplace()
+    # The library is compiled already, so scikit-build is not needed.
+    setup = setuptools_setup
+else:
+    # The cmake install destinations are relative to the `src` folder.
+    setup = partial(skbuild_setup, cmake_install_dir="src")
 
 setup(
     name="aihwkit",

@@ -13,6 +13,7 @@ SET(Open_BLAS_INCLUDE_SEARCH_PATHS
   /usr/local/include/openblas
   /usr/local/include/openblas-base
   /usr/local/opt/openblas/include
+  /opt/homebrew/opt/openblas/include
   /opt/OpenBLAS/include
   /opt/include/OpenBLAS
   $ENV{OpenBLAS_HOME}
@@ -32,6 +33,7 @@ SET(Open_BLAS_LIB_SEARCH_PATHS
   /usr/local/lib
   /usr/local/lib64
   /usr/local/opt/openblas/lib
+  /opt/homebrew/opt/openblas/lib
   /opt/OpenBLAS/lib
   /opt/lib
   /opt/lib/OpenBLAS
@@ -76,6 +78,10 @@ IF (OpenBLAS_FOUND)
   ENDIF (NOT OpenBLAS_FIND_QUIETLY)
 ELSE (OpenBLAS_FOUND)
   IF (OpenBLAS_FIND_REQUIRED)
+    IF (APPLE)
+      MESSAGE(FATAL_ERROR "Could not find OpenBLAS. Install it with `brew install openblas`, "
+        "or use Apple's Accelerate framework with -DRPU_BLAS=Accelerate")
+    ENDIF (APPLE)
     MESSAGE(FATAL_ERROR "Could not find OpenBLAS")
   ENDIF (OpenBLAS_FIND_REQUIRED)
 ENDIF (OpenBLAS_FOUND)
