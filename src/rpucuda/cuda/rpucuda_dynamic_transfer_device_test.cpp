@@ -381,8 +381,10 @@ TEST(DynamicTransferDirectDiagReadTest, NonPerfectIOAndWrapping) {
     rpucuda.getWeights(w_gpu.data());
     context->synchronize();
 
+    RPUCudaPulsed<num_t> cpu_as_gpu(context, rpu);
+    context->synchronize();
     const auto &cpu_dev =
-        dynamic_cast<const DynamicTransferRPUDevice<num_t> &>(rpu.getRPUDevice());
+        dynamic_cast<const DynamicTransferRPUDeviceCuda<num_t> &>(cpu_as_gpu.getRPUDeviceCuda());
     const auto &gpu_dev =
         dynamic_cast<const DynamicTransferRPUDeviceCuda<num_t> &>(rpucuda.getRPUDeviceCuda());
     const auto hidden_cpu = cpu_dev.getHiddenWeights();

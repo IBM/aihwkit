@@ -48,37 +48,46 @@
 #define COLOR_OFF "\033[0m"
 
 #define CUBLAS_CALL(X)                                                                             \
-  if (X != CUBLAS_STATUS_SUCCESS) {                                                                \
-    std::ostringstream ss;                                                                         \
-    ss << "CUBLAS_CALL Error ";                                                                    \
-    switch (X) {                                                                                   \
-    case CUBLAS_STATUS_NOT_INITIALIZED:                                                            \
-      ss << "CUBLAS_STATUS_NOT_INITIALIZED";                                                       \
-      break;                                                                                       \
-    case CUBLAS_STATUS_INVALID_VALUE:                                                              \
-      ss << "CUBLAS_STATUS_INVALID_VALUE";                                                         \
-      break;                                                                                       \
-    case CUBLAS_STATUS_ARCH_MISMATCH:                                                              \
-      ss << "CUBLAS_STATUS_ARCH_MISMATCH";                                                         \
-      break;                                                                                       \
-    case CUBLAS_STATUS_MAPPING_ERROR:                                                              \
-      ss << "CUBLAS_STATUS_MAPPING_ERROR";                                                         \
-      break;                                                                                       \
-    case CUBLAS_STATUS_EXECUTION_FAILED:                                                           \
-      ss << "CUBLAS_STATUS_EXECUTION_FAILED";                                                      \
-      break;                                                                                       \
-    case CUBLAS_STATUS_INTERNAL_ERROR:                                                             \
-      ss << "CUBLAS_STATUS_INTERNAL_ERROR";                                                        \
-      break;                                                                                       \
-    case CUBLAS_STATUS_NOT_SUPPORTED:                                                              \
-      ss << "CUBLAS_STATUS_NOT_SUPPORTED";                                                         \
-      break;                                                                                       \
-    case CUBLAS_STATUS_LICENSE_ERROR:                                                              \
-      ss << "CUBLAS_STATUS_LICENSE_ERROR";                                                         \
-      break;                                                                                       \
+  {                                                                                                \
+    cublasStatus_t cublas_status_ = (X);                                                           \
+    if (cublas_status_ != CUBLAS_STATUS_SUCCESS) {                                                 \
+      std::ostringstream ss;                                                                       \
+      ss << "CUBLAS_CALL Error ";                                                                  \
+      switch (cublas_status_) {                                                                    \
+      case CUBLAS_STATUS_NOT_INITIALIZED:                                                          \
+        ss << "CUBLAS_STATUS_NOT_INITIALIZED";                                                     \
+        break;                                                                                     \
+      case CUBLAS_STATUS_ALLOC_FAILED:                                                             \
+        ss << "CUBLAS_STATUS_ALLOC_FAILED";                                                        \
+        break;                                                                                     \
+      case CUBLAS_STATUS_INVALID_VALUE:                                                            \
+        ss << "CUBLAS_STATUS_INVALID_VALUE";                                                       \
+        break;                                                                                     \
+      case CUBLAS_STATUS_ARCH_MISMATCH:                                                            \
+        ss << "CUBLAS_STATUS_ARCH_MISMATCH";                                                       \
+        break;                                                                                     \
+      case CUBLAS_STATUS_MAPPING_ERROR:                                                            \
+        ss << "CUBLAS_STATUS_MAPPING_ERROR";                                                       \
+        break;                                                                                     \
+      case CUBLAS_STATUS_EXECUTION_FAILED:                                                         \
+        ss << "CUBLAS_STATUS_EXECUTION_FAILED";                                                    \
+        break;                                                                                     \
+      case CUBLAS_STATUS_INTERNAL_ERROR:                                                           \
+        ss << "CUBLAS_STATUS_INTERNAL_ERROR";                                                      \
+        break;                                                                                     \
+      case CUBLAS_STATUS_NOT_SUPPORTED:                                                            \
+        ss << "CUBLAS_STATUS_NOT_SUPPORTED";                                                       \
+        break;                                                                                     \
+      case CUBLAS_STATUS_LICENSE_ERROR:                                                            \
+        ss << "CUBLAS_STATUS_LICENSE_ERROR";                                                       \
+        break;                                                                                     \
+      default:                                                                                     \
+        ss << "UNKNOWN (" << (int)cublas_status_ << ")";                                           \
+        break;                                                                                     \
+      }                                                                                            \
+      ss << " at " << __FILENAME__ << ":" << __LINE__ << std::endl;                                \
+      throw std::runtime_error(ss.str());                                                          \
     }                                                                                              \
-    ss << " at " << __FILENAME__ << ":" << __LINE__ << std::endl;                                  \
-    throw std::runtime_error(ss.str());                                                            \
   }
 
 #define CUDA_CALL(x)                                                                               \
