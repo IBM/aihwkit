@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Added
 
-* Compile the C++/CUDA library with `pip install -e . --no-build-isolation`, with `cmake` options passed through the `CMAKE_ARGS` environment variable
+* Compile the C++/CUDA library with `pip install -e . --no-build-isolation`, optionally with CUDA (`USE_CUDA=ON`) for the detected GPU architectures, and with `cmake` options passed through the `CMAKE_ARGS` environment variable
 
 ## [1.2.0] - 2026/10/21
 

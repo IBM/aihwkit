@@ -8,6 +8,8 @@
 
 import importlib.util
 import os
+import re
+import shlex
 import subprocess
 import sys
 
@@ -44,12 +46,53 @@ def get_long_description() -> str:
         return readme_file.read().strip()
 
 
+def detect_cuda_architectures() -> str:
+    """Return the architectures of the installed GPUs, e.g. ``"89"`` or ``"80;90"``.
+
+    Returns an empty string if they cannot be determined with ``nvidia-smi``.
+    """
+    try:
+        output = subprocess.run(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=True,
+            text=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+    capabilities = {line.strip() for line in output.splitlines()}
+    architectures = {
+        int(cap.replace(".", "")) for cap in capabilities if re.fullmatch(r"\d+\.\d", cap)
+    }
+    return ";".join(str(arch) for arch in sorted(architectures))
+
+
+def get_editable_cmake_args() -> str:
+    """Return ``CMAKE_ARGS`` with the defaults for the editable install prepended.
+
+    The options given by the user come last, and thus take precedence.
+    """
+    # Always pass USE_CUDA, as cmake ignores a changed environment variable once cached.
+    cmake_args = [f"-DUSE_CUDA={os.getenv('USE_CUDA') or 'OFF'}"]
+
+    architectures = detect_cuda_architectures()
+    if architectures:
+        print(f"Detected CUDA architectures: {architectures}", flush=True)
+        cmake_args.append(f"-DRPU_CUDA_ARCHITECTURES={architectures}")
+
+    return " ".join([shlex.join(cmake_args), os.getenv("CMAKE_ARGS", "")]).strip()
+
+
 def build_inplace_for_editable_install() -> None:
     """Compile the C++/CUDA library in the source tree for ``pip install -e``.
 
     ``pip install -e`` uses the setuptools ``editable_wheel`` command, for which
     scikit-build does not run ``cmake``. Hence run the in-place build explicitly.
-    The ``cmake`` options can be set with the ``CMAKE_ARGS`` environment variable.
+    ``USE_CUDA=ON`` in the environment enables CUDA, compiled for the GPUs of this
+    machine. Other ``cmake`` options can be set with the ``CMAKE_ARGS`` variable.
     """
     if "editable_wheel" not in sys.argv:
         return
@@ -63,7 +106,11 @@ def build_inplace_for_editable_install() -> None:
         )
         return
 
-    result = subprocess.run([sys.executable, "setup.py", "build_ext", "--inplace"], check=False)
+    result = subprocess.run(
+        [sys.executable, "setup.py", "build_ext", "--inplace"],
+        env={**os.environ, "CMAKE_ARGS": get_editable_cmake_args()},
+        check=False,
+    )
     if result.returncode != 0:
         sys.exit("ERROR: compiling aihwkit for the editable install failed (see output above).")
 

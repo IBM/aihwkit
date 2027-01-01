@@ -10,14 +10,13 @@ toolkit cannot be imported until this module has been compiled.
 
 Some of the dependencies and tools are system-based and some are Python-based.
 
-For convenience, we suggest creating a `conda environment <https://conda.io/projects/conda/en/latest/user-guide/getting-started.html#creating-environments>`_ as a way to isolate your development environment.  For example::
+We suggest creating a virtual environment as a way to isolate your development environment. For example::
 
-    $ conda create -n aihwkit_env python=3.12
-    $ conda activate aihwkit_env
+    $ python3.12 -m venv aihwkit_env
+    $ source aihwkit_env/bin/activate
     (aihwkit_env) $
 
-.. note::
-   Please refer to https://docs.conda.io/projects/miniconda/en/latest/ for how to install `Miniconda`_ in your environment.
+A `Miniconda`_ environment works as well, but is not required.
 
 
 Download the aihwkit source
@@ -49,7 +48,7 @@ C++17/C++20 compiler              gcc >= 10    C++17 for ``torch <= 2.13``, C++2
 `PyTorch`_                                     Installed by ``pip install -e .``, see :ref:`install-pytorch-label` for GPU builds
 `libopenblas-dev`_                             Required with the default ``RPU_BLAS=OpenBLAS`` compiler flag.
 `intel-mkl`_                                   Optional, for use with ``RPU_BLAS=MKL`` compiler flag.
-                                               Alternately, you can use the ``mkl`` conda packages for this as well.
+                                               Use Intel oneAPI or the ``mkl`` conda packages.
 `CUDA`_                           12.0+        Optional, for the GPU-enabled simulator. 12.8+ is needed for the default
                                                ``RPU_CUDA_ARCHITECTURES`` (it includes ``120``). CUDA 13.x is supported.
 `OpenMP`_                                      Optional, used automatically when found
@@ -60,7 +59,7 @@ Other requirements are listed in the ``pyproject.toml`` file in the ``build-syst
 ``project.optional-dependencies.examples`` sections you can find in the ``aihwkit`` source.
 
 Please refer to your operating system documentation for instructions on how to install different dependencies.
-The following sections contain quick instructions for how to set up the conda environment in Linux
+The following sections contain quick instructions for how to set up the environment in Linux
 for compiling ``aihwkit``.
 
 .. _install-pytorch-label:
@@ -74,7 +73,7 @@ CUDA toolkit used for compiling ``aihwkit`` (``nvcc --version``), which should
 match the CUDA version that pytorch was built with.
 Please refer to `pytorch.org <https://pytorch.org/get-started/locally/>`_ for the command to install pytorch.
 Pytorch is no longer published on the ``pytorch`` conda channel, so it should be
-installed via ``pip`` (or from ``conda-forge``). For example:
+installed via ``pip``. For example:
 
     - GPU (replace ``cu132`` with the CUDA version of your toolkit, e.g. ``cu130``)::
 
@@ -90,7 +89,12 @@ pytorch version (see :ref:`compilation-flags-label`).
 Install additional required packages
 """"""""""""""""""""""""""""""""""""
 
-Install ``mkl`` and ``mkl-include`` conda packages if you want to use ``-DRPU_BLAS=MKL`` compilation flag::
+The default BLAS backend is ``OpenBLAS``, for which the system package is enough, e.g. on Ubuntu::
+
+      $ sudo apt-get install libopenblas-dev
+
+If you want to use the ``-DRPU_BLAS=MKL`` compilation flag instead, install
+Intel MKL / oneAPI, or, in a conda environment, the ``mkl`` and ``mkl-include`` packages::
 
       $ conda install mkl-include mkl
 
@@ -128,15 +132,25 @@ without setting ``PYTHONPATH``. Changes in the Python files are picked up
 directly. After changing C++ or CUDA files, run the command again: only the
 changed files are recompiled.
 
-The ``cmake`` options are passed with the ``CMAKE_ARGS`` environment variable.
-For example, for a GPU build with ``MKL`` from the conda environment::
+For a GPU build, set ``USE_CUDA=ON``::
 
-    $ CMAKE_ARGS="-DUSE_CUDA=ON -DRPU_CUDA_ARCHITECTURES=$CUDA_ARCH -DRPU_BLAS=MKL -DCMAKE_PREFIX_PATH=$CONDA_PREFIX" \
+    $ USE_CUDA=ON pip install -e . --no-build-isolation
+
+The library is then compiled for the architectures of the GPUs that ``nvidia-smi``
+finds on the machine. If it finds none, the default ``RPU_CUDA_ARCHITECTURES`` are used.
+
+Other ``cmake`` options are passed with the ``CMAKE_ARGS`` environment variable.
+They take precedence, for example to compile for other architectures::
+
+    $ USE_CUDA=ON CMAKE_ARGS='-DRPU_CUDA_ARCHITECTURES="80;90"' pip install -e . --no-build-isolation
+
+or with a standalone ``MKL`` (add ``-DCMAKE_PREFIX_PATH=$CONDA_PREFIX`` instead for ``MKL`` from conda)::
+
+    $ USE_CUDA=ON CMAKE_ARGS="-DRPU_BLAS=MKL -DMKLROOT=$MKLROOT -DINTEL_MKL_DIR=$MKLROOT" \
       pip install -e . --no-build-isolation
 
-See below for how to find ``CUDA_ARCH``. Add ``-v`` to the ``pip`` command to
-see the compiler output. If ``torch`` is not installed, the compilation is
-skipped with a warning that ``pip`` only shows with ``-v``.
+Add ``-v`` to the ``pip`` command to see the compiler output. If ``torch`` is not
+installed, the compilation is skipped with a warning that ``pip`` only shows with ``-v``.
 
 Via python command
 """"""""""""""""""
