@@ -286,7 +286,10 @@ __global__ void kernelDynamicTransfer(
   // repeat.
   int n_repeats = (m_batch + in_size - 1) / in_size;
 
-  RPU_CUDA_1D_KERNEL_LOOP(idx, w_size) {
+  // if less than one wrap, all other elements are not part of the transfer
+  const int n_elements = MIN(w_size, t_size);
+
+  RPU_CUDA_1D_KERNEL_LOOP(idx, n_elements) {
 
     T omega, mean_w, past_mean_w;
     int buffer_idx, in_idx, out_idx_shifted, current_sample;

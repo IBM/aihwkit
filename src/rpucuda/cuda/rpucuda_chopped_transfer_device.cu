@@ -369,7 +369,10 @@ __global__ void kernelChoppedTransfer(
   // repeat.
   int n_repeats = (n_vec + in_size - 1) / in_size;
 
-  RPU_CUDA_1D_KERNEL_LOOP(idx, w_size) {
+  // if less than one wrap, all other elements are not part of the transfer
+  const int n_elements = MIN(w_size, t_size);
+
+  RPU_CUDA_1D_KERNEL_LOOP(idx, n_elements) {
 
     int buffer_idx = (idx + start_read_idx * out_size) % w_size;
     T omega = no_buffer ? (T)0.0 : W_buffer[buffer_idx];
