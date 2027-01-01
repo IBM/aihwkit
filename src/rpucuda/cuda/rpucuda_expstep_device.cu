@@ -24,11 +24,20 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStep 
   __device__ __forceinline__ void prepare(const param4_t &par_4, const T *global_pars) {
     // global_pars order (A_down, A_up, gamma_down, gamma_up, a, b, write noise, ..)
     T b_diff = (T)par_4.z - (T)par_4.x;
-    T z_slope = (b_diff > (T)0.0) ? (T)2.0 * global_pars[4] / b_diff : (T)0.0;
-    factor_up = global_pars[1] * (T)__expf(global_pars[3] * global_pars[5]);
-    factor_down = global_pars[0] * (T)__expf(-global_pars[2] * global_pars[5]);
-    slope_up = global_pars[3] * z_slope;
-    slope_down = -global_pars[2] * z_slope;
+    if (b_diff > (T)0.0) {
+      T z_slope = (T)2.0 * global_pars[4] / b_diff;
+      factor_up = global_pars[1] * (T)__expf(global_pars[3] * global_pars[5]);
+      factor_down = global_pars[0] * (T)__expf(-global_pars[2] * global_pars[5]);
+      slope_up = global_pars[3] * z_slope;
+      slope_down = -global_pars[2] * z_slope;
+    } else {
+      // Degenerate bounds (wmax <= wmin): force y = 1 - 2 * exp(0) = -1 <= 0 so applyOne() is a
+      // no-op without an extra inner-loop branch.
+      factor_up = (T)2.0;
+      factor_down = (T)2.0;
+      slope_up = (T)0.0;
+      slope_down = (T)0.0;
+    }
   }
 
   template <bool has_noise>
@@ -40,9 +49,6 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStep 
       const T *,
       T noise_std_dw,
       T stoch_z) const {
-    if ((T)par_4.z <= (T)par_4.x) {
-      return;
-    }
     T dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
     T factor = (negative > 0) ? factor_up : factor_down;
     T slope = (negative > 0) ? slope_up : slope_down;
@@ -133,11 +139,20 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStepC
   __device__ __forceinline__ void prepare(const param4_t &par_4, const T *global_pars) {
     // global_pars order (A_down, A_up, gamma_down, gamma_up, a, b, write noise, ..)
     T b_diff = (T)par_4.z - (T)par_4.x;
-    T z_slope = (b_diff > (T)0.0) ? (T)2.0 * global_pars[4] / b_diff : (T)0.0;
-    factor_up = global_pars[1] * (T)__expf(global_pars[3] * global_pars[5]);
-    factor_down = global_pars[0] * (T)__expf(-global_pars[2] * global_pars[5]);
-    slope_up = global_pars[3] * z_slope;
-    slope_down = -global_pars[2] * z_slope;
+    if (b_diff > (T)0.0) {
+      T z_slope = (T)2.0 * global_pars[4] / b_diff;
+      factor_up = global_pars[1] * (T)__expf(global_pars[3] * global_pars[5]);
+      factor_down = global_pars[0] * (T)__expf(-global_pars[2] * global_pars[5]);
+      slope_up = global_pars[3] * z_slope;
+      slope_down = -global_pars[2] * z_slope;
+    } else {
+      // Degenerate bounds (wmax <= wmin): force y = 1 - 2 * exp(0) = -1 <= 0 so applyOne() is a
+      // no-op without an extra inner-loop branch.
+      factor_up = (T)2.0;
+      factor_down = (T)2.0;
+      slope_up = (T)0.0;
+      slope_down = (T)0.0;
+    }
   }
 
   template <bool has_noise>
@@ -149,9 +164,6 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStepC
       const T *global_pars,
       T noise_std_dw,
       T stoch_z) const {
-    if ((T)par_4.z <= (T)par_4.x) {
-      return;
-    }
     T dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
     T factor = (negative > 0) ? factor_up : factor_down;
     T slope = (negative > 0) ? slope_up : slope_down;

@@ -23,16 +23,15 @@ template <typename T> struct UpdateFunctorPowStepReference {
 
   using FastOne = std::true_type;
 
+  __device__ __forceinline__ bool isActive() const { return inv_range != (T)0.0; }
+
   __device__ __forceinline__ void
   enterWeight(T &w, const param4_t &par_4, const param2_t &, const T &ref) const {
-    if (inv_range == (T)0.0) {
-      return;
-    }
     w = clampBound(w + ref, (T)par_4.x, (T)par_4.z);
   }
 
   __device__ __forceinline__ T getApparentWeight(T w, const param2_t &, const T &ref) const {
-    return (inv_range == (T)0.0) ? w : (w - ref);
+    return w - ref;
   }
 
   template <bool has_noise>
@@ -44,9 +43,6 @@ template <typename T> struct UpdateFunctorPowStepReference {
       const T *,
       T noise_std_dw,
       T stoch_z) const {
-    if (inv_range == (T)0.0) {
-      return;
-    }
     T wmin = (T)par_4.x;
     T wmax = (T)par_4.z;
     T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);

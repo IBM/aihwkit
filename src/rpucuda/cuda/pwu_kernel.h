@@ -268,6 +268,9 @@ DEFINE_GETNFROMCOUNT64(1, data &= neg; neg = ~0;);
 
 // Optional functor hooks (discovered via SFINAE / type traits):
 // - prepare(par_4, global_par): pre-compute per-weight values once after parameters are loaded.
+// - isActive(): optional per-weight active check evaluated once outside the inner pulse loop
+//   (defaults to true; used by PowStep to skip degenerate zero-range weights without branching
+//   inside applyOne()).
 // - using FastOne = std::integral_constant<bool, ...>: compile-time tag indicating whether
 //   applyOne() can be used for single pulses (e.g. no persistent write noise), enabling
 //   if constexpr dead-code elimination of the full operator() fallback.
@@ -283,6 +286,16 @@ prepareFunctor(UpdateFunctor &up_fun, const param4_t &par_4, const T *global_par
 }
 template <typename T, typename UpdateFunctor>
 __device__ __forceinline__ void prepareFunctor(UpdateFunctor &, const param4_t &, const T *, long) {
+}
+
+template <typename UpdateFunctor>
+__device__ __forceinline__ auto isActiveFunctor(const UpdateFunctor &up_fun, int)
+    -> decltype(up_fun.isActive()) {
+  return up_fun.isActive();
+}
+template <typename UpdateFunctor>
+__device__ __forceinline__ bool isActiveFunctor(const UpdateFunctor &, long) {
+  return true;
 }
 
 template <typename UpdateFunctor, typename = void>
@@ -941,6 +954,11 @@ __global__ void kernelUpdateWBatchFunctor(
 
     // load the parameters (same for each batch)
     RPU_FUNCTOR_LOAD_PARAMS;
+    if constexpr (kUseFastBo64) {
+      if (!isActiveFunctor(up_fun, 0)) {
+        continue;
+      }
+    }
     RPU_FUNCTOR_LOAD_STATE;
 
     const bool with_noise = noise_std_dw > (T)0.0;
@@ -1415,7 +1433,7 @@ __global__ void kernelUpdateWBatchSharedFunctor(
         RPU_UWBS_LOAD_COUNTS_N(count_t, kUseFastBo64);
 
         if constexpr (kUseFastBo64) {
-          if (n != 0) {
+          if (n != 0 && isActiveFunctor(up_fun, 0)) {
             if (!modified) {
               enterWeightFunctor(up_fun, w, par_4, par_2, par_1, 0);
               modified = true;
@@ -1888,29 +1906,31 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
             if (bits != 0) {
               const uint32_t neg_mask = current_chop_neg ? ~negative : negative;
               if constexpr (kFastOne) {
-                if (!modified) {
-                  enterWeightFunctor(up_fun, w, par_4, par_2, par_1, 0);
-                  modified = true;
-                }
-#pragma unroll 1
-                while (bits != 0) {
-                  const int i_bit0 = __ffs(bits) - 1;
-                  bits &= bits - 1;
-                  const bool has_second = (bits != 0);
-                  float z0 = 0.0f, z1 = 0.0f;
-                  if constexpr (has_noise) {
-                    const bool any_second = __any_sync(__activemask(), has_second);
-                    fastNormalPair(local_state, z0, z1, any_second);
+                if (isActiveFunctor(up_fun, 0)) {
+                  if (!modified) {
+                    enterWeightFunctor(up_fun, w, par_4, par_2, par_1, 0);
+                    modified = true;
                   }
-                  applyOneFunctor<has_noise>(
-                      up_fun, w, (neg_mask >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
-                      (T)z0, 0);
-                  if (has_second) {
-                    const int i_bit1 = __ffs(bits) - 1;
+#pragma unroll 1
+                  while (bits != 0) {
+                    const int i_bit0 = __ffs(bits) - 1;
                     bits &= bits - 1;
+                    const bool has_second = (bits != 0);
+                    float z0 = 0.0f, z1 = 0.0f;
+                    if constexpr (has_noise) {
+                      const bool any_second = __any_sync(__activemask(), has_second);
+                      fastNormalPair(local_state, z0, z1, any_second);
+                    }
                     applyOneFunctor<has_noise>(
-                        up_fun, w, (neg_mask >> i_bit1) & 1u, par_4, par_2, global_par,
-                        noise_std_dw, (T)z1, 0);
+                        up_fun, w, (neg_mask >> i_bit0) & 1u, par_4, par_2, global_par,
+                        noise_std_dw, (T)z0, 0);
+                    if (has_second) {
+                      const int i_bit1 = __ffs(bits) - 1;
+                      bits &= bits - 1;
+                      applyOneFunctor<has_noise>(
+                          up_fun, w, (neg_mask >> i_bit1) & 1u, par_4, par_2, global_par,
+                          noise_std_dw, (T)z1, 0);
+                    }
                   }
                 }
               } else {

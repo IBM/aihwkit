@@ -23,6 +23,8 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorPowStep 
     inv_range = (range != (T)0.0) ? (T)1.0 / range : (T)0.0;
   }
 
+  __device__ __forceinline__ bool isActive() const { return inv_range != (T)0.0; }
+
   template <bool has_noise>
   __device__ __forceinline__ void applyOne(
       T &w,
@@ -32,9 +34,6 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorPowStep 
       const T *,
       T noise_std_dw,
       T stoch_z) const {
-    if (inv_range == (T)0.0) {
-      return;
-    }
     T wmin = (T)par_4.x;
     T wmax = (T)par_4.z;
     T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
