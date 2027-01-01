@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 * Compile the C++/CUDA library with `pip install -e . --no-build-isolation`, optionally with CUDA (`USE_CUDA=ON`) for the detected GPU architectures, and with `cmake` options passed through the `CMAKE_ARGS` environment variable
 * Support Apple's Accelerate framework as BLAS backend on macOS with `-DRPU_BLAS=Accelerate`
+* Compile all C++ tests with the `cmake` target `cpp_tests` (see the installation guide)
 
 ### Changed
 

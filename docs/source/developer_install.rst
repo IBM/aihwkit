@@ -240,6 +240,20 @@ default architectures, unless ``-DRPU_CUDA_ARCHITECTURES`` is given in ``flags``
 The ``make`` targets ``pytest``, ``pycodestyle``, ``mypy`` and ``pylint`` run the
 test suite and the lint checks used in the continuous integration.
 
+The C++ tests (``*_test.cpp`` in ``src/rpucuda``) are compiled with ``cmake`` and started with
+``ctest``. Leave out the two CUDA options to compile only the tests for the CPU::
+
+    $ TORCH=$(python -c "import torch; print(torch.__path__[0])")
+    $ cmake -S . -B _skbuild/cpp_tests -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=ON \
+        -DPYTHON_EXECUTABLE=$(which python) -DTorch_DIR=$TORCH/share/cmake/Torch \
+        -DUSE_CUDA=ON -DRPU_CUDA_ARCHITECTURES=89
+    $ cmake --build _skbuild/cpp_tests --target cpp_tests -j8
+    $ ctest --test-dir _skbuild/cpp_tests --output-on-failure
+
+As they are compiled in a separate folder, the installed library does not change. Single tests can
+be selected by starting one of the programs in this folder, e.g.
+``./bit_line_maker_test --gtest_filter='*Batch*'``.
+
 Via cmake command
 """""""""""""""""
 

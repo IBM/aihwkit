@@ -15,6 +15,7 @@
 #include "rpucuda_linearstep_device.h"
 #include "rpucuda_piecewisestep_device.h"
 #include "rpucuda_powstep_device.h"
+#include "rpucuda_powstep_reference_device.h"
 #include "rpucuda_pulsed.h"
 #include "rpucuda_pulsed_device.h"
 #include "rpucuda_softbounds_reference_device.h"
@@ -24,8 +25,7 @@
 #include <iostream>
 #include <memory>
 #include <random>
-
-#define TOLERANCE 1e-5
+#include <type_traits>
 
 namespace {
 
@@ -53,17 +53,16 @@ public:
     this->d_size = 43;
     this->K = 10;
 
-    this->rx.resize(x_size);
-    this->rd.resize(d_size);
-
     this->refweights = Array_2D_Get<num_t>(d_size, x_size);
   }
 
   void populateLayers(int kernelidx) {
     repeats = 3;
 
-    num_t bmin = -0.7;
-    num_t bmax = 0.7;
+    // Small updates are used for larger batches, as some of the kernels for constant step devices
+    // first sum up the pulses and then check the bounds. Thus, stay away from the bounds.
+    num_t bmax = m_batch > 1 ? 0.2 : 0.7;
+    num_t bmin = -bmax;
 
     PulsedMetaParameter<num_t> p;
     DeviceParT dp;
@@ -81,7 +80,7 @@ public:
     dp.w_min_dtod = 0.1;
     dp.w_max_dtod = 0.1;
 
-    dp.dw_min = 0.01;
+    dp.dw_min = m_batch > 1 ? 0.003 : 0.01;
 
     specific_settings(dp);
 
@@ -113,7 +112,7 @@ public:
 
     // dp.print();
 
-    num_t lr = 0.05;
+    num_t lr = m_batch > 1 ? 0.01 : 0.05;
 
     layer_pulsed = RPU::make_unique<RPUPulsed<num_t>>(x_size, d_size);
 
@@ -134,23 +133,26 @@ public:
     auto urnd = std::bind(udist, generator);
 
     // just assign some numbers from the weigt matrix
-    for (int i = 0; i < x_size; i++)
+    rx.resize(x_size * m_batch);
+    rd.resize(d_size * m_batch);
+    for (int i = 0; i < x_size * m_batch; i++)
       rx[i] = (num_t)urnd();
 
-    for (int j = 0; j < d_size; j++) {
+    for (int j = 0; j < d_size * m_batch; j++) {
       rd[j] = (num_t)urnd();
     }
 
-    x_cuvec = RPU::make_unique<CudaArray<num_t>>(this->context, this->x_size);
-    x_vec.resize(this->x_size);
+    x_cuvec = RPU::make_unique<CudaArray<num_t>>(this->context, this->x_size * m_batch);
+    x_vec.resize(this->x_size * m_batch);
 
-    d_cuvec = RPU::make_unique<CudaArray<num_t>>(this->context, this->d_size);
-    d_vec.resize(this->d_size);
+    d_cuvec = RPU::make_unique<CudaArray<num_t>>(this->context, this->d_size * m_batch);
+    d_vec.resize(this->d_size * m_batch);
     this->context->synchronizeDevice();
   };
 
-  void runLayerTest(int kernelidx) {
+  void runLayerTest(int kernelidx, int m_batch = 1, int max_different = 0) {
 
+    this->m_batch = m_batch;
     this->populateLayers(kernelidx);
 
     this->x_cuvec->assign(this->rx.data());
@@ -163,33 +165,44 @@ public:
 
     // update
     int nK32 = (K + 32) / 32;
-    uint32_t *x_counts32 = new uint32_t[this->x_size * nK32];
-    uint32_t *d_counts32 = new uint32_t[this->d_size * nK32];
+    uint32_t *x_counts32 = new uint32_t[this->x_size * nK32 * m_batch];
+    uint32_t *d_counts32 = new uint32_t[this->d_size * nK32 * m_batch];
 
     for (int loop = 0; loop < this->repeats; loop++) {
 
-      this->culayer_pulsed->update(this->x_cuvec->getData(), this->d_cuvec->getData(), false, 1);
+      this->culayer_pulsed->update(
+          this->x_cuvec->getData(), this->d_cuvec->getData(), false, m_batch);
 
       this->context->synchronizeDevice();
 
       if (kernelidx >= 0) { // other wise implicit update. No noise or pulses in that case
         this->culayer_pulsed->getCountsDebug(x_counts32, d_counts32);
         this->context->synchronizeDevice();
-        this->layer_pulsed->updateVectorWithCounts(
-            this->x_vec.data(), this->d_vec.data(), 1, 1, x_counts32, d_counts32);
+        for (int i = 0; i < m_batch; i++) { // in the order of the vectors
+          this->layer_pulsed->updateVectorWithCounts(
+              this->x_vec.data() + i * this->x_size, this->d_vec.data() + i * this->d_size, 1, 1,
+              x_counts32 + i * this->x_size * nK32, d_counts32 + i * this->d_size * nK32);
+        }
       } else {
-        this->layer_pulsed->update(this->x_vec.data(), this->d_vec.data(), false, 1);
+        this->layer_pulsed->update(this->x_vec.data(), this->d_vec.data(), false, m_batch);
       }
 
       num_t **cuweights = this->culayer_pulsed->getWeights();
       num_t **weights = this->layer_pulsed->getWeights();
       this->context->synchronizeDevice();
 
+      const num_t tolerance = m_batch > 1 ? 5e-5 : 1e-5; // dw_min is at least 60 times larger
+      int n_different = 0;
       for (int i = 0; i < this->d_size; i++) {
         for (int j = 0; j < this->x_size; j++) {
-          ASSERT_NEAR(weights[i][j], cuweights[i][j], 1e-5);
+          if (max_different == 0) {
+            ASSERT_NEAR(weights[i][j], cuweights[i][j], tolerance) << "kernel " << kernelidx;
+          } else if (fabsf(weights[i][j] - cuweights[i][j]) > tolerance) {
+            n_different++;
+          }
         }
       }
+      ASSERT_LE(n_different, max_different) << "kernel " << kernelidx;
       this->context->synchronizeDevice();
     }
 
@@ -231,6 +244,7 @@ public:
   int d_size;
   int repeats;
   int K;
+  int m_batch = 1;
 
   num_t **refweights;
 };
@@ -241,6 +255,7 @@ typedef ::testing::Types<
     LinearStepRPUDeviceMetaParameter<num_t>,
     ExpStepRPUDeviceMetaParameter<num_t>,
     PowStepRPUDeviceMetaParameter<num_t>,
+    PowStepReferenceRPUDeviceMetaParameter<num_t>,
     ConstantStepRPUDeviceMetaParameter<num_t>,
     PiecewiseStepRPUDeviceMetaParameter<num_t>,
     SoftBoundsReferenceRPUDeviceMetaParameter<num_t>>
@@ -260,6 +275,67 @@ TYPED_TEST(RPUDeviceTestFixture, DeviceUpdate7) { this->runLayerTest(7); }
 TYPED_TEST(RPUDeviceTestFixture, DeviceUpdate8) { this->runLayerTest(8); }
 TYPED_TEST(RPUDeviceTestFixture, DeviceUpdate9) { this->runLayerTest(9); }
 TYPED_TEST(RPUDeviceTestFixture, DeviceUpdate0Implicit) { this->runLayerTest(-1); }
+
+// All kernels (at most 7 types and 3 formats of the pulse trains) have to apply the pulses in the
+// order of the vectors. An index that is too large selects the first kernel again.
+#define RPU_TEST_N_KERNELS 21
+
+TYPED_TEST(RPUDeviceTestFixture, DeviceUpdateBatch) {
+  // The visible weight of the hidden device jumps when the hidden weight reaches a threshold, which
+  // rarely can happen one pulse earlier or later because of the rounding
+  const int max_different =
+      std::is_same<TypeParam, HiddenStepRPUDeviceMetaParameter<num_t>>::value ? 2 : 0;
+  for (int m_batch : {2, 7}) {
+    for (int kernelidx = 0; kernelidx < RPU_TEST_N_KERNELS; kernelidx++) {
+      this->runLayerTest(kernelidx, m_batch, max_different);
+      if (this->HasFatalFailure()) {
+        return;
+      }
+    }
+  }
+}
+
+// Each reset has to use its own random numbers, although no reset waits for the one before
+TEST(RPUDeviceResetTest, ConsecutiveResets) {
+
+  CudaContext context_container{-1, false};
+  const int x_size = 32;
+  const int d_size = 4096;
+  const num_t reset_std = 0.1;
+
+  PulsedMetaParameter<num_t> p;
+  ConstantStepRPUDeviceMetaParameter<num_t> dp;
+  dp.w_max = 10;
+  dp.w_min = -10;
+  dp.reset = 0.0;
+  dp.reset_dtod = 0.0;
+  dp.reset_std = reset_std;
+
+  RPUPulsed<num_t> layer(x_size, d_size);
+  layer.populateParameter(&p, &dp);
+  layer.setWeightsUniformRandom(0.5, 0.6);
+  RPUCudaPulsed<num_t> culayer(&context_container, layer);
+
+  for (int i_col = 0; i_col < x_size; i_col++) {
+    culayer.resetCols(i_col, 1, 1.0);
+  }
+  std::vector<num_t> w(x_size * d_size);
+  culayer.getWeights(w.data()); // x_size major
+
+  auto covariance = [&](int i_col, int j_col) {
+    double sum = 0;
+    for (int i = 0; i < d_size; i++) {
+      sum += (double)w[i * x_size + i_col] * (double)w[i * x_size + j_col];
+    }
+    return sum / d_size / (reset_std * reset_std);
+  };
+  for (int i_col = 0; i_col < x_size; i_col++) {
+    EXPECT_NEAR(covariance(i_col, i_col), 1.0, 6 * sqrt(2.0 / d_size));
+    for (int j_col = 0; j_col < i_col; j_col++) {
+      EXPECT_NEAR(covariance(i_col, j_col), 0.0, 6 * sqrt(1.0 / d_size));
+    }
+  }
+}
 
 } // namespace
 

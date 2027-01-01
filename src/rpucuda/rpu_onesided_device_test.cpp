@@ -23,7 +23,7 @@ using namespace RPU;
 class RPUDeviceTestFixture : public ::testing::TestWithParam<int> {
 public:
   void SetUp() {
-    x_size = 6;
+    x_size = 16; // at least the number of x_indices
     d_size = 7;
 
     n_pos = GetParam() + 4;

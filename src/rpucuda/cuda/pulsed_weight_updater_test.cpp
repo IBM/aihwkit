@@ -706,6 +706,37 @@ TEST_P(UpdateKernelWTestFixture, KernelUpdateWeightOutputUseColumns) {
       this->x_size / 2 + 2, this->d_size, BL, m_batch, trans, dw_min, use_b064, up, cwo);
 }
 
+// Large batches use several blocks for the pulse train management and for the signals that mark the
+// time of the weight outputs
+TEST_P(UpdateKernelWTestFixture, KernelUpdateWeightOutputLargeBatch) {
+
+  int use_b064 = GetParam() % 2;
+  int ublm = GetParam() / 2;
+  PulsedUpdateMetaParameter<num_t> up;
+  up.update_bl_management = ublm;
+  up.update_management = ublm;
+  int BL = 7;
+  num_t dw_min = 0.0078125; // 1 / 128, so that the sums are exact
+  bool trans = true;
+  int x_size = 6;
+  int d_size = 5;
+
+  for (int m_batch : {2047, 9001}) {
+    for (bool use_columns : {true, false}) {
+      ChoppedWeightOutputParameter<num_t> cwo;
+      cwo.every = 500;
+      cwo.in_chop_prob = 0.5;
+      cwo.out_chop_prob = 0.5;
+      cwo.use_columns = use_columns;
+
+      DebugUpdateKernels(x_size, d_size, BL, m_batch, trans, dw_min, use_b064, up, cwo);
+      if (HasFatalFailure()) {
+        return;
+      }
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {

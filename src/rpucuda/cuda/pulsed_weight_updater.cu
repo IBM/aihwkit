@@ -387,8 +387,10 @@ void PulsedWeightUpdater<T>::update(
 
     if (up._debug_kernel_index >= 0) {
       // set default for debugging
-      // just get a valid kpars (will be overwritten if tuning is used below)
+      // just get a valid kpars. Mark it as tuned, otherwise it would be replaced below. Note that
+      // it is still replaced if m_batch grows later
       force_tuning = false;
+      tuned_m_batch_ = m_batch;
       int kidx = up._debug_kernel_index;
       if (up._debug_kernel_index >= valid_kernels_.size()) {
         DEBUG_OUT("DEBUG WARNING: kernel index out of range " << valid_kernels_.size());

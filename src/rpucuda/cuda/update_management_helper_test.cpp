@@ -72,73 +72,122 @@ TYPED_TEST(UMHTestFixture, TranslateBatchOrder64) {
   ASSERT_EQ(result, 0);
 }
 
-TYPED_TEST(UMHTestFixture, computeScaleAndK) {
+// Computes K, scale, the cumulative sum of K, and the sums of the maximal values for batches of
+// different sizes with the same helper. The large batch uses other kernels than the small ones.
+template <typename T> void testComputeScaleAndK(bool update_bl_management) {
 
   CudaContext context_container{-1, false};
   CudaContextPtr c = &context_container;
-  UpdateManagementHelper<TypeParam> umh(c, this->size, this->size);
-  CudaArray<TypeParam> cu_x(c, this->size * this->m_batch, this->x1);
-  CudaArray<TypeParam> cu_d(c, this->size * this->m_batch, this->d1);
-  c->synchronize();
 
-  TypeParam dw_min = 0.001;
-  TypeParam lr = 0.01;
-  bool x_trans = false;
-  bool d_trans = false;
-  bool BL = 31;
+  const int x_size = 30;
+  const int d_size = 20;
+  const int max_batch = 9000;
+  const int BL = 31;
+  const T dw_min = 0.001;
+  const T lr = 0.01;
 
-  umh.computeKandScaleValues(
-      cu_x.getData(), cu_d.getData(), dw_min, lr,
-      true, // update_management,
-      true, // update_bl_management,
-      this->m_batch, x_trans, d_trans, BL, 1.0, 1.0);
+  std::default_random_engine generator{1234};
+  std::uniform_real_distribution<float> udist(-1., 1.);
 
-  c->synchronize();
-  TypeParam *scale_val = new TypeParam[this->m_batch];
-  int *K_val = new int[this->m_batch];
-  TypeParam *x_max_vals = new TypeParam[this->m_batch];
-  TypeParam *d_max_vals = new TypeParam[this->m_batch];
-
-  umh.getXMaxValues(x_max_vals);
-  umh.getDMaxValues(d_max_vals);
-  umh.getScaleValues(scale_val);
-  umh.getKValues(K_val);
-
-  c->synchronize();
-  // reference:
-  for (int i_batch = 0; i_batch < this->m_batch; i_batch++) {
-
-    TypeParam x_abs_max_value =
-        Find_Absolute_Max<TypeParam>(this->x1 + this->size * i_batch, this->size);
-    TypeParam d_abs_max_value =
-        Find_Absolute_Max<TypeParam>(this->d1 + this->size * i_batch, this->size);
-
-    ASSERT_FLOAT_EQ(x_abs_max_value, x_max_vals[i_batch]);
-    ASSERT_FLOAT_EQ(d_abs_max_value, d_max_vals[i_batch]);
-
-    TypeParam d_val = d_abs_max_value;
-    TypeParam x_val = x_abs_max_value;
-
-    TypeParam k_val = lr * x_val * d_val / dw_min;
-    if (k_val > (TypeParam)BL) {
-      d_val *= (TypeParam)BL / k_val;
+  // the magnitude varies, so that K is between 1 and BL, and some of the vectors are empty
+  std::vector<T> x(x_size * max_batch);
+  std::vector<T> d(d_size * max_batch);
+  for (int i_batch = 0; i_batch < max_batch; i_batch++) {
+    float x_scale = i_batch % 7 == 3 ? 0.0f : 1.0f;
+    float d_scale = i_batch % 11 == 5 ? 0.0f : 5.0f * fabsf(udist(generator));
+    for (int i = 0; i < x_size; i++) {
+      x[i + i_batch * x_size] = (T)(x_scale * udist(generator));
     }
-    TypeParam scale = sqrtf(x_val / d_val);
-
-    int bl = ceilf(k_val);
-    if (bl > BL) {
-      bl = BL;
+    for (int i = 0; i < d_size; i++) {
+      d[i + i_batch * d_size] = (T)(d_scale * udist(generator));
     }
-
-    ASSERT_NEAR(scale, scale_val[i_batch], 1e-4);
-    ASSERT_EQ(bl, K_val[i_batch]);
   }
+  CudaArray<T> cu_x(c, x_size * max_batch, x.data());
+  CudaArray<T> cu_d(c, d_size * max_batch, d.data());
+  c->synchronize();
 
-  delete[] scale_val;
-  delete[] K_val;
-  delete[] d_max_vals;
-  delete[] x_max_vals;
+  UpdateManagementHelper<T> umh(c, x_size, d_size);
+  CudaHostValues<T> host_values(c, 2);
+
+  for (int m_batch : {10, 600, 9000, 513, 2, 8192, 8193, 1}) {
+    umh.computeKandScaleValues(
+        cu_x.getData(), cu_d.getData(), dw_min, lr,
+        true, // update_management,
+        update_bl_management, m_batch, false, false, BL, 1.0, 1.0);
+
+    // the buffers might be larger than the batch
+    std::vector<T> scale_val(max_batch), x_max_vals(max_batch), d_max_vals(max_batch);
+    std::vector<int> K_val(max_batch);
+
+    umh.getXMaxValues(x_max_vals.data());
+    umh.getDMaxValues(d_max_vals.data());
+    umh.getScaleValues(scale_val.data());
+    if (update_bl_management) { // not set otherwise
+      umh.getKValues(K_val.data());
+    }
+
+    double x_sum = 0.0;
+    double d_sum = 0.0;
+    std::vector<kagg_t> Kc_ref(m_batch + 1, 0);
+
+    for (int i_batch = 0; i_batch < m_batch; i_batch++) {
+
+      T x_val = Find_Absolute_Max<T>(x.data() + x_size * i_batch, x_size);
+      T d_val = Find_Absolute_Max<T>(d.data() + d_size * i_batch, d_size);
+      x_sum += (double)x_val;
+      d_sum += (double)d_val;
+
+      ASSERT_FLOAT_EQ(x_val, x_max_vals[i_batch]);
+      ASSERT_FLOAT_EQ(d_val, d_max_vals[i_batch]);
+
+      T k_val = lr * x_val * d_val / dw_min;
+      T scale = 1.0;
+      int K = 1;
+      if (k_val > (T)0.0) {
+        if (k_val > (T)BL) {
+          d_val *= (T)BL / k_val;
+        }
+        scale = sqrtf(x_val / d_val);
+        K = MIN((int)ceilf(k_val), BL);
+      }
+      ASSERT_NEAR(scale, scale_val[i_batch], 1e-4 * scale) << "batch " << m_batch;
+
+      if (update_bl_management) {
+        if (fabsf(k_val - roundf(k_val)) > 1e-4) { // could be rounded differently otherwise
+          ASSERT_EQ(K, K_val[i_batch]) << "batch " << m_batch;
+        }
+        Kc_ref[i_batch + 1] = Kc_ref[i_batch] + K_val[i_batch];
+      }
+    }
+
+    if (update_bl_management) {
+      umh.computeKc(m_batch);
+      CudaArray<kagg_t> tmp(c, m_batch + 1);
+      tmp.assignFromDevice(umh.getKcValueData());
+      std::vector<kagg_t> Kc = tmp.cpu();
+      for (int i_batch = 0; i_batch < m_batch + 1; i_batch++) {
+        ASSERT_EQ(Kc_ref[i_batch], Kc[i_batch]) << "batch " << m_batch;
+      }
+      ASSERT_EQ(Kc_ref[m_batch], umh.getKnValue(true, m_batch, BL));
+    }
+
+    T m_x = 0.0;
+    T m_d = 0.0;
+    umh.getAverageAbsMax(m_x, m_d, m_batch);
+    ASSERT_NEAR(m_x, x_sum / m_batch, 1e-4);
+    ASSERT_NEAR(m_d, d_sum / m_batch, 1e-4);
+
+    // same values, but without waiting for the copy
+    umh.copySumAbsMaxToHost(host_values, m_batch);
+    const T *sums = host_values.wait();
+    ASSERT_NEAR(sums[0] / m_batch, m_x, 1e-5);
+    ASSERT_NEAR(sums[1] / m_batch, m_d, 1e-5);
+  }
 }
+
+TYPED_TEST(UMHTestFixture, computeScaleAndK) { testComputeScaleAndK<TypeParam>(true); }
+
+TYPED_TEST(UMHTestFixture, computeScale) { testComputeScaleAndK<TypeParam>(false); }
 
 } // namespace
 

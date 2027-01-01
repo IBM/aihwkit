@@ -1923,8 +1923,29 @@ template <typename T> void BitLineMaker<T>::getCountsDebug(uint32_t *x_counts, u
     RPU_FATAL("Wrong format output requested!");
   }
 
-  copyXCountsToHost(x_counts);
-  copyDCountsToHost(d_counts);
+  std::vector<uint32_t> x_counts_32, d_counts_32;
+  splitCountsToHost(x_counts_32, d_counts_32, *dev_counts_);
+
+  const int nK32 = getNK32Current();
+  const int m_batch = current_m_batch_;
+
+  auto copy = [this, nK32, m_batch](uint32_t *dest, const std::vector<uint32_t> &counts, int size) {
+    for (int i_batch = 0; i_batch < m_batch; i_batch++) {
+      for (int k = 0; k < nK32; k++) {
+        for (int i = 0; i < size; i++) {
+          int dest_idx = i + size * (k + i_batch * nK32);
+          int idx = dest_idx;
+          if (current_out_trans_) {
+            int trans_idx = i_batch + i * m_batch;
+            idx = trans_idx % size + size * (k + trans_idx / size * nK32);
+          }
+          dest[dest_idx] = counts[idx];
+        }
+      }
+    }
+  };
+  copy(x_counts, x_counts_32, x_size_);
+  copy(d_counts, d_counts_32, d_size_);
 }
 
 template <typename T> void BitLineMaker<T>::getFPCounts(T *x_counts, T *d_counts) {

@@ -6,10 +6,13 @@ list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake/Modules)
 
 if(BUILD_TEST)
   include(ExternalProject)
+  # Use the same compiler and the same C++ ABI as PyTorch.
   ExternalProject_Add(GTest
-    URL               https://github.com/google/googletest/archive/release-1.11.0.zip
-    URL_HASH          MD5=52943a59cefce0ae0491d4d2412c120b
-    CMAKE_ARGS        "-DCMAKE_CXX_FLAGS=-D_GLIBCXX_USE_CXX11_ABI\=0"
+    URL               https://github.com/google/googletest/archive/refs/tags/v1.17.0.zip
+    URL_HASH          SHA256=40d4ec942217dcc84a9ebe2a68584ada7d4a33a8ee958755763278ea1c5e18ff
+    CMAKE_ARGS        "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+                      "-DCMAKE_CXX_FLAGS=${TORCH_CXX_FLAGS}"
+                      "-DCMAKE_BUILD_TYPE=Release"
     INSTALL_COMMAND   ""
     DOWNLOAD_EXTRACT_TIMESTAMP true
   )

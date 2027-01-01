@@ -82,7 +82,7 @@ public:
     nsize = 2; // can be lower than the 4 below
     m_batch = 515;
 
-    size = new int[nsize];
+    size = new int[4];
     size[0] = 500;
     size[1] = 5000;
     size[2] = 100;
@@ -663,6 +663,90 @@ TEST_P(BitLineMakerParTestFixture, BitlineMakerBatch) {
 
     float cc_d = correlation(d_tmp + i * d_size, d_c_tmp + i * d_size * nK32, d_size, Klocal, d_sc);
     ASSERT_GT(cc_d, 0.5);
+  }
+}
+
+// The pulse probabilities are only 0 or 1, so that the pulse trains are not random. The magnitude
+// differs between x and d. For each format, x and d are in the same array.
+TEST_P(BitLineMakerParTestFixture, PulseTrainsBatch) {
+
+  const int m_batch = 37;
+  const num_t dw_min = 0.01;
+  const num_t lr = 1.0;
+
+  for (int BL : {7, 31, 40}) {
+    for (int out_trans : {0, 1}) {
+      for (int in_trans : {0, 1}) {
+
+        BitLineMaker<num_t> blm(context, x_size, d_size);
+        PulsedUpdateMetaParameter<num_t> up;
+        up.desired_BL = BL;
+        up.fixed_BL = true;
+        up.update_management = GetParam();
+        up.update_bl_management = GetParam();
+
+        // lr * x * d / (dw_min * BL) is larger than 1 if none of them is 0
+        auto get_value = [](int i, int i_batch, num_t magnitude) {
+          return magnitude * (num_t)((i * 7 + i_batch * 5 + i * i_batch) % 3 - 1);
+        };
+        auto get_input = [&](int size, num_t magnitude) {
+          std::vector<num_t> values(size * m_batch);
+          for (int i_batch = 0; i_batch < m_batch; i_batch++) {
+            for (int i = 0; i < size; i++) {
+              values[in_trans ? i_batch + i * m_batch : i + i_batch * size] =
+                  get_value(i, i_batch, magnitude);
+            }
+          }
+          return values;
+        };
+        const num_t x_magnitude = 2.0;
+        const num_t d_magnitude = 3.0;
+        const auto x_input = get_input(x_size, x_magnitude);
+        const auto d_input = get_input(d_size, d_magnitude);
+        CudaArray<num_t> x(context, x_input);
+        CudaArray<num_t> d(context, d_input);
+        context->synchronize();
+
+        blm.makeCounts(
+            x.getData(), d.getData(), up, dw_min, lr, m_batch, in_trans, in_trans, out_trans);
+
+        const int nK32 = BL / 32 + 1;
+        std::vector<uint32_t> x_counts(x_size * nK32 * m_batch);
+        std::vector<uint32_t> d_counts(d_size * nK32 * m_batch);
+        blm.getCountsDebug(x_counts.data(), d_counts.data());
+
+        // with update management, the largest probability can be slightly below 1 due to rounding
+        const int max_missing = up.update_management ? 10 : 0;
+
+        auto check = [&](const std::vector<uint32_t> &counts, int size, num_t magnitude) {
+          int n_missing = 0;
+          for (int i_batch = 0; i_batch < m_batch; i_batch++) {
+            for (int i = 0; i < size; i++) {
+              num_t value = get_value(i, i_batch, magnitude);
+              uint32_t negative = counts[i + size * nK32 * i_batch] & 1;
+              int n = 0;
+              for (int k = 0; k < nK32; k++) {
+                n += __builtin_popcount(counts[i + size * (k + nK32 * i_batch)]);
+              }
+              const int n_expected = value == (num_t)0.0 ? 0 : BL;
+              n -= (int)negative;
+              n_missing += n_expected - n;
+              ASSERT_TRUE(n <= n_expected && n_missing <= max_missing)
+                  << "i " << i << ", vector " << i_batch << ", BL " << BL << ", out_trans "
+                  << out_trans << ", in_trans " << in_trans;
+              if (value != (num_t)0.0) {
+                ASSERT_EQ(negative, value < (num_t)0.0 ? 1u : 0u);
+              }
+            }
+          }
+        };
+        check(x_counts, x_size, x_magnitude);
+        check(d_counts, d_size, d_magnitude);
+        if (HasFatalFailure()) {
+          return;
+        }
+      }
+    }
   }
 }
 

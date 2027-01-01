@@ -237,6 +237,7 @@ endif(BUILD_EXTENSION)
 if(BUILD_TEST)
 
   enable_testing()
+  add_custom_target(cpp_tests) # builds all tests, but not the python module
 
   foreach(test_src ${RPU_CPU_TEST_SRCS} ${RPU_GPU_TEST_SRCS})
     get_filename_component(test_name ${test_src} NAME_WE)
@@ -268,5 +269,6 @@ if(BUILD_TEST)
     add_test(NAME ${test_name} COMMAND $<TARGET_FILE:${test_name}>)
     set_target_properties(${test_name} PROPERTIES FOLDER tests)
     add_dependencies(RPU_CPU GTest)
+    add_dependencies(cpp_tests ${test_name})
   endforeach()
 endif()
