@@ -38,6 +38,9 @@ template <typename T> struct UpdateFunctorPowStepReference {
 
     // first add reference:
     w += ref;
+    // the weight might be set beyond the bounds, where the power function would be NaN
+    w = (w > wmax) ? wmax : w;
+    w = (w < wmin) ? wmin : w;
 
     // negative > 0 means sign < 0 and thus up-direction
     T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);                //[3] (up), [1] (down)

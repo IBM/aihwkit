@@ -53,10 +53,10 @@ PHASES = ("forward", "backward", "update")
 Data = Tuple[Tensor, Tensor]
 
 
-def parse_args() -> argparse.Namespace:
-    """Parse the command line."""
+def get_parser(description: str) -> argparse.ArgumentParser:
+    """Command line arguments of all training benchmarks."""
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description=description, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--configs", nargs="+", choices=list(CONFIGS), default=list(CONFIGS))
     parser.add_argument("--batch-size", type=int, default=8)
@@ -73,7 +73,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="cuda", help="'cpu' only checks that the script runs")
     parser.add_argument("--label", default="", help="free text stored in the output")
     parser.add_argument("--output", help="write all results to this JSON file")
-    return parser.parse_args()
+    return parser
 
 
 def get_library_commit() -> str:
@@ -124,12 +124,11 @@ def create_network(rpu_config: Any) -> nn.Module:
 class Trainer:
     """Trains one network."""
 
-    def __init__(self, rpu_config: Any, train_data: Data, args: argparse.Namespace):
-        torch.manual_seed(1)
+    def __init__(self, model: nn.Module, train_data: Data, args: argparse.Namespace):
         self.args = args
         self.images, self.labels = train_data
         self.device = self.images.device
-        self.model = create_network(rpu_config).to(self.device)
+        self.model = model.to(self.device)
         self.optimizer = AnalogSGD(self.model.parameters(), lr=args.learning_rate)
         self.optimizer.regroup_param_groups(self.model)
         self.loss = torch.zeros((), device=self.device)
@@ -225,11 +224,11 @@ class Trainer:
 
 
 def run_config(
-    name: str, train_data: Data, test_data: Data, args: argparse.Namespace
+    name: str, model: nn.Module, train_data: Data, test_data: Data, args: argparse.Namespace
 ) -> Dict[str, Any]:
     """Train with one learning rule."""
     print("\n=== {}, batch {}".format(name, args.batch_size), flush=True)
-    trainer = Trainer(create_rpu_config(name, args), train_data, args)
+    trainer = Trainer(model, train_data, args)
     result: Dict[str, Any] = {"config": name, "batch_size": args.batch_size, "epochs": []}
     for i in range(args.epochs):
         epoch = trainer.train_epoch()
@@ -264,9 +263,10 @@ def print_summary(results: List[Dict[str, Any]]) -> None:
         print("{:>14}".format(result["config"]) + line)
 
 
-def main() -> None:
-    """Train with all learning rules."""
-    args = parse_args()
+def run_benchmark(
+    args: argparse.Namespace, create_model: Callable[[str, argparse.Namespace], nn.Module]
+) -> None:
+    """Train the network with all learning rules."""
     device = torch.device(args.device)
     if device.type == "cuda" and not (torch.cuda.is_available() and aihwkit_has_cuda()):
         raise SystemExit("Needs a GPU and an aihwkit build with CUDA (see --device cpu).")
@@ -276,13 +276,24 @@ def main() -> None:
     print(json.dumps(environment, indent=2))
     train_data = load_mnist(args.data, True, device)
     test_data = load_mnist(args.data, False, device)
-    results = [run_config(name, train_data, test_data, args) for name in args.configs]
+    results = []
+    for name in args.configs:
+        torch.manual_seed(1)
+        results.append(run_config(name, create_model(name, args), train_data, test_data, args))
     print_summary(results)
 
     if args.output:
         with open(args.output, "w", encoding="utf-8") as file:
             json.dump({"environment": environment, "results": results}, file, indent=2)
         print("\nWrote {}".format(args.output))
+
+
+def main() -> None:
+    """Benchmark LeNet5."""
+    run_benchmark(
+        get_parser(__doc__).parse_args(),
+        lambda name, args: create_network(create_rpu_config(name, args)),
+    )
 
 
 if __name__ == "__main__":

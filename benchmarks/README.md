@@ -71,3 +71,42 @@ PYTHONPATH=../aihwkit_old/src python benchmarks/bench_lenet5_training.py \
 
 The `commit` in the output is the one of the library that was used. `--transfer-every` changes the
 number of vectors between two transfers, which is 1 in the example.
+
+## `bench_mnist_training.py`
+
+Same measurements for a fully connected network on MNIST, as in `examples/03_mnist_training.py` but
+with larger matrices (2048 x 784, 2048 x 2048, 10 x 2048 with `--hidden-sizes 2048 2048`, the
+default). Each matrix is one tile, that is, it is not split into tiles of 512 x 512. Mini-batches
+have 64 images, and each layer gets one vector per image.
+
+```bash
+python benchmarks/bench_mnist_training.py --label new --output mnist.json
+python benchmarks/bench_mnist_training.py --label every5 --transfer-every 5 --output mnist_every5.json
+```
+
+The first command makes one transfer per vector, as the examples. With `--transfer-every 5`, AGAD
+needs several epochs until the first update of these large matrices, so only use it for the times.
+
+## `bench_weight_programming.py`
+
+The weight programming task of Fig. 4 of the AGAD paper for several sizes of the matrix: a linear
+layer learns fixed target weights from random inputs. It prints the remaining weight error and the
+time, for `SoftBoundsReferenceDevice` with 50 states and without reference offset:
+
+```bash
+python benchmarks/bench_weight_programming.py --sizes 20 128 512 2048 --output fig4.json
+```
+
+`--n-states` and `--reference-std` are the axes of Fig. 4. To get the values of the figure, use
+`--sizes 20 --batch-size 1 --n-vectors 50000`, which is fast enough with `--device cpu`. The input
+and output of the tiles is perfect by default (`--io-noise` uses the one of the presets).
+
+## `bench_synapse_models.py`
+
+Time of the update for all pulsed device models, as a single device and for the matrices of AGAD,
+relative to the soft-bounds device of the paper. `pulses us` is the time of the kernel that applies
+the pulses (for AGAD, only those of the fast matrix A):
+
+```bash
+python benchmarks/bench_synapse_models.py --label before --output synapses.json
+```

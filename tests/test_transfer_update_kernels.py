@@ -15,6 +15,7 @@ It thus has a different result as soon as the order of the pulses on a device is
 * The noise of a single pulse has to be normal distributed, including its tails.
 """
 
+from collections import defaultdict
 from itertools import product
 from math import erfc, sqrt
 from typing import Any, Dict, NamedTuple, Tuple
@@ -28,7 +29,12 @@ from aihwkit.simulator.configs import (
     ChoppedTransferCompound,
     ConstantStepDevice,
     DynamicTransferCompound,
+    ExpStepDevice,
     IOParameters,
+    LinearStepDevice,
+    PiecewiseStepDevice,
+    PowStepDevice,
+    PowStepReferenceDevice,
     SingleRPUConfig,
     SoftBoundsReferenceDevice,
     UnitCellRPUConfig,
@@ -57,6 +63,50 @@ class Setup(NamedTuple):
     management: bool = False  # dynamic length of the pulse trains, needs its own GPU format
     w_max: float = 1.0
     up_down: float = 0.0
+    synapse: str = "sb-ref"
+
+
+PIECEWISE_UP, PIECEWISE_DOWN = [1.5, 1.2, 1.0, 0.6, 0.1], [0.2, 0.7, 1.0, 1.1, 1.4]
+
+
+def create_synapse(setup: Setup) -> Any:
+    """Device model of the test case."""
+    # pylint: disable=too-many-return-statements
+    if setup.synapse == "sb-ref":
+        return create_soft_bounds(setup)
+    kwargs: Dict[str, Any] = {
+        "w_max": setup.w_max,
+        "w_min": -1.0,
+        "w_max_dtod": setup.dtod,
+        "w_min_dtod": setup.dtod,
+        "dw_min": DW_MIN,
+        "dw_min_dtod": setup.dtod,
+        "dw_min_dtod_log_normal": True,
+        "up_down": setup.up_down,
+        "up_down_dtod": setup.dtod,
+        "dw_min_std": setup.noise,
+        "construction_seed": 123,
+    }
+    if setup.synapse == "constant":
+        return ConstantStepDevice(**kwargs)
+    if setup.synapse == "pow-ref":
+        return PowStepReferenceDevice(
+            **kwargs, pow_gamma=2.0, pow_gamma_dtod=0.1, subtract_symmetry_point=True
+        )
+    kwargs["write_noise_std"] = setup.write_noise
+    if setup.synapse == "linear":
+        return LinearStepDevice(**kwargs, gamma_up=0.5, gamma_down=0.7, mult_noise=setup.mult_noise)
+    if setup.synapse == "exp":
+        return ExpStepDevice(**kwargs)
+    if setup.synapse == "exp-complex":  # has its own code, but is the same without noise
+        return ExpStepDevice(**kwargs, dw_min_std_add=0.1, dw_min_std_slope=0.1)
+    if setup.synapse == "pow":
+        return PowStepDevice(**kwargs, pow_gamma=2.0, pow_gamma_dtod=0.1)
+    if setup.synapse == "piecewise":
+        return PiecewiseStepDevice(
+            **kwargs, piecewise_up=PIECEWISE_UP, piecewise_down=PIECEWISE_DOWN
+        )
+    raise ValueError("Unknown synapse " + setup.synapse)
 
 
 def create_soft_bounds(setup: Setup) -> SoftBoundsReferenceDevice:
@@ -80,9 +130,9 @@ def create_soft_bounds(setup: Setup) -> SoftBoundsReferenceDevice:
 
 
 def create_rpu_config(setup: Setup) -> UnitCellRPUConfig:
-    """Transfer compound with two soft-bounds devices, with a fixed pulse probability."""
+    """Transfer compound with two devices, with a fixed pulse probability."""
     kwargs: Dict[str, Any] = {
-        "unit_cell_devices": [create_soft_bounds(setup), create_soft_bounds(setup)],
+        "unit_cell_devices": [create_synapse(setup), create_synapse(setup)],
         "transfer_every": setup.transfer_every,
         "units_in_mbatch": False,
         "transfer_columns": True,
@@ -133,13 +183,47 @@ class NumpyModel:
         """Weight relative to the bound, or 0 for a bound of 0 (constant steps until clipped)."""
         return np.divide(weight, bound, out=np.zeros_like(weight), where=bound != 0)
 
+    def get_steps(self, weight: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Change of the weight for an up and a down pulse, without noise."""
+        par, synapse = self.params, self.setup.synapse
+        dw_up, dw_down = par["dwmin_up_0"], -par["dwmin_down_0"]
+        w_max, w_min = par["max_bound_0"], par["min_bound_0"]
+        if synapse == "sb-ref":  # Eq. (4) of the AGAD paper
+            return (
+                dw_up * (1 - self.divide(weight, w_max)),
+                dw_down * (1 - self.divide(weight, w_min)),
+            )
+        if synapse == "constant":
+            return dw_up, dw_down
+        if synapse == "linear":
+            return dw_up + par["slope_up_0"] * weight, dw_down - par["slope_down_0"] * weight
+        position = (weight - w_min) / (w_max - w_min)
+        if synapse in ("pow", "pow-ref"):
+            return (
+                dw_up * (1 - position) ** par["gamma_up_0"],
+                dw_down * position ** par["gamma_down_0"],
+            )
+        if synapse == "piecewise":
+            nodes = np.linspace(0, 1, len(PIECEWISE_UP))
+            return (
+                dw_up * np.interp(position, nodes, PIECEWISE_UP),
+                dw_down * np.interp(position, nodes, PIECEWISE_DOWN),
+            )
+        device = ExpStepDevice()
+        scaled = 2 * weight / (w_max - w_min) * device.a + device.b
+        factor_up = 1 - device.A_up * np.exp(device.gamma_up * scaled)
+        factor_down = 1 - device.A_down * np.exp(-device.gamma_down * scaled)
+        return dw_up * np.maximum(factor_up, 0), dw_down * np.maximum(factor_down, 0)
+
     def apply_pulse(self, up_pulse: np.ndarray, down_pulse: np.ndarray) -> None:
-        """Apply one pulse, Eq. (4) of the AGAD paper."""
+        """Apply one pulse, where the size of the step depends on the current weight."""
         par = self.params
-        weight = self.w_fast + par["reference_0"]
+        reference = par.get("reference_0", np.zeros_like(self.w_fast))
+        weight = self.w_fast + reference
+        if self.setup.synapse == "pow-ref":  # undefined beyond the bounds
+            weight = np.clip(weight, par["min_bound_0"], par["max_bound_0"])
         xi_noise = self.setup.noise * self.rng.standard_normal(weight.shape)
-        step_up = par["dwmin_up_0"] * (1 - self.divide(weight, par["max_bound_0"]))
-        step_down = -par["dwmin_down_0"] * (1 - self.divide(weight, par["min_bound_0"]))
+        step_up, step_down = self.get_steps(weight)
         if self.setup.mult_noise:
             step_up, step_down = step_up * (1 + xi_noise), step_down * (1 + xi_noise)
         else:
@@ -147,7 +231,7 @@ class NumpyModel:
             step_down -= par["dwmin_down_0"] * xi_noise
         new = weight + np.where(up_pulse, step_up, 0) + np.where(down_pulse, step_down, 0)
         new = np.clip(new, par["min_bound_0"], par["max_bound_0"])
-        self.w_fast = np.where(up_pulse | down_pulse, new - par["reference_0"], self.w_fast)
+        self.w_fast = np.where(up_pulse | down_pulse, new - reference, self.w_fast)
 
     def transfer(self) -> None:
         """Read one column of A, and switch its chopper."""
@@ -226,8 +310,20 @@ def get_readout(setup: Setup, params: Dict[str, np.ndarray]) -> np.ndarray:
     """Get what the algorithm has accumulated from the read-outs of A."""
     if setup.algorithm == "agad":
         return params["running_mean_weight"]
-    # the buffer is H += lr / (buffer_granularity * dw_min) * chopper * A
-    return params["buffered_FP_weight_0"] * 1e6 * DW_MIN
+    # the buffer is H += lr / (buffer_granularity * granularity) * chopper * A
+    return params["buffered_FP_weight_0"] * 1e6 * DW_MIN * get_relative_granularity(setup.synapse)
+
+
+def get_relative_granularity(synapse: str) -> float:
+    """Average step size of a device at zero weight, relative to ``dw_min``."""
+    if synapse in ("pow", "pow-ref"):
+        return 0.5**2.0
+    if synapse in ("exp", "exp-complex"):
+        device = ExpStepDevice()
+        factor_up = 1 - device.A_up * np.exp(device.gamma_up * device.b)
+        factor_down = 1 - device.A_down * np.exp(-device.gamma_down * device.b)
+        return (factor_up + factor_down) / 2
+    return 1.0
 
 
 def case_name(func: Any, _: Any, param: Any) -> str:
@@ -249,18 +345,24 @@ def assert_normal(test_case: TestCase, values: np.ndarray, use_cuda: bool) -> No
         test_case.assertLess(deviation, 5, sign * threshold)
 
 
+# exponential and power function are only approximated on the GPU
+TOLERANCE = defaultdict(lambda: 2e-5, {"exp": 2e-4, "exp-complex": 2e-4, "pow": 2e-4})
+TOLERANCE["pow-ref"] = TOLERANCE["pow"]
+SYNAPSES = ["constant", "linear", "exp", "exp-complex", "pow", "pow-ref", "piecewise"]
 DEVICES = [("agad", "cpu"), ("cttv2", "cpu"), ("agad", "cuda"), ("cttv2", "cuda")]
 
 
 class TransferUpdateKernelTest(TestCase):
     """Compare the update of A with the numpy model."""
 
-    def assert_same(self, setup: Setup, params: Dict[str, np.ndarray], model: NumpyModel) -> None:
+    def assert_same(
+        self, setup: Setup, params: Dict[str, np.ndarray], model: NumpyModel, atol: float = 2e-5
+    ) -> None:
         """All devices agree, and so do the values of A at the time of the read-outs."""
-        np.testing.assert_allclose(params["hidden_weights_0"], model.w_fast, atol=2e-5)
+        np.testing.assert_allclose(params["hidden_weights_0"], model.w_fast, atol=atol)
         scale = 1.0 if setup.algorithm == "agad" else max(1.0, np.abs(model.readout).max())
         np.testing.assert_allclose(
-            get_readout(setup, params) / scale, model.readout / scale, atol=2e-5
+            get_readout(setup, params) / scale, model.readout / scale, atol=atol
         )
 
     @parameterized.expand(
@@ -326,6 +428,68 @@ class TransferUpdateKernelTest(TestCase):
         setup = Setup(algorithm, device == "cuda", n_pulses, management=management)
         params, model = run_both(setup, (150, 290), 64, 3)
         self.assert_same(setup, params, model)
+
+    @parameterized.expand(
+        [
+            names + numbers
+            for names, numbers in product(DEVICES, product(SYNAPSES, [(5, False), (5, True)]))
+        ],
+        name_func=case_name,
+    )
+    def test_exact_synapse(
+        self, algorithm: str, device: str, synapse: str, numbers: Tuple[int, bool]
+    ) -> None:
+        """Other device models, which all have their own code for the response to a pulse."""
+        n_pulses, management = numbers
+        setup = Setup(algorithm, device == "cuda", n_pulses, management=management, synapse=synapse)
+        params, model = run_both(setup, (70, 110), 64, 4)
+        self.assert_same(setup, params, model, TOLERANCE[synapse])
+
+    @parameterized.expand(
+        [
+            names + (synapse,)
+            for names, synapse in product(DEVICES, SYNAPSES)
+            if synapse not in ("constant", "pow-ref")  # have no write noise
+        ],
+        name_func=case_name,
+    )
+    def test_write_noise_synapse(self, algorithm: str, device: str, synapse: str) -> None:
+        """Write noise does not change the persistent weight of the other device models."""
+        setup = Setup(
+            algorithm,
+            device == "cuda",
+            chopper=algorithm == "agad",
+            write_noise=2.0,
+            synapse=synapse,
+        )
+        params, model = run_both(setup, (128, 128), 32, 2, constant_sign=True)
+        persistent = params["persistent_weights_0"]
+        np.testing.assert_allclose(persistent, model.w_fast, atol=TOLERANCE[synapse])
+        noise = (params["hidden_weights_0"] - persistent) / (setup.write_noise * DW_MIN)
+        assert_normal(self, noise, setup.use_cuda)
+
+    @parameterized.expand(
+        [
+            names + (synapse,)
+            for names, synapse in product(DEVICES, SYNAPSES)
+            if synapse not in ("constant", "exp-complex")  # have another kind of noise
+        ],
+        name_func=case_name,
+    )
+    def test_pulse_noise_synapse(self, algorithm: str, device: str, synapse: str) -> None:
+        """Mean and standard deviation with pulse noise, for the other device models."""
+        setup = Setup(
+            algorithm,
+            device == "cuda",
+            chopper=algorithm == "agad",
+            noise=0.3,
+            dtod=0.0,
+            mult_noise=True,
+            synapse=synapse,
+        )
+        params, model = run_both(setup, (128, 128), 32, 2, constant_sign=True)
+        result, reference = params["hidden_weights_0"], model.w_fast
+        self.assert_same_statistics(result, reference, result.size)
 
     @parameterized.expand(DEVICES, name_func=case_name)
     def test_exact_zero_bound(self, algorithm: str, device: str) -> None:
@@ -460,12 +624,23 @@ class SparseUpdateKernelTest(TestCase):
     )
     def test_exact(self, device: str, shape: Tuple[int, int], m_batch: int, n_pulses: int) -> None:
         """Weights follow the sequence of pulses, and do not change at all without any pulse."""
+        self.check_exact("sb-ref", device, shape, m_batch, n_pulses)
+
+    @parameterized.expand(product(SYNAPSES, ["cpu", "cuda"], [1, 32]), name_func=case_name)
+    def test_exact_synapse(self, synapse: str, device: str, m_batch: int) -> None:
+        """Same for the other device models."""
+        self.check_exact(synapse, device, (200, 300), m_batch, 5)
+
+    def check_exact(  # pylint: disable=too-many-positional-arguments
+        self, synapse: str, device: str, shape: Tuple[int, int], m_batch: int, n_pulses: int
+    ) -> None:
+        """Compare with the numpy model."""
         # pylint: disable=too-many-locals
         if device == "cuda" and not cuda.is_compiled():
             raise SkipTest("not compiled with CUDA support")
-        setup = Setup("single", device == "cuda", n_pulses, 10**9, chopper=False)
+        setup = Setup("single", device == "cuda", n_pulses, 10**9, chopper=False, synapse=synapse)
         rpu_config = SingleRPUConfig(
-            device=create_soft_bounds(setup),
+            device=create_synapse(setup),
             update=UpdateParameters(
                 desired_bl=n_pulses, update_bl_management=False, update_management=False
             ),
@@ -476,6 +651,10 @@ class SparseUpdateKernelTest(TestCase):
         if setup.use_cuda:
             analog_tile = analog_tile.cuda()
         analog_tile.set_learning_rate(DW_MIN * n_pulses)  # pulse probability is |x * d|
+
+        if synapse == "pow-ref":  # with the reference, many weights start beyond their bounds
+            start = rng.uniform(-1, 1, shape).astype(np.float32)
+            analog_tile.tile.set_weights(from_numpy(start))
 
         def get_weights() -> np.ndarray:
             return analog_tile.tile.get_weights().cpu().numpy().copy()
@@ -496,10 +675,30 @@ class SparseUpdateKernelTest(TestCase):
             no_pulse &= np.abs(d_input.T) @ np.abs(x_input) == 0
 
         weights = get_weights()
-        np.testing.assert_allclose(weights, model.w_fast, atol=2e-5)
+        np.testing.assert_allclose(weights, model.w_fast, atol=TOLERANCE[synapse])
         np.testing.assert_array_equal(weights[no_pulse], params["hidden_weights_0"][no_pulse])
         self.assertGreater(no_pulse.mean(), 0.3)
         self.assertLess(no_pulse.mean(), 1)
+
+
+class PowStepReferenceTest(TestCase):
+    """Construction of the device with power function and reference."""
+
+    def test_symmetry_point(self) -> None:
+        """The estimated symmetry point is within the bounds, also for large steps."""
+        device = PowStepReferenceDevice(
+            w_max=1.0,
+            w_min=-1.0,
+            dw_min=0.5,
+            up_down=0.8,
+            pow_gamma=0.3,
+            subtract_symmetry_point=True,
+        )
+        analog_tile = AnalogTileWithoutPeriphery(50, 60, SingleRPUConfig(device=device))
+        params = analog_tile.get_hidden_parameters()
+        params = {key: value.numpy() for key, value in params.items()}
+        self.assertTrue(np.all(params["reference"] <= params["max_bound"]))
+        self.assertTrue(np.all(params["reference"] >= params["min_bound"]))
 
 
 class ConstantStepUpdateKernelTest(TestCase):

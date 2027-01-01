@@ -68,6 +68,9 @@ void PowStepReferenceRPUDevice<T>::populate(
         }
         for (int ii = 0; ii < n_steps; ii++) {
           sp += -sd * (T)powf((sp - bd) / r, gd) + su * (T)powf((bu - sp) / r, gu);
+          // could jump beyond the bounds for gamma < 1, where the power function would be NaN
+          sp = MAX(sp, bd);
+          sp = MIN(sp, bu);
         }
         w_reference_[i][j] += sp;
 
@@ -132,6 +135,9 @@ inline void update_once_reference(
     return;
   }
   w += ref; // first add
+  // the weight might be set beyond the bounds, where the power function would be NaN
+  w = MAX(w, min_bound);
+  w = MIN(w, max_bound);
 
   if (sign > 0) {
     w -= scale_down * (T)powf((w - min_bound) / range, gamma_down) *

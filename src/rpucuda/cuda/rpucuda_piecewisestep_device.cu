@@ -127,6 +127,10 @@ template <typename T> struct UpdateFunctorPiecewiseStep {
           ARGS);                                                                                   \
   v.push_back(                                                                                     \
       RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorPiecewiseStep<T>, GC>> \
+          ARGS);                                                                                   \
+  v.push_back(                                                                                     \
+      RPU::make_unique<                                                                            \
+          PWUKernelParameterBatchSharedWeightOutputFunctor<T, UpdateFunctorPiecewiseStep<T>, GC>>  \
           ARGS);
 
 template <typename T>
