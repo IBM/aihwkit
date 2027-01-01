@@ -125,8 +125,16 @@ public:
   inline void forceNonTrans() { this->out_trans = false; }; // debug hack
   inline void force32() { this->use_bo64 = 0; };            // debug hack
 
+  /* only for updates where all x (or all d) vectors are one-hot, see getOneHotStart of the BLM */
+  inline bool isOneHot() const { return this->one_hot; };
+
+  /* whether it can update with a part of the vectors of the BLM */
+  inline bool supportsChunk() const {
+    return !(use_bo64 || out_trans || implicit_pulses || one_hot);
+  };
+
   inline void ensureChunk() {
-    if (use_bo64 || out_trans || implicit_pulses) {
+    if (!supportsChunk()) {
       this->valid = false;
     }
   };
@@ -171,6 +179,14 @@ public:
   T timing = 0.0;
 
 protected:
+  /* Shared memory for each block, if up to max_resident_blocks run at the same time on one SM. Small
+     matrices need fewer blocks, so that each can use more. */
+  int getMaxSharedMem(CudaContextPtr context, int max_resident_blocks) const {
+    const int n_sm = context->getSMCount();
+    const int blocks_per_sm = MAX((nblocks + n_sm - 1) / n_sm, 1);
+    return context->getSharedMemPerBlock(MIN(blocks_per_sm, max_resident_blocks));
+  };
+
   int x_size = 0;
   int d_size = 0;
   int size = 0;
@@ -191,6 +207,7 @@ protected:
   int nblocks = 0;
   int max_block_count = 0;
   bool use_cwo = false;
+  bool one_hot = false;
   bool valid = false;
 };
 

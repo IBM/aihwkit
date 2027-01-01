@@ -174,272 +174,20 @@ int ChoppedTransferRPUDeviceCuda<T>::getTransferEvery(
   return BufferedTransferRPUDeviceCuda<T>::getTransferEvery(didx, m_batch, up);
 }
 
-namespace {
-inline float hostRint(float x) { return std::rint(x); }
-#ifdef RPU_USE_DOUBLE
-inline double hostRint(double x) { return std::rint(x); }
-#endif
-#ifdef RPU_USE_FP16
-inline half_t hostRint(half_t x) { return (half_t)std::rint((float)x); }
-#endif
-
-template <typename T>
-inline T applyTransferInputScalar(
-    T value, const T inp_res, const T inp_bound, const T inp_asymmetry) {
-  if (inp_res > (T)0.0) {
-    value /= inp_res;
-    value = inp_res * hostRint(value);
-  }
-  value = (value > inp_bound) ? inp_bound : value;
-  value = (value < -inp_bound) ? -inp_bound : value;
-  if (inp_asymmetry != (T)0.0 && value < (T)0.0) {
-    value *= ((T)1.0 - inp_asymmetry);
-  }
-  return value;
-}
-
-template <typename T> bool canUseDirectDiagRead(const IOMetaParameter<T> &io) {
-  if (io.isPerfect()) {
-    return true;
-  }
-  return (io.noise_management == NoiseManagementType::None) &&
-         (io.bound_management == BoundManagementType::None) && (io.inp_noise == (T)0.0) &&
-         (!io.inp_sto_round || io.inp_res <= (T)0.0) && (io.mv_type == AnalogMVType::OnePass) &&
-         (io.w_noise <= (T)0.0) && (io.ir_drop <= (T)0.0) &&
-         (io.w_read_asymmetry_dtod <= (T)0.0) && !io.hasVoltageOffsets() && !io.hasNLCalibration() &&
-         (io.out_noise_std <= (T)0.0);
-}
-
-// Fused O(out_size * n_vec) direct diagonal readout replacing:
-//   kernelInputManagementBatch<DiagInputIterator> (O(n_vec^2)) + cuBLAS SGEMM + OutputManagement
-template <typename T, bool transfer_columns, bool is_perfect>
-__global__ void kernelDirectDiagRead(
-    T *out_vec,
-    const T *output_weights,
-    const chop_t *in_chopper,
-    const int out_size,
-    const int n_vec,
-    const T in_pos,
-    const T in_neg,
-    const T out_noise,
-    const T out_bound,
-    const T out_res,
-    const bool out_sto_round,
-    const T out_scale,
-    const T out_asymmetry,
-    curandState *random_states) {
-
-  const int total_size = out_size * n_vec;
-  const int tid = blockDim.x * blockIdx.x + threadIdx.x;
-  const int total_threads = blockDim.x * gridDim.x;
-  const bool sr = !is_perfect && out_sto_round && (out_res > (T)0.0);
-  const bool stoch_if = !is_perfect && (sr || (out_noise > (T)0.0));
-  const int total_states = MIN(total_threads, total_size);
-
-  curandState local_state;
-  if (stoch_if && tid < total_states) {
-    local_state = random_states[tid];
-  }
-
-  for (int idx = tid; idx < total_size; idx += total_threads) {
-    const int i_vec = idx / out_size;
-    const T w = transfer_columns ? output_weights[idx]
-                                 : output_weights[i_vec + n_vec * (idx - i_vec * out_size)];
-    T value = w * ((in_chopper[i_vec] > 0) ? in_pos : in_neg);
-
-    if (!is_perfect) {
-      // same order as in the output management of the InputOutputManager
-      if (out_asymmetry != (T)0.0 && value < (T)0.0) {
-        value *= ((T)1.0 - out_asymmetry);
-      }
-      if (out_noise > (T)0.0) {
-        value += out_noise * (T)curand_normal(&local_state);
-      }
-      if (out_res > (T)0.0) {
-        value /= out_res;
-        if (sr) {
-          value += (T)curand_uniform(&local_state) - (T)0.5;
-        }
-        value = out_res * RPU_ROUNDFUN(value);
-      }
-      value = (value > out_bound) ? out_bound : value;
-      value = (value < -out_bound) ? -out_bound : value;
-    }
-
-    out_vec[idx] = value * out_scale;
-  }
-
-  if (stoch_if && tid < total_states) {
-    random_states[tid] = local_state;
-  }
-}
-} // namespace
-
 template <typename T>
 void ChoppedTransferRPUDeviceCuda<T>::readMatrix(
     int device_idx, const T *in_vec, T *out_vec, int n_vec, T alpha) {
-  const auto &par = getPar();
 
   if (device_idx != 0) {
     RPU_FATAL("Only read from device index 0.");
   }
-
   if (in_vec != nullptr) {
     RPU_FATAL("only one-hot transfer vectors supported.");
   }
   if (n_vec != cwo_->getNumWeightOutputs()) {
     RPU_FATAL("n_vec mismatch!");
   }
-
-  if (n_vec == 0) {
-    return;
-  }
-
-  bool in_size_flexible = this->cwo_->getFlexibleInSize();
-  DEBUG_CALL(cwo_->print());
-
-  if (in_size_flexible && canUseDirectDiagRead(par.transfer_io)) {
-    const auto &io = par.transfer_io;
-    const int out_size = par.transfer_columns ? this->d_size_ : this->x_size_;
-    const int total_size = out_size * n_vec;
-    const T *output_weights = cwo_->getWeightOutputData();
-    const chop_t *wo_chopper_data = cwo_->getWeightOutputInChopperData();
-    const T out_scale = alpha * io.out_scale;
-    const T in_pos = io.isPerfect()
-                         ? (T)1.0
-                         : applyTransferInputScalar<T>(
-                               (T)1.0, io.inp_res, io.inp_bound, io.inp_asymmetry);
-    const T in_neg = io.isPerfect()
-                         ? (T)-1.0
-                         : applyTransferInputScalar<T>(
-                               (T)-1.0, io.inp_res, io.inp_bound, io.inp_asymmetry);
-
-    const int nthreads = this->context_->getNThreads(total_size);
-    const int nblocks = this->context_->getNStrideBlocks(total_size, nthreads);
-    const bool need_rng =
-        !io.isPerfect() && ((io.out_noise > (T)0.0) || (io.out_sto_round && io.out_res > (T)0.0));
-    curandState *states =
-        need_rng ? this->context_->getRandomStates(MIN(nblocks * nthreads, total_size)) : nullptr;
-    cudaStream_t s = this->context_->getStream();
-
-    if (io.isPerfect()) {
-      if (par.transfer_columns) {
-        kernelDirectDiagRead<T, true, true><<<nblocks, nthreads, 0, s>>>(
-            out_vec, output_weights, wo_chopper_data, out_size, n_vec, in_pos, in_neg, (T)0.0,
-            (T)0.0, (T)0.0, false, out_scale, (T)0.0, nullptr);
-      } else {
-        kernelDirectDiagRead<T, false, true><<<nblocks, nthreads, 0, s>>>(
-            out_vec, output_weights, wo_chopper_data, out_size, n_vec, in_pos, in_neg, (T)0.0,
-            (T)0.0, (T)0.0, false, out_scale, (T)0.0, nullptr);
-      }
-    } else {
-      if (par.transfer_columns) {
-        kernelDirectDiagRead<T, true, false><<<nblocks, nthreads, 0, s>>>(
-            out_vec, output_weights, wo_chopper_data, out_size, n_vec, in_pos, in_neg, io.out_noise,
-            io.out_bound, io.out_res, io.out_sto_round, out_scale, io.out_asymmetry, states);
-      } else {
-        kernelDirectDiagRead<T, false, false><<<nblocks, nthreads, 0, s>>>(
-            out_vec, output_weights, wo_chopper_data, out_size, n_vec, in_pos, in_neg, io.out_noise,
-            io.out_bound, io.out_res, io.out_sto_round, out_scale, io.out_asymmetry, states);
-      }
-    }
-    return;
-  }
-
-  if (in_size_flexible) {
-    // in case no input dependence, we can read out in one go
-
-    DEBUG_CALL(cwo_->printWeightOutputInChopper());
-    T *output_weights = cwo_->getWeightOutputData();
-    chop_t *wo_chopper_data = cwo_->getWeightOutputInChopperData();
-    // matrix consisting of transfer vectors. each column is a one-hot vector
-    // also the in-chopper is applied
-    size_t max_n_vec_per_chunk = (par.transfer_max_vec_chunk_size + n_vec - 1) / n_vec;
-    size_t n_chunks = (n_vec + max_n_vec_per_chunk - 1) / max_n_vec_per_chunk;
-
-    for (int i_chunk = 0; i_chunk < n_chunks; i_chunk++) {
-
-      size_t n_done_vec = i_chunk * max_n_vec_per_chunk;
-      size_t offset = n_done_vec * n_vec;
-
-      DiagInputIterator<T, chop_t> diag_iter(wo_chopper_data, n_vec, offset);
-      size_t m_chunk = i_chunk == n_chunks - 1 ? n_vec - n_done_vec : max_n_vec_per_chunk;
-
-      if (par.transfer_columns) {
-        this->transfer_fb_pass_->forwardMatrixIterator(
-            output_weights, diag_iter, n_vec, false, out_vec + n_done_vec * this->d_size_,
-            this->d_size_, false, m_chunk, alpha, *this->transfer_iom_, par.transfer_io, false);
-
-      } else {
-        // backward with transfer vectors.
-        this->transfer_fb_pass_->backwardMatrixIterator(
-            output_weights, diag_iter, n_vec, false, out_vec + n_done_vec * this->x_size_,
-            this->x_size_, false, m_chunk, alpha, *this->transfer_iom_, par.transfer_io);
-      }
-    }
-
-  } else {
-
-    int out_size = cwo_->getOutSize();
-    int in_size = cwo_->getInSize();
-    int n_pass = (n_vec + in_size - 1) / in_size;
-    int size = in_size * out_size;
-    for (int i_pass = 0; i_pass < n_pass; i_pass++) {
-      // we potentially need to run multiple passes in case a
-      // particular col/vec is transferred twice or more, in which case
-      // the weight matrix is concatenated, to not mess up the position
-      // of the row/col for the analog MV.
-
-      // NOTE: the non-read out weights might be arbitrary value. Should
-      // not matter though as input is 0 for those.
-      DEBUG_OUT("Chopper output: ");
-      DEBUG_CALL(cwo_->printWeightOutputInChopper());
-
-      int wo_offset = i_pass * size;
-      chop_t *wo_chopper_data = cwo_->getWeightOutputInChopperData() + i_pass * in_size;
-      DiagInputIterator<T, chop_t> diag_iter(
-          wo_chopper_data, in_size, cwo_->getValStart() * in_size, -cwo_->getValStart());
-      T *output_weights = cwo_->getWeightOutputData() + wo_offset;
-
-      DEBUG_OUT("Iterator content: ");
-      DEBUG_CALL(
-          CudaArray<T> dev_a(this->context_, in_size * in_size);
-          math::copyWithIterator(this->context_, dev_a.getData(), diag_iter, in_size * in_size);
-          this->context_->synchronize(); dev_a.printMatrixValues(in_size););
-
-      DEBUG_OUT("Weight output content: ");
-      DEBUG_CALL(
-          CudaArray<T> dev_a(this->context_, in_size * out_size); math::copyWithIterator(
-              this->context_, dev_a.getData(), output_weights, in_size * out_size);
-          this->context_->synchronize(); dev_a.printMatrixValues(this->d_size_););
-
-      int sub_n_vec = (i_pass < n_pass - 1) ? in_size : (n_vec - in_size * i_pass);
-
-      DEBUG_OUT("sub_n_vec: " << sub_n_vec);
-      DEBUG_OUT("n_pass: " << n_pass);
-      DEBUG_OUT("i_pass: " << i_pass);
-      DEBUG_OUT("in_size: " << in_size);
-      DEBUG_OUT("n_vec: " << n_vec);
-
-      if (par.transfer_columns) {
-        this->transfer_fb_pass_->forwardMatrixIterator(
-            output_weights, diag_iter, in_size, false, out_vec + wo_offset, out_size, false,
-            sub_n_vec, alpha, *this->transfer_iom_, par.transfer_io, false);
-
-      } else {
-        // backward with transfer vectors.
-        this->transfer_fb_pass_->backwardMatrixIterator(
-            output_weights, diag_iter, in_size, false, out_vec + wo_offset, out_size, false,
-            sub_n_vec, alpha, *this->transfer_iom_, par.transfer_io);
-      }
-
-      DEBUG_OUT("Transfer output content: ");
-      DEBUG_CALL(
-          CudaArray<T> dev_a(this->context_, in_size * out_size); math::copyWithIterator(
-              this->context_, dev_a.getData(), out_vec + wo_offset, in_size * out_size);
-          this->context_->synchronize(); dev_a.printMatrixValues(out_size););
-    }
-  }
+  this->readWeightOutputs(*cwo_, out_vec, alpha, getPar().transfer_max_vec_chunk_size);
 }
 
 template <typename T>
@@ -450,10 +198,6 @@ void ChoppedTransferRPUDeviceCuda<T>::writeMatrix(
     int m_batch,
     const T lr,
     const PulsedUpdateMetaParameter<T> &up) {
-  const auto &par = getPar();
-  // note that the ptrs might point to the current weight
-  T *W = this->dev_weights_ptrs_[device_idx];
-
   if (device_idx != 1) {
     RPU_FATAL("Only write to device index 1.");
   }
@@ -467,28 +211,14 @@ void ChoppedTransferRPUDeviceCuda<T>::writeMatrix(
   // NOTE: here again the out_vec are the buffer weight outputs
   // (derived from the buffer after writing the weight outputs to it)
   // that could have multiple wrap around cycles but always sequential
-  // in in_size. We use the EyeIterator with offset to generate the
-  // corresponding one-hot input vectors
-
-  int in_size = par.transfer_columns ? this->x_size_ : this->d_size_;
-
-  // this iterator will wrap around: i_slice_start is val start
-  EyeInputIterator<T> eye_iter(in_size, cwo_->getValStart() * in_size);
-
-  if (par.transfer_columns) {
-    this->transfer_pwu_->update(
-        eye_iter, out_vec, W, &*this->rpucuda_device_vec_[device_idx], up, fabsf(lr), m_batch,
-        false, false);
-  } else {
-    this->transfer_pwu_->update(
-        out_vec, eye_iter, W, &*this->rpucuda_device_vec_[device_idx], up, fabsf(lr), m_batch,
-        false, false);
-  }
+  // in in_size.
+  this->writeOneHot(device_idx, out_vec, cwo_->getValStart(), m_batch, lr, up);
 
   DEBUG_OUT("Updated W out: ");
   DEBUG_CALL(
-      CudaArray<T> dev_a(this->context_, this->x_size_ * this->d_size_);
-      math::copyWithIterator(this->context_, dev_a.getData(), W, this->x_size_ * this->d_size_);
+      CudaArray<T> dev_a(this->context_, this->x_size_ * this->d_size_); math::copyWithIterator(
+          this->context_, dev_a.getData(), this->dev_weights_ptrs_[device_idx],
+          this->x_size_ * this->d_size_);
       this->context_->synchronize(); dev_a.printMatrixValues(this->d_size_););
 }
 

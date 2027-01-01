@@ -199,7 +199,13 @@
 #define RPU_THREADS_PER_BLOCK_UPDATE 256
 #define RPU_UPDATE_D_BLOCK_SIZE 32 // d-values per block of threads in the shared update kernels
 #define RPU_MAX_RAND_STATE_SIZE 10000
-#define RPU_UPDATE_BLOCKS_PER_SM 8.1
+// Number of blocks started per SM for the update of a large matrix. Should be a multiple of the
+// blocks that can run at the same time, as otherwise a few blocks run alone in the end.
+#define RPU_UPDATE_BLOCKS_PER_SM 8
+// Number of blocks of the shared functor kernels that should run at the same time on one SM. The
+// compiler limits the registers accordingly (64 per thread, for 4 blocks of 256 threads and 64k
+// registers per SM), and the shared memory is divided by this number.
+#define RPU_UPDATE_RESIDENT_BLOCKS 4
 
 #define RPU_GET_BLOCKS(SIZE) (SIZE + RPU_THREADS_PER_BLOCK - 1) / RPU_THREADS_PER_BLOCK
 
@@ -414,6 +420,10 @@ public:
 
   inline int getSMCount() const { return prop_->multiProcessorCount; };
   inline int getSharedMemPerBlock() const { return prop_->sharedMemPerBlock; };
+  // Shared memory per block, if n_blocks should run at the same time on one SM
+  inline int getSharedMemPerBlock(int n_blocks) const {
+    return MIN((int)prop_->sharedMemPerBlock, (int)prop_->sharedMemPerMultiprocessor / n_blocks);
+  };
   inline int getSharedMemPerSM() const {
     return this->getSharedMemPerBlock() * this->maxThreadsPerSM() / this->maxThreadsPerBlock();
   };

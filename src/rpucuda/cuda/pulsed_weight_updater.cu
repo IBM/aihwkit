@@ -68,8 +68,10 @@ template <typename T>
 pwukpvec_t<T> PulsedWeightUpdater<T>::getValidUpdateKernels(
     PulsedRPUDeviceCudaBase<T> *rpucuda_device,
     int m_batch,
-    const PulsedUpdateMetaParameter<T> &up) {
+    const PulsedUpdateMetaParameter<T> &up,
+    bool one_hot) {
   pwukpvec_t<T> v;
+  pwukpvec_t<T> v_one_hot;
   for (int use_bo64 : {1, 0}) { // omit 2 (ie bo64 translation)
     for (int out_trans : {true, false}) {
 
@@ -77,10 +79,13 @@ pwukpvec_t<T> PulsedWeightUpdater<T>::getValidUpdateKernels(
           rpucuda_device->getUpdateKernels(m_batch, up.getNK32Default(), use_bo64, out_trans, up);
       for (int i = 0; i < v2.size(); i++) {
         if (v2[i]->isValid()) {
-          v.push_back(v2[i]);
+          (v2[i]->isOneHot() ? v_one_hot : v).push_back(v2[i]);
         }
       }
     }
+  }
+  if (one_hot && v_one_hot.size() > 0) {
+    return v_one_hot; // always much faster than the general kernels
   }
   return v;
 }
@@ -369,17 +374,21 @@ void PulsedWeightUpdater<T>::update(
 
   // check need for init (or re-init)
   DeviceUpdateType update_type = rpucuda_device->implements();
-  if (update_type != update_type_) {
+  const bool one_hot =
+      EyeIterHelper<T, XInputIteratorT>::isFastEye(x_in, x_size_, x_trans) ||
+      EyeIterHelper<T, DInputIteratorT>::isFastEye(d_in, d_size_, d_trans);
+  if (update_type != update_type_ || one_hot != one_hot_) {
     // we do not check for change in x_size/d_size, but they are assumed to be constant as well!
 
     force_tuning = true;
     update_type_ = update_type;
+    one_hot_ = one_hot;
 
     update_count_ = 0;
     tuned_m_batch_ = 0; // reset so the m_batch check below will also retune
 
     // init kernels
-    valid_kernels_ = getValidUpdateKernels(rpucuda_device, m_batch, up);
+    valid_kernels_ = getValidUpdateKernels(rpucuda_device, m_batch, up, one_hot);
     if (valid_kernels_.size() == 0) {
       RPU_FATAL("Cannot find valid update kernels");
     }
@@ -417,7 +426,7 @@ void PulsedWeightUpdater<T>::update(
   // which has no batch loop) from being reused incorrectly for larger batches.
   if (!force_tuning && m_batch > tuned_m_batch_) {
     force_tuning = true;
-    valid_kernels_ = getValidUpdateKernels(rpucuda_device, m_batch, up);
+    valid_kernels_ = getValidUpdateKernels(rpucuda_device, m_batch, up, one_hot);
     if (valid_kernels_.size() == 0) {
       RPU_FATAL("Cannot find valid update kernels");
     }
@@ -429,11 +438,13 @@ void PulsedWeightUpdater<T>::update(
     force_tuning = force_tuning || (update_count_ == FORCE_TUNING_THRES);
   }
 
-  // tune if requested
+  // tune if requested. There is only one kernel for one-hot vectors, which works for any m_batch
   if (force_tuning) {
-    this->tuneUpdate(
-        kernel_pars_, valid_kernels_, x_in, d_in, dev_weights, rpucuda_device, up, lr, m_batch,
-        x_trans, d_trans);
+    if (valid_kernels_.size() > 1 || !valid_kernels_[0]->isOneHot()) {
+      this->tuneUpdate(
+          kernel_pars_, valid_kernels_, x_in, d_in, dev_weights, rpucuda_device, up, lr, m_batch,
+          x_trans, d_trans);
+    }
     tuned_m_batch_ = m_batch;
   }
 

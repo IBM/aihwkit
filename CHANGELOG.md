@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 * Compile the C++/CUDA library with `pip install -e . --no-build-isolation`, optionally with CUDA (`USE_CUDA=ON`) for the detected GPU architectures, and with `cmake` options passed through the `CMAKE_ARGS` environment variable
 * Support Apple's Accelerate framework as BLAS backend on macOS with `-DRPU_BLAS=Accelerate`
-* Compile all C++ tests with the `cmake` target `cpp_tests` (see the installation guide)
+* Compile and run all C++ tests with `make cpp_tests`. They use the library compiled by `pip install -e . --no-build-isolation`, which is not compiled again (see the installation guide)
 * Targeted C++ CUDA unit tests for `Maximizer`, `IOManager`, `UpdateManagementHelper`, `BitLineMaker`, `PulsedWeightUpdater`, `DynamicTransferRPUDeviceCuda`, and pulsed device noise/write-noise distributions
 
 ### Changed
@@ -29,6 +29,9 @@ The format is based on [Keep a Changelog], and this project adheres to
 * Speed up CUDA `DynamicTransfer` (AGAD) and `ChoppedTransfer` (c-TTv2) updates: add a fused direct diagonal readout kernel (`kernelDirectDiagRead`) when flexible-size transfer readout has no IR drop, feed transfer writes directly via `EyeInputIterator` without materializing an identity matrix, use compact 1-D chopper switching probability buffers when `out_chop_prob == 0`, hoist buffer-accumulation parameters in `kernelDynamicTransfer`, and cache `CublasEnvironment` stream and pointer mode
 * Speed up CUDA update preparation kernels: add vectorized `float4`/warp-shuffle reductions in `Maximizer` and `NoiseManager`, fuse `UpdateManagementHelper` scale and `Kc` computation into a single-block kernel, and optimize `BitLineMaker` pulse-train generation
 * Speed up the work around the CUDA kernels of analog tiles: find the maxima, scale, and convert the input in one kernel for forward and backward, find the maxima of `x` and `d` in one kernel for the update, take the GPU memory directly from the allocator of `torch`, and avoid copies and masks in the Python part of the forward, backward, and optimizer step
+* Speed up CUDA updates with one-hot vectors, as used for the transfer writes of `MixedPrecisionCompound`, `OneSidedUnitCell` (refresh), and the transfer compounds, with a kernel that only visits the written devices
+* Speed up `TransferCompound` and `BufferedTransferCompound` on CUDA: all pulses of a batch are applied in one pass, and the transferred columns are read in between at the right time, as already done for `ChoppedTransferCompound` and `DynamicTransferCompound`
+* Limit the registers of the CUDA kernels for batched pulsed updates, so that more threads run at the same time, and use the available shared memory for more vectors at once
 * The pulse noise on CUDA (`dw_min_std`, `write_noise_std`) never exceeds 4.85 standard deviations, and results with a fixed seed differ from earlier versions. Compile with `-DRPU_USE_EXACT_PULSE_NOISE=ON` to get exact, but slower, normal random numbers
 
 ### Fixed
@@ -41,6 +44,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 * Apply `out_asymmetry` before adding the output noise on CUDA also for batches, with bound management, and for the read-out of `ChoppedTransferCompound` and `DynamicTransferCompound`, as for single vectors and on the CPU
 * Apply a negative `out_asymmetry` on the CPU, which was ignored
 * Bound management for values below the negative bound: a single vector on CUDA handled `bm_test_negative_bound` the wrong way round, and on the CPU, such a value could hide that an earlier output exceeded the bound
+* `TransferCompound` and `BufferedTransferCompound` on CUDA skipped the vectors after the last transfer of a batch, if the batch size is not a multiple of the transfer period, and could use the wrong vectors for a period larger than the batch
 * Support `PiecewiseStepDevice` in `BufferedTransferCompound`, `ChoppedTransferCompound`, and `DynamicTransferCompound` on CUDA, which stopped with an error
 * Noise of the pulses on CUDA: it was missing for `ConstantStepDevice` if several vectors are packed together (`dw_min_std` up to 0.33), and used uninitialized random states for `write_noise_std` without `dw_min_std`
 * Invalid values (NaN) of `SoftBoundsReferenceDevice` without a step in one direction and of `PowStepReferenceDevice` for weights beyond the bounds, and wrong granularity of `ExpStepDevice`

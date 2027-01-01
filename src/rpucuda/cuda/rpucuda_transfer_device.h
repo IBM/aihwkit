@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "chopped_weight_output.h"
 #include "forward_backward_pass.h"
 #include "io_manager.h"
 #include "pulsed_weight_updater.h"
@@ -38,6 +39,9 @@ public:
     swap(a.transfer_fb_pass_, b.transfer_fb_pass_);
     swap(a.current_slice_indices_, b.current_slice_indices_);
     swap(a.fully_hidden_, b.fully_hidden_);
+    swap(a.has_one_hot_transfer_vecs_, b.has_one_hot_transfer_vecs_);
+    swap(a.weight_output_disabled_, b.weight_output_disabled_);
+    swap(a.weight_output_, b.weight_output_);
   };
 
   void populateFrom(const AbstractRPUDevice<T> &rpu_device) override;
@@ -110,10 +114,24 @@ public:
   T getPulseCountLearningRate(
       T learning_rate, int current_m_batch, const PulsedUpdateMetaParameter<T> &up) override;
 
+  void disableWeightOutput() override { weight_output_disabled_ = true; };
+
 protected:
   void reduceToWeights(CudaContextPtr c, T *dev_weights) override;
   virtual int
   getTransferEvery(int device_idx, int m_batch, const PulsedUpdateMetaParameter<T> &up) const;
+
+  void readWeightOutputs(
+      const ChoppedWeightOutput<T> &cwo, T *out_vec, T alpha, int max_vec_chunk_size = 0);
+  void writeOneHot(
+      int device_idx,
+      const T *out_vec,
+      int i_start,
+      int m_batch,
+      const T lr,
+      const PulsedUpdateMetaParameter<T> &up);
+  virtual void readAndUpdateWeightOutputs(
+      const ChoppedWeightOutput<T> &cwo, const T lr, const PulsedUpdateMetaParameter<T> &up);
 
   std::unique_ptr<CudaArray<T>> transfer_vecs_ = nullptr;
   std::unique_ptr<InputOutputManager<T>> transfer_iom_ = nullptr;
@@ -124,6 +142,23 @@ protected:
 
 private:
   void initialize(bool transfer_columns);
+  bool usesWeightOutput() const;
+  void updateWithWeightOutput(
+      pwukp_t<T> kpars,
+      CudaContextPtr c,
+      int m_batch,
+      const BitLineMaker<T> *blm,
+      const PulsedUpdateMetaParameter<T> &up,
+      const T lr,
+      curandState_t *dev_states,
+      int one_sided,
+      int transfer_every);
+  void transferHigherOrder(
+      int current_m_batch, int m_batch, const PulsedUpdateMetaParameter<T> &up, const T lr);
+
+  bool has_one_hot_transfer_vecs_ = false;
+  bool weight_output_disabled_ = false;
+  std::unique_ptr<ChoppedWeightOutput<T>> weight_output_ = nullptr;
 };
 
 } // namespace RPU

@@ -4,6 +4,7 @@
 #
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 
+
 .PHONY: build build_mkl build_cuda build_inplace build_inplace_mkl build_inplace_cuda clean clean-doc clang-format doc mypy pycodestyle pylint pytest black
 
 build_inplace:
@@ -54,8 +55,12 @@ pytest:
 black:
 	git ls-files | grep \.py$$ | xargs black -t py310 -C --config .black
 
+# Uses the build folder of `pip install -e . --no-build-isolation`, and thus the same library.
+CPP_TESTS_DIR = $(shell python -c "import sysconfig; print('_skbuild/inplace-' + sysconfig.get_config_var('SOABI'))")
+
 .PHONY: cpp_tests
 cpp_tests:
-	cmake -S . -B _skbuild/cpp_tests -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=ON -DPYTHON_EXECUTABLE=$$(which python) -DTorch_DIR=$$(python -c "import torch; print(torch.__path__[0])")/share/cmake/Torch ${flags}
-	cmake --build _skbuild/cpp_tests --target cpp_tests -j8
-	ctest --test-dir _skbuild/cpp_tests --output-on-failure
+	@test -f $(CPP_TESTS_DIR)/CMakeCache.txt || (echo "Run 'pip install -e . --no-build-isolation' first (with USE_CUDA=ON for the GPU tests)."; exit 1)
+	cmake -DBUILD_TEST=ON $(CPP_TESTS_DIR)
+	cmake --build $(CPP_TESTS_DIR) --target cpp_tests -j8
+	ctest --test-dir $(CPP_TESTS_DIR) --output-on-failure

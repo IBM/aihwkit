@@ -5,6 +5,7 @@
  */
 
 #include "forward_backward_pass.h"
+#include "io_iterator.h"
 #include "rpu_pulsed_meta_parameter.h"
 #include "rpucuda_onesided_device.h"
 #include <memory>
@@ -266,13 +267,13 @@ template <typename T> int OneSidedRPUDeviceCuda<T>::refreshWeights() {
   // 4. update according to difference
   if (p_counter) {
     refresh_pwu_->update(
-        dev_refresh_vecs_->getDataConst(), dev_refresh_tmp_p_->getDataConst(), weights_p,
+        EyeInputIterator<T>(this->x_size_, 0), dev_refresh_tmp_p_->getDataConst(), weights_p,
         rpucuda_device_p, par.refresh_up, 1.0, this->x_size_, false, false);
   }
 
   if (m_counter) {
     refresh_pwu_->update(
-        dev_refresh_vecs_->getDataConst(), dev_refresh_tmp_m_->getDataConst(), weights_m,
+        EyeInputIterator<T>(this->x_size_, 0), dev_refresh_tmp_m_->getDataConst(), weights_m,
         rpucuda_device_m, par.refresh_up, 1.0, this->x_size_, false, false);
   }
 

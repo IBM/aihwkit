@@ -5,6 +5,8 @@
  */
 
 #include "cuda_util.h"
+#include "rpu_buffered_transfer_device.h"
+#include "rpu_linearstep_device.h"
 #include "rpu_pulsed.h"
 #include "rpucuda_constantstep_device.h"
 #include "rpucuda_pulsed.h"
@@ -484,6 +486,157 @@ TEST_P(RPUDeviceCudaTestFixture, CUDAvsCPURows) {
     ASSERT_NEAR(w[i], w2[i], 1.0e-4);
   }
 }
+
+/* Transfers in the middle of a batch. Updating with batches has to result in the same weights as
+   updating with one vector after the other, where each transfer is done at the end of a batch. The
+   pulses are deterministic here: the probabilities of the pulses for the fast device are either 0
+   or 1, and the transfer uses implicit pulses. */
+struct BatchTransferCase {
+  std::string name;
+  float transfer_every;
+  bool transfer_columns;
+  bool buffered;
+  float gamma;
+  int n_devices;
+  int n_reads_per_transfer;
+};
+
+class BatchTransferTest : public ::testing::TestWithParam<BatchTransferCase> {};
+
+TEST_P(BatchTransferTest, BatchMatchesSingleVectors) {
+  const auto &p = GetParam();
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+  const int x_size = 6;
+  const int d_size = 9;
+  const int BL = 3;
+
+  SoftBoundsRPUDeviceMetaParameter<num_t> dp_sb; // the order of the pulses matters
+  dp_sb.dw_min = 0.01;
+  dp_sb.dw_min_std = 0.0;
+  dp_sb.dw_min_dtod = 0.3;
+  dp_sb.up_down_dtod = 0.1;
+  dp_sb.w_max = 0.6;
+  dp_sb.w_min = -0.6;
+
+  std::unique_ptr<TransferRPUDeviceMetaParameter<num_t>> dp;
+  if (p.buffered) {
+    dp = RPU::make_unique<BufferedTransferRPUDeviceMetaParameter<num_t>>(dp_sb, p.n_devices);
+  } else {
+    dp = RPU::make_unique<TransferRPUDeviceMetaParameter<num_t>>(dp_sb, p.n_devices);
+  }
+  dp->gamma = p.gamma;
+  dp->transfer_every = p.transfer_every;
+  dp->units_in_mbatch = false;
+  dp->transfer_columns = p.transfer_columns;
+  dp->n_reads_per_transfer = p.n_reads_per_transfer;
+  dp->transfer_lr = 0.3;
+  dp->scale_fast_lr = false;
+  dp->fast_lr = 4.0 * BL * dp_sb.dw_min; // so that the probabilities are 0 or 1
+  dp->transfer_io.is_perfect = true;
+  dp->transfer_up.pulse_type = PulseType::DeterministicImplicit;
+  dp->transfer_up.desired_BL = 31;
+  dp->transfer_up.x_res_implicit = 1.0 / 101;
+  dp->transfer_up.d_res_implicit = 1.0 / 101;
+  dp->transfer_up.initialize();
+
+  PulsedUpdateMetaParameter<num_t> up;
+  up.pulse_type = PulseType::StochasticCompressed;
+  up.update_bl_management = false;
+  up.update_management = false;
+  up.fixed_BL = true;
+  up.desired_BL = BL;
+  up.initialize();
+
+  RealWorldRNG<num_t> rng{77};
+  auto rpu_device = dp->createDeviceUnique(x_size, d_size, &rng);
+
+  // 0: single vectors, 1: batches, 2: batches, but the update stops at each transfer
+  const int n_modes = 3;
+  std::vector<std::unique_ptr<AbstractRPUDeviceCuda<num_t>>> devices;
+  std::vector<std::unique_ptr<PulsedWeightUpdater<num_t>>> pwus;
+  std::vector<std::unique_ptr<CudaArray<num_t>>> dev_weights;
+  for (int mode = 0; mode < n_modes; mode++) {
+    devices.push_back(AbstractRPUDeviceCuda<num_t>::createFromUnique(context, *rpu_device));
+    if (mode != 1) {
+      dynamic_cast<TransferRPUDeviceCuda<num_t> &>(*devices.back()).disableWeightOutput();
+    }
+    pwus.push_back(RPU::make_unique<PulsedWeightUpdater<num_t>>(context, x_size, d_size));
+    dev_weights.push_back(RPU::make_unique<CudaArray<num_t>>(context, x_size * d_size));
+    dev_weights.back()->setConst(0.0);
+  }
+
+  std::default_random_engine generator{5};
+  std::uniform_int_distribution<int> dist(-1, 1);
+
+  for (int m_batch : {1, 4, 7, 16, 2, 33, 5, 90, 1, 90}) {
+    SCOPED_TRACE("m_batch " + std::to_string(m_batch));
+    std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+    for (auto &v : x) {
+      v = (num_t)dist(generator);
+    }
+    for (auto &v : d) {
+      v = (num_t)dist(generator);
+    }
+    CudaArray<num_t> dev_x(context, x);
+    CudaArray<num_t> dev_d(context, d);
+    context->synchronize();
+
+    for (int mode = 0; mode < n_modes; mode++) {
+      const int step = mode == 0 ? 1 : m_batch;
+      for (int i = 0; i < m_batch; i += step) {
+        pwus[mode]->update(
+            dev_x.getDataConst() + i * x_size, dev_d.getDataConst() + i * d_size,
+            dev_weights[mode]->getData(), &*devices[mode], up, (num_t)1.0, step);
+      }
+    }
+    context->synchronizeDevice();
+
+    std::vector<std::vector<num_t>> w(n_modes), w_hidden(n_modes);
+    for (int mode = 0; mode < n_modes; mode++) {
+      dev_weights[mode]->copyTo(w[mode]);
+      w_hidden[mode] =
+          static_cast<TransferRPUDeviceCuda<num_t> &>(*devices[mode]).getHiddenWeights();
+    }
+    for (int mode = 1; mode < n_modes; mode++) {
+      SCOPED_TRACE("mode " + std::to_string(mode));
+      ASSERT_EQ(w_hidden[0].size(), w_hidden[mode].size());
+      for (size_t i = 0; i < w_hidden[0].size(); i++) {
+        ASSERT_NEAR(w_hidden[0][i], w_hidden[mode][i], TOLERANCE) << "hidden weight " << i;
+      }
+      for (size_t i = 0; i < w[0].size(); i++) {
+        ASSERT_NEAR(w[0][i], w[mode][i], TOLERANCE) << "weight " << i;
+      }
+    }
+  }
+
+  // test something: the slow device has changed
+  std::vector<num_t> w;
+  dev_weights[0]->copyTo(w);
+  num_t w_max = 0.0;
+  for (auto v : w) {
+    w_max = MAX(w_max, (num_t)fabs(v));
+  }
+  ASSERT_GT(w_max, 0.01);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Cases,
+    BatchTransferTest,
+    ::testing::Values(
+        BatchTransferCase{"Every1", 1, true, false, 0.0, 2, 1},
+        BatchTransferCase{"Every5", 5, true, false, 0.0, 2, 1},
+        BatchTransferCase{"Every5Rows", 5, false, false, 0.0, 2, 1},
+        BatchTransferCase{"Every5Gamma", 5, true, false, 0.5, 2, 1},
+        BatchTransferCase{"Every50", 50, true, false, 0.0, 2, 1},
+        BatchTransferCase{"Every1Buffered", 1, true, true, 0.0, 2, 1},
+        BatchTransferCase{"Every5Buffered", 5, true, true, 0.0, 2, 1},
+        BatchTransferCase{"Every5BufferedRows", 5, false, true, 0.0, 2, 1},
+        // these always stop at each transfer
+        BatchTransferCase{"ThreeDevices", 3, true, false, 0.5, 3, 1},
+        BatchTransferCase{"ThreeDevicesBuffered", 3, true, true, 0.0, 3, 1},
+        BatchTransferCase{"TwoReads", 5, true, false, 0.0, 2, 2}),
+    [](const auto &info) { return info.param.name; });
 
 } // namespace
 

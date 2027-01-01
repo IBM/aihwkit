@@ -1065,6 +1065,108 @@ __global__ void kernelUpdateWBatchFunctor(
 }
 
 /*********************************************************************************/
+/* One-hot version: all x vectors (or all d vectors) are one-hot, with the position of the one
+   increasing by one (with wrap around) for each vector. This is the case when writing a matrix
+   column by column (or row by row).
+
+   Each vector thus updates only a single column (or row), so that only the weights that could get
+   pulses are visited, and for each weight only the vectors that write it (in the same order). In
+   contrast, the other kernels test all vectors for each of the weights.
+
+   Needs the counts to be in the non-trans format (and not BO64). */
+template <
+    typename T,
+    int one_sided,
+    typename count_t,
+    bool x_hot, // whether the x vectors are one-hot, otherwise the d vectors
+    typename UpdateFunctor,
+    int global_params_count = 1,
+    typename std::enable_if<(global_params_count > 0), int>::type = 0>
+__global__ void kernelUpdateWOneHotFunctor(
+    T *weights,
+    count_t *x_counts,
+    const int x_size,
+    count_t *d_counts,
+    const int d_size,
+    param_t *params,
+    param_t *params_2,
+    T *params_1,
+    T *global_params,
+    const int nK32_in,
+    const int m_batch_in,
+    const int hot_start, // position of the one in the first vector
+    const T dw_min_std,
+    curandState *random_states) {
+
+  const int tid = blockDim.x * blockIdx.x + threadIdx.x;
+  const int total_threads = blockDim.x * gridDim.x;
+
+  const int xsz = x_size;
+  const int dsz = d_size;
+  const int nK32 = nK32_in;
+  const int m_batch = m_batch_in;
+  const int hot_size = x_hot ? xsz : dsz;
+  const int other_size = x_hot ? dsz : xsz;
+
+  // columns (rows) that are written. All later vectors write one of them again.
+  const int n_hot = (m_batch < hot_size) ? m_batch : hot_size;
+  const int n_elements = n_hot * other_size;
+
+  const T noise_std_dw = dw_min_std;
+  PulseRng local_state;
+  bool has_state = false;
+
+  RPU_FUNCTOR_INIT_VARS;
+
+  for (int i_element = tid; i_element < n_elements; i_element += total_threads) {
+
+    // d is the first index of the weights, so that neighboring threads load neighboring weights
+    const int i_first = x_hot ? i_element / other_size : i_element % n_hot;
+    const int i_other = x_hot ? i_element % other_size : i_element / n_hot;
+    int i_hot = i_first + hot_start;
+    if (i_hot >= hot_size) {
+      i_hot -= hot_size;
+    }
+    const int xIdx = x_hot ? i_hot : i_other;
+    const int dIdx = x_hot ? i_other : i_hot;
+    const int idx = xIdx * dsz + dIdx;
+    bool is_loaded = false;
+
+    // all vectors that write this weight, one after the other
+    for (int i_batch = i_first; i_batch < m_batch; i_batch += hot_size) {
+
+      uint32_t n = 0;
+      uint32_t negative = 0;
+      bool mixed = false;
+      getNfromCount<one_sided, count_t>(
+          n, negative, mixed, &x_counts[i_batch * nK32 * xsz + xIdx],
+          &d_counts[i_batch * nK32 * dsz + dIdx], nK32, xsz, dsz);
+
+      if (n > 0) {
+        if (!is_loaded) {
+          RPU_FUNCTOR_LOAD_PARAMS;
+          RPU_FUNCTOR_LOAD_STATE;
+          is_loaded = true;
+        }
+        up_fun(
+            w, n, negative, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
+            local_state);
+      }
+    }
+
+    if (is_loaded) {
+      weights[idx] = w;
+      if (use_par_1) {
+        params_1[idx] = par_1;
+      }
+    }
+  }
+  if (has_state) {
+    local_state.save(random_states, tid);
+  }
+}
+
+/*********************************************************************************/
 /*********************************************************************************/
 // shared memory versions
 #define D_BLOCK_SIZE RPU_UPDATE_D_BLOCK_SIZE
@@ -1385,7 +1487,8 @@ template <
     typename UpdateFunctor,
     int global_params_count = 1,
     typename std::enable_if<(global_params_count > 0), int>::type = 0>
-__global__ void kernelUpdateWBatchSharedFunctor(
+__global__ __launch_bounds__(RPU_THREADS_PER_BLOCK_UPDATE, RPU_UPDATE_RESIDENT_BLOCKS)
+void kernelUpdateWBatchSharedFunctor(
     T *weights,
     count_t *x_counts,
     int x_size,
@@ -1699,7 +1802,8 @@ template <
     int global_params_count = 1,
     bool has_noise = true,
     typename std::enable_if<(global_params_count > 0 && one_sided == 0), int>::type = 0>
-__global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
+__global__ __launch_bounds__(RPU_THREADS_PER_BLOCK_UPDATE, RPU_UPDATE_RESIDENT_BLOCKS)
+void kernelUpdateWBatchSharedWeightOutputFunctor(
     T *weights,
     count_t *x_counts,
     int x_size,

@@ -160,6 +160,7 @@ void VectorRPUDeviceCuda<T>::populateFrom(const AbstractRPUDevice<T> &rpu_device
     rpucuda_device_vec_.push_back(
         std::unique_ptr<PulsedRPUDeviceCudaBase<T>>(static_cast<PulsedRPUDeviceCudaBase<T> *>(
             AbstractRPUDeviceCuda<T>::createFrom(c, *rpu_device_vec[k]))));
+    rpucuda_device_vec_[k]->disableWeightOutput();
     // first transpose and copy to device.
     tmp_weights.assignTranspose(weights_vec[k][0], this->d_size_, this->x_size_);
     this->context_->synchronize();

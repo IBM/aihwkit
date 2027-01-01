@@ -352,8 +352,10 @@ DEFINE_PWU_KERNEL_BASE(
     int x_shared_bs = ((x_bs & 1) == 0) ? (x_bs + 1) : x_bs;
     int d_shared_bs = RPU_UPDATE_D_BLOCK_SIZE + 1; // one more, to avoid bank conflicts
     this->shared_mem_per_batch = (x_shared_bs + d_shared_bs) * this->sizeof_count * nK32_shared;
-    int max_shared_mem = (construction_context->getSharedMemPerBlock() - reserved_shared_mem) /
-                         RPU_UPDATE_BLOCKS_PER_SM;
+    // one more block, as some of these kernels need fewer registers
+    int max_shared_mem =
+        this->getMaxSharedMem(construction_context, RPU_UPDATE_RESIDENT_BLOCKS + 1) -
+        reserved_shared_mem;
     this->max_batch_load_stride = MAX(max_shared_mem / this->shared_mem_per_batch, 1);
     this->shared_mem = this->shared_mem_per_batch * this->max_batch_load_stride;
     this->nstates = this->nthreads * this->nblocks;);
@@ -452,6 +454,76 @@ DEFINE_PWU_KERNEL_PARAMETER(
     RPU_PWU_START_BATCH_SHARED_KERNEL(kernelUpdateWBatchSharedSumBoundCheck););
 
 /********************************************************************************
+ * PWUKernelParameterOneHotFunctor
+ *********************************************************************************/
+DEFINE_PWU_KERNEL_BASE(
+    OneHotBase,
+    /*ctor*/
+    this->one_hot = true;
+    if ((use_bo64 > 0) || this->out_trans) {
+      this->valid = false;
+      return;
+    }
+    this->nthreads = (MIN(RPU_THREADS_PER_BLOCK_UPDATE, this->size) + 31) / 32 * 32;
+    this->nblocks =
+        MIN(this->max_block_count, construction_context->getNBlocks(this->size, this->nthreads));
+    this->nstates = this->nthreads * this->nblocks;);
+
+#define START_ONE_HOT_KERNEL(ONE_SIDED, COUNT_T, ARGS1)                                            \
+  if (x_hot) {                                                                                     \
+    kernelUpdateWOneHotFunctor<T, ONE_SIDED, COUNT_T, true, FunctorT, gp_count>                    \
+        <<<nblocks, this->nthreads, 0, s>>> ARGS1;                                                 \
+  } else {                                                                                         \
+    kernelUpdateWOneHotFunctor<T, ONE_SIDED, COUNT_T, false, FunctorT, gp_count>                   \
+        <<<nblocks, this->nthreads, 0, s>>> ARGS1;                                                 \
+  }
+
+#define START_ONE_HOT(COUNT_T, ARGS1)                                                              \
+  if (one_sided == -1) {                                                                           \
+    START_ONE_HOT_KERNEL(-1, COUNT_T, ARGS1);                                                      \
+  } else if (one_sided == 1) {                                                                     \
+    START_ONE_HOT_KERNEL(1, COUNT_T, ARGS1);                                                       \
+  } else {                                                                                         \
+    START_ONE_HOT_KERNEL(0, COUNT_T, ARGS1);                                                       \
+  }
+
+template <typename T, typename FunctorT, int gp_count>
+DEFINE_PWU_KERNEL_PARAMETER(
+    OneHotFunctor,
+    OneHotBase,
+    /*run*/
+    const bool x_hot = blm->getXOneHotStart() >= 0;
+    const int hot_start = x_hot ? blm->getXOneHotStart() : blm->getDOneHotStart();
+    if (hot_start < 0) { RPU_FATAL("This kernel can only be used for one-hot vectors."); }
+    if (x_counts_chunk || d_counts_chunk || cwo) {
+      RPU_FATAL("Chunking and weight output is not supported for one-hot vectors.");
+    }
+    if (!this->implicit_pulses && blm->getNK32Current() != this->nK32) {
+      RPU_FATAL("nK32 changed. This is not supported");
+    }
+
+    const int n_elements = x_hot ? MIN(m_batch, this->x_size) * this->d_size
+                                 : MIN(m_batch, this->d_size) * this->x_size;
+    const int nblocks = MIN(this->nblocks, (n_elements + this->nthreads - 1) / this->nthreads);
+
+    if (this->implicit_pulses) {
+      START_ONE_HOT(
+          T, (dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
+              rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),
+              rpucuda_device->get1ParamsData(), rpucuda_device->getGlobalParamsData(), 1, m_batch,
+              hot_start, rpucuda_device->getWeightGranularityNoise(), dev_states));
+    } else {
+      START_ONE_HOT(
+          uint32_t, (dev_weights, blm->getXCountsData(), this->x_size, blm->getDCountsData(),
+                     this->d_size, rpucuda_device->get4ParamsData(),
+                     rpucuda_device->get2ParamsData(), rpucuda_device->get1ParamsData(),
+                     rpucuda_device->getGlobalParamsData(), this->nK32, m_batch, hot_start,
+                     rpucuda_device->getWeightGranularityNoise(), dev_states));
+    });
+#undef START_ONE_HOT
+#undef START_ONE_HOT_KERNEL
+
+/********************************************************************************
  * PWUKernelParameterBatchSharedWeightOutputBase
  *********************************************************************************/
 DEFINE_PWU_KERNEL_BASE(
@@ -472,8 +544,9 @@ DEFINE_PWU_KERNEL_BASE(
     this->shared_mem_per_batch = (x_shared_bs + d_shared_bs) * this->sizeof_count * nK32_shared;
     if (this->use_bo64 && up.update_bl_management) {
       this->shared_mem_per_batch += sizeof(uint32_t);
-    } int max_shared_mem = (construction_context->getSharedMemPerBlock() - reserved_shared_mem) /
-                           RPU_UPDATE_BLOCKS_PER_SM;
+    } int max_shared_mem =
+        this->getMaxSharedMem(construction_context, RPU_UPDATE_RESIDENT_BLOCKS) -
+        reserved_shared_mem;
     this->max_batch_load_stride = MAX(max_shared_mem / this->shared_mem_per_batch, 1);
     this->shared_mem = this->shared_mem_per_batch * this->max_batch_load_stride;
     this->nstates = this->nthreads * this->nblocks;);
@@ -607,6 +680,7 @@ void addFunctorKernels(pwukpvec_t<T> &v, const Args &...args) {
   v.push_back(
       RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<T, FunctorT, gp_count>>(
           args...));
+  v.push_back(RPU::make_unique<PWUKernelParameterOneHotFunctor<T, FunctorT, gp_count>>(args...));
 }
 
 // same, but for functors that have a faster version without (persistent) write noise

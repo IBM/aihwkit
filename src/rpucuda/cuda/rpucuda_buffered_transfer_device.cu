@@ -235,6 +235,49 @@ void BufferedTransferRPUDeviceCuda<T>::readAndUpdate(
   this->context_->template releaseSharedBuffer<T>(RPU_BUFFER_DEVICE_1);
 }
 
+template <typename T>
+void BufferedTransferRPUDeviceCuda<T>::readAndUpdateWeightOutputs(
+    const ChoppedWeightOutput<T> &cwo, const T lr, const PulsedUpdateMetaParameter<T> &up) {
+
+  const auto &par = this->getPar();
+  const int in_size = par.getInSize();
+  const int out_size = par.getOutSize();
+  const int n_vec = cwo.getNumWeightOutputs();
+
+  T *transfer_tmp =
+      this->context_->template getSharedBuffer<T>(RPU_BUFFER_DEVICE_0, n_vec * out_size);
+  T *transfer_out =
+      this->context_->template getSharedBuffer<T>(RPU_BUFFER_DEVICE_1, n_vec * out_size);
+
+  this->readWeightOutputs(cwo, transfer_tmp, (T)1.0);
+
+  const T weight_granularity = this->rpucuda_device_vec_[1]->getWeightGranularity();
+  const T sub_momentum = (T)1.0 - MAX(MIN(par.momentum, (T)1.0), (T)0.0);
+
+  // each element of the buffer can only be used once per kernel
+  int i_slice = cwo.getValStart();
+  for (int i_vec = 0; i_vec < n_vec;) {
+    const int n = MIN(n_vec - i_vec, in_size - i_slice);
+    const int t_size = n * out_size;
+    const int nthreads = this->context_->getNThreads();
+    const int nblocks = this->context_->getNBlocks(t_size, nthreads);
+
+    kernelBufferedTransfer<T><<<nblocks, nthreads, 0, this->context_->getStream()>>>(
+        transfer_out + i_vec * out_size,
+        this->transfer_buffer_vec_[0]->getData() + i_slice * out_size,
+        transfer_tmp + i_vec * out_size, t_size, fabsf(lr), par.thres_scale * weight_granularity,
+        par.step, sub_momentum, up.desired_BL, par.forget_buffer);
+    i_vec += n;
+    i_slice = 0;
+  }
+
+  this->writeOneHot(
+      1, transfer_out, cwo.getValStart(), n_vec, fabsf(par.step * weight_granularity), up);
+
+  this->context_->template releaseSharedBuffer<T>(RPU_BUFFER_DEVICE_0);
+  this->context_->template releaseSharedBuffer<T>(RPU_BUFFER_DEVICE_1);
+}
+
 template <typename T> std::vector<T> BufferedTransferRPUDeviceCuda<T>::getHiddenWeights() const {
   std::vector<T> data;
   if (!this->n_devices_ || !transfer_buffer_vec_.size()) {

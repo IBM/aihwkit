@@ -47,7 +47,6 @@ template <typename T> void MixedPrecRPUDeviceBaseCuda<T>::allocateContainers() {
   current_zero_size_ = 0;
   current_update_index_ = 0;
   dev_transfer_tmp_ = nullptr;
-  dev_transfer_d_vecs_ = nullptr;
 
   up_ptr_ = nullptr;
 
@@ -117,7 +116,6 @@ MixedPrecRPUDeviceBaseCuda<T>::operator=(MixedPrecRPUDeviceBaseCuda<T> &&other) 
   dev_avg_sparsity_ = std::move(other.dev_avg_sparsity_);
 
   dev_transfer_tmp_ = std::move(other.dev_transfer_tmp_);
-  dev_transfer_d_vecs_ = std::move(other.dev_transfer_d_vecs_);
 
   io_ = other.io_;
   up_ptr_ = other.up_ptr_;
@@ -303,29 +301,16 @@ template <typename T> void MixedPrecRPUDeviceBaseCuda<T>::transfer(T *dev_weight
         MIN(floorf((float)this->rw_rng_.sampleUniform() * this->d_size_), this->d_size_ - 1), 0);
   }
 
-  int d2_size = this->d_size_ * this->d_size_;
-  if (!dev_transfer_d_vecs_ || dev_transfer_d_vecs_->getSize() < d2_size) {
-
-    std::vector<T> vec;
-    vec.resize(d2_size, (T)0.0);
-    for (int i = 0; i < d2_size; i += this->d_size_ + 1) {
-      vec[i] = 1.0;
-    }
-    dev_transfer_d_vecs_ = RPU::make_unique<CudaArray<T>>(this->context_, d2_size, vec.data());
-    this->context_->synchronize();
-  }
-
-  T *tvec = dev_transfer_d_vecs_->getData() + i_row * this->d_size_;
   int n_rest = this->d_size_ - i_row;
 
   if (n_rest < n_transfers) {
     // rest
-    forwardUpdate(dev_weights, lr, i_row, tvec, n_rest, false);
+    forwardUpdate(dev_weights, lr, i_row, n_rest, false);
     // from beginning
-    forwardUpdate(dev_weights, lr, 0, dev_transfer_d_vecs_->getData(), n_transfers - n_rest, false);
+    forwardUpdate(dev_weights, lr, 0, n_transfers - n_rest, false);
 
   } else {
-    forwardUpdate(dev_weights, lr, i_row, tvec, n_transfers, false);
+    forwardUpdate(dev_weights, lr, i_row, n_transfers, false);
   }
   current_row_index_ = (i_row + n_transfers) % this->d_size_;
 }

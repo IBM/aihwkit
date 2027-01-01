@@ -10,6 +10,11 @@
 #include "cuda_util.h"
 #include "pulsed_weight_updater.h"
 #include "rng.h"
+#include "rpu_constantstep_device.h"
+#include "rpu_expstep_device.h"
+#include "rpu_linearstep_device.h"
+#include "rpu_powstep_device.h"
+#include "rpu_softbounds_reference_device.h"
 #include "rpucuda_constantstep_device.h"
 #include "rpucuda_pulsed.h"
 #include "test_helper.h"
@@ -232,8 +237,8 @@ public:
         kernel->ensureCWO();
       }
 
-      if (!kernel->isValid()) {
-        continue;
+      if (!kernel->isValid() || kernel->isOneHot()) {
+        continue; // the one-hot kernels are tested below
       }
 
       std::cout << std::endl;
@@ -792,6 +797,215 @@ TEST_P(UpdateKernelWTestFixture, KernelUpdateWeightOutputEdgeCases) {
         return;
       }
     }
+  }
+}
+
+/* Creates a device without pulse noise, but with variations from device to device. */
+template <typename MetaParameterT>
+std::unique_ptr<AbstractRPUDeviceCuda<num_t>>
+createNoiseFreeDevice(CudaContextPtr c, int x_size, int d_size) {
+  MetaParameterT dp;
+  dp.dw_min = 0.01;
+  dp.dw_min_std = 0.0;
+  dp.dw_min_dtod = 0.3;
+  dp.up_down_dtod = 0.1;
+  dp.w_max = 0.6;
+  dp.w_min = -0.6;
+  dp.w_max_dtod = 0.3;
+  dp.w_min_dtod = 0.3;
+  RealWorldRNG<num_t> rng{1234};
+  auto rpu_device = dp.createDeviceUnique(x_size, d_size, &rng);
+  return std::unique_ptr<AbstractRPUDeviceCuda<num_t>>(
+      AbstractRPUDeviceCuda<num_t>::createFrom(c, *rpu_device));
+}
+
+/* Writes a matrix with one-hot vectors. The one-hot kernel has to result in exactly the same
+   weights as the general kernel, which loops over all vectors for each weight. */
+template <typename MetaParameterT> void testOneHotKernel() {
+
+  CudaContext c_container{-1, false};
+  CudaContextPtr c = &c_container;
+  std::default_random_engine generator{4321};
+  std::uniform_real_distribution<float> dist(-1.0, 1.0);
+
+  const int x_size = 13;
+  const int d_size = 37;
+  auto device_abstract = createNoiseFreeDevice<MetaParameterT>(c, x_size, d_size);
+  auto *device = static_cast<PulsedRPUDeviceCuda<num_t> *>(&*device_abstract);
+
+  std::vector<num_t> w_init(x_size * d_size);
+  for (auto &w : w_init) {
+    w = (num_t)(0.2 * dist(generator));
+  }
+
+  for (auto pulse_type : {PulseType::StochasticCompressed, PulseType::DeterministicImplicit}) {
+    for (int BL : {7, 40}) { // the second one needs two words
+      for (bool x_hot : {true, false}) {
+        const int hot_size = x_hot ? x_size : d_size;
+        const int other_size = x_hot ? d_size : x_size;
+        for (int start : {0, 5}) {
+          for (int m_batch : {1, 11, hot_size, 2 * hot_size + 3}) {
+            SCOPED_TRACE(
+                "BL " + std::to_string(BL) + " x_hot " + std::to_string(x_hot) + " start " +
+                std::to_string(start) + " m_batch " + std::to_string(m_batch) + " pulse_type " +
+                std::to_string((int)pulse_type));
+
+            PulsedUpdateMetaParameter<num_t> up;
+            up.pulse_type = pulse_type;
+            up.desired_BL = BL;
+            up.x_res_implicit = 1.0 / 101;
+            up.d_res_implicit = 1.0 / 101;
+            up.initialize();
+            const bool implicit = up.needsImplicitPulses();
+            const num_t lr = 0.05 * BL;
+
+            std::vector<num_t> values(other_size * m_batch);
+            for (auto &v : values) {
+              v = (num_t)dist(generator);
+            }
+            CudaArray<num_t> dev_values(c, values);
+            EyeInputIterator<num_t> eye(hot_size, start * hot_size);
+            c->synchronize();
+
+            BitLineMaker<num_t> blm(c, x_size, d_size);
+            if (x_hot) {
+              blm.makeCounts(
+                  eye, dev_values.getDataConst(), up, device->getWeightGranularity(), lr, m_batch,
+                  false, false, false, 0, implicit);
+            } else {
+              blm.makeCounts(
+                  dev_values.getDataConst(), eye, up, device->getWeightGranularity(), lr, m_batch,
+                  false, false, false, 0, implicit);
+            }
+            ASSERT_EQ(blm.getXOneHotStart(), x_hot ? start : -1);
+            ASSERT_EQ(blm.getDOneHotStart(), x_hot ? -1 : start);
+
+            auto kernels = device->getUpdateKernels(m_batch, up.getNK32Default(), 0, false, up);
+            std::vector<std::vector<num_t>> w_general, w_one_hot;
+            for (auto &kernel : kernels) {
+              kernel->disableCWO();
+              if (!kernel->isValid() || kernel->getName().find("Sum") != std::string::npos) {
+                continue; // the sum kernels only approximate the bounds
+              }
+              CudaArray<num_t> dev_weights(c, w_init);
+              c->synchronize();
+              auto *states = c->getRandomStates(MAX(kernel->getNStates(), 1));
+              kernel->run(c->getStream(), dev_weights.getData(), m_batch, &blm, device, up, states);
+              c->synchronizeDevice();
+              std::vector<num_t> w;
+              dev_weights.copyTo(w);
+              (kernel->isOneHot() ? w_one_hot : w_general).push_back(w);
+            }
+            ASSERT_EQ(w_one_hot.size(), 1u);
+            ASSERT_GT(w_general.size(), 0u);
+
+            int n_changed = 0;
+            for (size_t i = 0; i < w_init.size(); i++) {
+              n_changed += w_one_hot[0][i] != w_init[i];
+              for (const auto &w : w_general) {
+                ASSERT_NEAR(w[i], w_one_hot[0][i], 1e-5) << "index " << i;
+              }
+            }
+            ASSERT_GT(n_changed, 0);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(OneHotKernelTest, ConstantStep) {
+  testOneHotKernel<ConstantStepRPUDeviceMetaParameter<num_t>>();
+}
+TEST(OneHotKernelTest, LinearStep) { testOneHotKernel<LinearStepRPUDeviceMetaParameter<num_t>>(); }
+TEST(OneHotKernelTest, ExpStep) { testOneHotKernel<ExpStepRPUDeviceMetaParameter<num_t>>(); }
+TEST(OneHotKernelTest, PowStep) { testOneHotKernel<PowStepRPUDeviceMetaParameter<num_t>>(); }
+TEST(OneHotKernelTest, SoftBoundsReference) {
+  testOneHotKernel<SoftBoundsReferenceRPUDeviceMetaParameter<num_t>>();
+}
+
+/* The updater chooses the one-hot kernel itself, also if the same updater gets one-hot and other
+   vectors, one after the other, and with growing batch sizes. */
+TEST(OneHotKernelTest, UpdaterSelectsKernel) {
+
+  CudaContext c_container{-1, false};
+  CudaContextPtr c = &c_container;
+  std::default_random_engine generator{99};
+  std::uniform_real_distribution<float> dist(-1.0, 1.0);
+
+  const int x_size = 21;
+  const int d_size = 10;
+  typedef SoftBoundsReferenceRPUDeviceMetaParameter<num_t> MetaParameterT;
+  auto device = createNoiseFreeDevice<MetaParameterT>(c, x_size, d_size);
+  auto device_ref = createNoiseFreeDevice<MetaParameterT>(c, x_size, d_size);
+  PulsedWeightUpdater<num_t> pwu(c, x_size, d_size);
+  PulsedWeightUpdater<num_t> pwu_ref(c, x_size, d_size);
+
+  PulsedUpdateMetaParameter<num_t> up;
+  up.pulse_type = PulseType::DeterministicImplicit; // no random numbers
+  up.desired_BL = 31;
+  up.x_res_implicit = 1.0 / 101;
+  up.d_res_implicit = 1.0 / 101;
+  up.initialize();
+
+  CudaArray<num_t> dev_weights(c, x_size * d_size);
+  CudaArray<num_t> dev_weights_ref(c, x_size * d_size);
+  dev_weights.setConst(0.0);
+  dev_weights_ref.setConst(0.0);
+
+  enum Kind { X_HOT, D_HOT, DENSE };
+  const std::vector<std::pair<Kind, int>> updates = {{X_HOT, 3},  {DENSE, 5},  {X_HOT, 50},
+                                                     {D_HOT, 12}, {DENSE, 40}, {D_HOT, 64}};
+  int start = 0;
+  for (const auto &update : updates) {
+    const Kind kind = update.first;
+    const int m_batch = update.second;
+    SCOPED_TRACE("kind " + std::to_string(kind) + " m_batch " + std::to_string(m_batch));
+
+    std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+    for (auto &v : x) {
+      v = (num_t)dist(generator);
+    }
+    for (auto &v : d) {
+      v = (num_t)dist(generator);
+    }
+    start = (start + 3) % d_size;
+    EyeInputIterator<num_t> x_eye(x_size, start * x_size);
+    EyeInputIterator<num_t> d_eye(d_size, start * d_size);
+    for (int i = 0; i < (int)x.size() && kind == X_HOT; i++) {
+      x[i] = x_eye[i];
+    }
+    for (int i = 0; i < (int)d.size() && kind == D_HOT; i++) {
+      d[i] = d_eye[i];
+    }
+    CudaArray<num_t> dev_x(c, x);
+    CudaArray<num_t> dev_d(c, d);
+    c->synchronize();
+    const num_t lr = 0.05;
+
+    if (kind == X_HOT) {
+      pwu.update(x_eye, dev_d.getDataConst(), dev_weights.getData(), &*device, up, lr, m_batch);
+    } else if (kind == D_HOT) {
+      pwu.update(dev_x.getDataConst(), d_eye, dev_weights.getData(), &*device, up, lr, m_batch);
+    } else {
+      pwu.update(
+          dev_x.getDataConst(), dev_d.getDataConst(), dev_weights.getData(), &*device, up, lr,
+          m_batch);
+    }
+    pwu_ref.update(
+        dev_x.getDataConst(), dev_d.getDataConst(), dev_weights_ref.getData(), &*device_ref, up, lr,
+        m_batch);
+    c->synchronizeDevice();
+
+    std::vector<num_t> w, w_ref;
+    dev_weights.copyTo(w);
+    dev_weights_ref.copyTo(w_ref);
+    num_t w_max = 0.0;
+    for (size_t i = 0; i < w.size(); i++) {
+      ASSERT_NEAR(w[i], w_ref[i], 1e-5) << "index " << i;
+      w_max = MAX(w_max, (num_t)fabs(w[i]));
+    }
+    ASSERT_GT(w_max, 0.0);
   }
 }
 

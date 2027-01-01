@@ -257,7 +257,6 @@ void MixedPrecRPUDeviceCuda<T>::forwardUpdate(
     T *dev_weights,
     const T lr,
     int i_row_start,
-    const T *transfer_vec,
     const int n_vec,
     const bool trans) {
 
@@ -280,7 +279,7 @@ void MixedPrecRPUDeviceCuda<T>::forwardUpdate(
   // requires to turn on update_managment / bl managment as well
   this->transfer_pwu_->update(
       this->dev_transfer_tmp_->getDataConst(), // this is the transfer vector (x_size)
-      transfer_vec,                            // this should be d_size, non-trans
+      EyeInputIterator<T>(this->d_size_, i_row_start * this->d_size_), // one-hot, d_size
       dev_weights, &*this->rpucuda_device_, this->up_, lr * this->granularity_, n_vec, trans,
       false);
 }

@@ -140,15 +140,9 @@ if(USE_CUDA)
   set_property(TARGET RPU_GPU PROPERTY CUDA_ARCHITECTURES ${RPU_CUDA_ARCHITECTURES})
 
   if (RPU_USE_TORCH_BUFFERS)
-    if (BUILD_TEST)
-      # we could just link torch to the tests in principle
-      message(STATUS "Cannot use torch buffers when BUILD_TEST=ON. Set RPU_USE_TORCH_BUFFERS=OFF")
-      set(RPU_USE_TORCH_BUFFERS OFF)
-    else (BUILD_TEST)
-      add_compile_definitions(RPU_TORCH_CUDA_BUFFERS)
-      set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
-      set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcudafe --diag_suppress=186")
-    endif(BUILD_TEST)
+    add_compile_definitions(RPU_TORCH_CUDA_BUFFERS)
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcudafe --diag_suppress=186")
   endif(RPU_USE_TORCH_BUFFERS)
 
   if(${CUDAToolkit_VERSION_MAJOR} LESS 11)
@@ -233,7 +227,8 @@ endif(BUILD_EXTENSION)
 
 
 
-# Add tests.
+# Add tests. They are only compiled with the target cpp_tests, and use the same
+# library as the python module.
 if(BUILD_TEST)
 
   enable_testing()
@@ -241,7 +236,9 @@ if(BUILD_TEST)
 
   foreach(test_src ${RPU_CPU_TEST_SRCS} ${RPU_GPU_TEST_SRCS})
     get_filename_component(test_name ${test_src} NAME_WE)
-    add_executable(${test_name} ${test_src})
+    add_executable(${test_name} EXCLUDE_FROM_ALL ${test_src})
+    target_include_directories(${test_name} SYSTEM PRIVATE ${GTest_INCLUDE_DIRS})
+    target_link_directories(${test_name} PRIVATE ${GTest_LIBRARY_DIR})
     target_link_libraries(${test_name} gtest gmock)
     target_link_libraries(${test_name} c10 torch_cpu)
     set_target_properties(${test_name} PROPERTIES CXX_STANDARD ${RPU_CXX_STANDARD}
@@ -255,7 +252,14 @@ if(BUILD_TEST)
     target_link_libraries(${test_name} RPU_CPU ${RPU_DEPENDENCY_LIBS})
 
     if(${test_src} IN_LIST RPU_GPU_TEST_SRCS)
-      target_link_libraries(${test_name} torch_cuda c10_cuda cudart)
+      # Torch can only allocate GPU memory (for the buffers) if torch_cuda is
+      # loaded. Thus, link it even though none of its symbols is used directly.
+      if(WIN32)
+        target_link_libraries(${test_name} torch_cuda c10_cuda)
+      else()
+        target_link_libraries(${test_name} -Wl,--no-as-needed,-ltorch_cuda,-lc10_cuda,--as-needed)
+      endif()
+      target_link_libraries(${test_name} cudart)
       target_link_libraries(${test_name} RPU_GPU RPU_CPU cublas curand ${RPU_DEPENDENCY_LIBS})
       set_target_properties(${test_name} PROPERTIES ${CUDA_TARGET_PROPERTIES})
       set_property(TARGET ${test_name} PROPERTY CUDA_ARCHITECTURES ${RPU_CUDA_ARCHITECTURES})
@@ -268,7 +272,7 @@ if(BUILD_TEST)
 
     add_test(NAME ${test_name} COMMAND $<TARGET_FILE:${test_name}>)
     set_target_properties(${test_name} PROPERTIES FOLDER tests)
-    add_dependencies(RPU_CPU GTest)
+    add_dependencies(${test_name} GTest)
     add_dependencies(cpp_tests ${test_name})
   endforeach()
 
@@ -278,15 +282,18 @@ if(BUILD_TEST)
     set(pulse_noise_kernel src/rpucuda/cuda/pulse_noise_test_kernel.cu)
     target_sources(pulse_noise_test PRIVATE ${pulse_noise_kernel})
 
-    add_executable(pulse_noise_exact_test
+    add_executable(pulse_noise_exact_test EXCLUDE_FROM_ALL
       src/rpucuda/cuda/pulse_noise_test.cpp ${pulse_noise_kernel})
     target_compile_definitions(pulse_noise_exact_test PRIVATE RPU_USE_EXACT_PULSE_NOISE)
+    target_include_directories(pulse_noise_exact_test SYSTEM PRIVATE ${GTest_INCLUDE_DIRS})
+    target_link_directories(pulse_noise_exact_test PRIVATE ${GTest_LIBRARY_DIR})
     target_link_libraries(pulse_noise_exact_test
       $<TARGET_PROPERTY:pulse_noise_test,LINK_LIBRARIES>)
     set_target_properties(pulse_noise_exact_test PROPERTIES ${CUDA_TARGET_PROPERTIES}
       CXX_STANDARD ${RPU_CXX_STANDARD} POSITION_INDEPENDENT_CODE ON FOLDER tests
       CUDA_ARCHITECTURES "${RPU_CUDA_ARCHITECTURES}")
     add_test(NAME pulse_noise_exact_test COMMAND $<TARGET_FILE:pulse_noise_exact_test>)
+    add_dependencies(pulse_noise_exact_test GTest)
     add_dependencies(cpp_tests pulse_noise_exact_test)
   endif()
 endif()

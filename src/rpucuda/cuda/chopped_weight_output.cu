@@ -314,8 +314,6 @@ void ChoppedWeightOutput<T>::makeWeightOutputChoppers(const BitLineMaker<T> *blm
     d_chopper_out_ = dev_d_chopper_buffer_2_->getData();
 
     swapped_choppers_ = false;
-    cwo_counter_ = 0;
-    nwo_counter_ = 0;
   }
 
   // need to swap input and output

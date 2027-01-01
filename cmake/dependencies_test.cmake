@@ -15,15 +15,14 @@ if(BUILD_TEST)
                       "-DCMAKE_BUILD_TYPE=Release"
                       "-DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>"
     INSTALL_COMMAND   ""
+    EXCLUDE_FROM_ALL  true
     DOWNLOAD_EXTRACT_TIMESTAMP true
   )
 
   ExternalProject_Get_Property(GTest source_dir)
   ExternalProject_Get_Property(GTest binary_dir)
-  set(GTest_INCLUDE_DIR ${source_dir}/googletest/include)
+  # Only used for the tests, so that the library is compiled in the same way with
+  # and without BUILD_TEST, and does not need to be recompiled for the tests.
+  set(GTest_INCLUDE_DIRS ${source_dir}/googletest/include ${source_dir}/googlemock/include)
   set(GTest_LIBRARY_DIR ${binary_dir}/lib)
-
-  include_directories(SYSTEM ${GTest_INCLUDE_DIR})
-  link_directories(SYSTEM ${GTest_LIBRARY_DIR})
- 
 endif()

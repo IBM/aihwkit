@@ -122,6 +122,10 @@ public:
 
   PulsedRPUDeviceCudaBase<T> *clone() const override { RPU_FATAL("Needs implementation"); };
 
+  /* Called for devices that are part of a vector device, which does not support the update kernels
+     with weight output. */
+  virtual void disableWeightOutput() {};
+
   inline T getWeightGranularity() const { return weight_granularity_; };
   inline T getNumStates() const { return num_states_; };
   virtual T getPulseCountLearningRate(

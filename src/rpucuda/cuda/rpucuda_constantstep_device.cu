@@ -83,6 +83,9 @@ pwukpvec_t<T> ConstantStepRPUDeviceCuda<T>::getUpdateKernels(
     v.push_back(
         RPU::make_unique<PWUKernelParameterSingleFunctor<T, UpdateFunctorConstantStep<T>, 1>> ARGS(
             Functor));
+    v.push_back(
+        RPU::make_unique<PWUKernelParameterOneHotFunctor<T, UpdateFunctorConstantStep<T>, 1>> ARGS(
+            Functor));
     v.push_back(RPU::make_unique<PWUKernelParameterBatchSharedSum<T>> ARGS(Sum));
     v.push_back(RPU::make_unique<PWUKernelParameterBatchSharedSumBoundCheck<T>> ARGS(SumBC));
 

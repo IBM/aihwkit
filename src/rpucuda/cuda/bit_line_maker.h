@@ -87,6 +87,11 @@ public:
   inline int getCurrentUM() const { return current_um_; };
   inline int getCurrentDNOZ() const { return current_d_sparsity_; };
 
+  /* Position of the one in the first x (or d) vector if all vectors are one-hot, where the position
+     increases by one for each vector. Otherwise -1. */
+  inline int getXOneHotStart() const { return current_x_one_hot_start_; };
+  inline int getDOneHotStart() const { return current_d_one_hot_start_; };
+
   void getFPCounts(T *x_counts, T *d_counts);
   inline T getCurrentLR() const { return current_lr_; };
   void initializeBLBuffers(int m_batch, int BL, int use_bo64, bool implicit_pulses);
@@ -141,6 +146,8 @@ private:
   bool current_ublm_ = false;
   bool current_um_ = false;
   bool current_d_sparsity_ = false;
+  int current_x_one_hot_start_ = -1;
+  int current_d_one_hot_start_ = -1;
 
   BLMOutputFormat format_ = BLMOutputFormat::NotSet;
 

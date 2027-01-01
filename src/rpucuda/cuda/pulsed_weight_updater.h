@@ -71,7 +71,8 @@ private:
   pwukpvec_t<T> getValidUpdateKernels(
       PulsedRPUDeviceCudaBase<T> *rpucuda_device,
       int m_batch,
-      const PulsedUpdateMetaParameter<T> &up);
+      const PulsedUpdateMetaParameter<T> &up,
+      bool one_hot);
 
   template <typename InputIteratorT>
   const T *copyIterator2Buffer(InputIteratorT vec, T *buffer, int size);
@@ -113,6 +114,8 @@ private:
   // that are only valid for small batches (e.g. SingleFunctor, which has no
   // inner batch loop) from being silently reused for larger batches.
   int tuned_m_batch_ = 0;
+  // whether the current kernels are for one-hot vectors
+  bool one_hot_ = false;
   bool is_async_update_ = false;
   int verbose_ = 0;
   DeviceUpdateType update_type_ = DeviceUpdateType::Undefined;

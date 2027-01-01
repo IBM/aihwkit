@@ -2077,6 +2077,12 @@ void BitLineMaker<T>::makeCounts(
   current_um_ = up.update_management;
   current_lr_ = lr; // save for rpu device if needed
   current_d_sparsity_ = up.d_sparsity;
+  current_x_one_hot_start_ = EyeIterHelper<T, XInputIteratorT>::isFastEye(x_in, x_size_, x_trans)
+                                 ? EyeIterHelper<T, XInputIteratorT>::getStartOffset(x_in)
+                                 : -1;
+  current_d_one_hot_start_ = EyeIterHelper<T, DInputIteratorT>::isFastEye(d_in, d_size_, d_trans)
+                                 ? EyeIterHelper<T, DInputIteratorT>::getStartOffset(d_in)
+                                 : -1;
 
   // Note: this is called even in case of LR=0 otherwise some memory
   // values will not get allocated correctly. Could mamke better
@@ -2189,14 +2195,8 @@ void BitLineMaker<T>::makeCounts(
 
     // always use the simple loop: fastest in any case, and the only kernel that
     // supports update management and direct bo64
-    const int x_eye_start = EyeIterHelper<T, XInputIteratorT>::isFastEye(x_in, x_size_, x_trans)
-                                ? EyeIterHelper<T, XInputIteratorT>::getStartOffset(x_in)
-                                : -1;
-    const int d_eye_start =
-        (dev_d_noz == nullptr &&
-         EyeIterHelper<T, DInputIteratorT>::isFastEye(d_in, d_size_, d_trans))
-            ? EyeIterHelper<T, DInputIteratorT>::getStartOffset(d_in)
-            : -1;
+    const int x_eye_start = current_x_one_hot_start_;
+    const int d_eye_start = (dev_d_noz == nullptr) ? current_d_one_hot_start_ : -1;
     const int x_work = (x_eye_start >= 0) ? m_batch : (x_size_ * m_batch);
     const int d_work = (d_eye_start >= 0) ? m_batch : (d_size_ * m_batch);
     int m = x_work + d_work;

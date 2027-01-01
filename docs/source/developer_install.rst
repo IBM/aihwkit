@@ -240,18 +240,20 @@ default architectures, unless ``-DRPU_CUDA_ARCHITECTURES`` is given in ``flags``
 The ``make`` targets ``pytest``, ``pycodestyle``, ``mypy`` and ``pylint`` run the
 test suite and the lint checks used in the continuous integration.
 
-The C++ tests (``*_test.cpp`` in ``src/rpucuda``) are compiled with ``cmake`` and started with
-``ctest``. Leave out the two CUDA options to compile only the tests for the CPU::
+The C++ tests (``*_test.cpp`` in ``src/rpucuda``) are compiled and started with::
 
-    $ TORCH=$(python -c "import torch; print(torch.__path__[0])")
-    $ cmake -S . -B _skbuild/cpp_tests -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=ON \
-        -DPYTHON_EXECUTABLE=$(which python) -DTorch_DIR=$TORCH/share/cmake/Torch \
-        -DUSE_CUDA=ON -DRPU_CUDA_ARCHITECTURES=89
-    $ cmake --build _skbuild/cpp_tests --target cpp_tests -j8
-    $ ctest --test-dir _skbuild/cpp_tests --output-on-failure
+    $ make cpp_tests
 
-As they are compiled in a separate folder, the installed library does not change. Single tests can
-be selected by starting one of the programs in this folder, e.g.
+This needs the editable installation from above, as the tests are compiled in the same folder and
+use the library of the python module. Thus, the library is not compiled again, and the tests for
+CUDA are included if it was installed with ``USE_CUDA=ON``. The same without ``make``::
+
+    $ BUILD=_skbuild/inplace-$(python -c "import sysconfig; print(sysconfig.get_config_var('SOABI'))")
+    $ cmake -DBUILD_TEST=ON $BUILD
+    $ cmake --build $BUILD --target cpp_tests -j8
+    $ ctest --test-dir $BUILD --output-on-failure
+
+Single tests can be selected by starting one of the programs in this folder, e.g.
 ``./bit_line_maker_test --gtest_filter='*Batch*'``.
 
 Via cmake command
@@ -359,7 +361,7 @@ Flag                           Description                                      
 ``RPU_CUDA_ARCHITECTURES``     Target CUDA architectures. Builds in the source tree      ``75;80;89;120``
                                use the ones of the GPUs on the machine, if any
 ``RPU_CXX_STANDARD``           C++ standard (``17`` or ``20``)                           auto-detected
-``BUILD_TEST``                 Build the C++ test binaries                               ``OFF``
+``BUILD_TEST``                 Add the target ``cpp_tests`` for the C++ test binaries    ``OFF``
 ``BUILD_EXTENSION``            Build the additional C++ torch operators
                                (``aihwkit.extension``)                                   ``OFF``
 ``RPU_USE_TORCH_BUFFERS``      Use torch (cached) memory buffers in the CUDA simulator   ``ON``

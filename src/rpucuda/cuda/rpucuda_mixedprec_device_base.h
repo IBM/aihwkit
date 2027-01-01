@@ -47,7 +47,6 @@ public:
     swap(a.dev_avg_sparsity_, b.dev_avg_sparsity_);
 
     swap(a.dev_transfer_tmp_, b.dev_transfer_tmp_);
-    swap(a.dev_transfer_d_vecs_, b.dev_transfer_d_vecs_);
 
     swap(a.io_, b.io_);
     swap(a.up_ptr_, b.up_ptr_);
@@ -84,7 +83,6 @@ protected:
       T *dev_weights,
       const T lr,
       int i_row_start,
-      const T *transfer_vec,
       const int n_vec,
       const bool trans) {
     RPU_NOT_IMPLEMENTED;
@@ -105,7 +103,6 @@ protected:
   PulsedUpdateMetaParameter<T> up_;
   IOMetaParameter<T> io_;
   std::unique_ptr<CudaArray<T>> dev_transfer_tmp_ = nullptr;
-  std::unique_ptr<CudaArray<T>> dev_transfer_d_vecs_ = nullptr;
 
   T granularity_ = 0.0;
   int nblocks_batch_max_;
