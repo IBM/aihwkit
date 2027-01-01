@@ -12,7 +12,7 @@ namespace RPU {
 namespace {
 template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStep {
 
-  static constexpr bool kFastOne = !has_write_noise;
+  using FastOne = std::integral_constant<bool, !has_write_noise>;
 
   // y = 1 - A * exp(gamma * z) with z = 2 * w / (wmax - wmin) * a + b is written as
   // y = 1 - factor * exp(slope * w), where factor and slope are only computed once per weight
@@ -121,7 +121,7 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStep 
 
 template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStepComplexNoise {
 
-  static constexpr bool kFastOne = !has_write_noise;
+  using FastOne = std::integral_constant<bool, !has_write_noise>;
 
   // y = 1 - A * exp(gamma * z) with z = 2 * w / (wmax - wmin) * a + b is written as
   // y = 1 - factor * exp(slope * w), where factor and slope are only computed once per weight

@@ -19,7 +19,7 @@ namespace {
 template <typename T, int global_params_count_, bool has_write_noise = false>
 struct UpdateFunctorPiecewiseStep {
 
-  static constexpr bool kFastOne = !has_write_noise;
+  using FastOne = std::integral_constant<bool, !has_write_noise>;
 
   // only done once per weight
   T sections_per_weight = (T)0.0;

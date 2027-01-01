@@ -13,7 +13,7 @@ namespace RPU {
 
 template <typename T, bool has_write_noise = false> struct UpdateFunctorSoftBoundsReferenceMult {
 
-  static constexpr bool kFastOne = !has_write_noise;
+  using FastOne = std::integral_constant<bool, !has_write_noise>;
 
   // the divisions are costly and thus only done once per weight
   T slope_down = (T)0.0;
@@ -114,7 +114,7 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorSoftBoun
 
 template <typename T, bool has_write_noise = false> struct UpdateFunctorSoftBoundsReferenceAdd {
 
-  static constexpr bool kFastOne = !has_write_noise;
+  using FastOne = std::integral_constant<bool, !has_write_noise>;
 
   // the divisions are costly and thus only done once per weight
   T slope_down = (T)0.0;

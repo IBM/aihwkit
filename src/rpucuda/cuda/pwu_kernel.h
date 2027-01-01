@@ -15,6 +15,7 @@
 #include <iostream>
 #include <memory>
 #include <random>
+#include <type_traits>
 
 namespace RPU {
 
@@ -267,9 +268,9 @@ DEFINE_GETNFROMCOUNT64(1, data &= neg; neg = ~0;);
 
 // Optional functor hooks (discovered via SFINAE / type traits):
 // - prepare(par_4, global_par): pre-compute per-weight values once after parameters are loaded.
-// - static constexpr bool kFastOne: compile-time flag indicating whether applyOne() can be used
-//   for single pulses (e.g. no persistent write noise), enabling if constexpr dead-code
-//   elimination of the full operator() fallback.
+// - using FastOne = std::integral_constant<bool, ...>: compile-time tag indicating whether
+//   applyOne() can be used for single pulses (e.g. no persistent write noise), enabling
+//   if constexpr dead-code elimination of the full operator() fallback.
 // - enterWeight(w, par_4, par_2, par_1) / getApparentWeight(w, par_2, par_1): hoist per-weight
 //   reference add/sub out of the inner pulse loop.
 // - applyOne<has_noise>(w, negative, par_4, par_2, global_par, noise_std_dw, stoch_z): fast
@@ -288,8 +289,8 @@ template <typename UpdateFunctor, typename = void>
 struct FunctorAlwaysFastOne : std::false_type {};
 
 template <typename UpdateFunctor>
-struct FunctorAlwaysFastOne<UpdateFunctor, typename std::enable_if<UpdateFunctor::kFastOne>::type>
-    : std::true_type {};
+struct FunctorAlwaysFastOne<UpdateFunctor, std::void_t<typename UpdateFunctor::FastOne>>
+    : UpdateFunctor::FastOne {};
 
 template <typename T, typename UpdateFunctor>
 __device__ __forceinline__ auto enterWeightFunctor(
@@ -488,7 +489,7 @@ __device__ __forceinline__ float fastNormal(curandState *state) {
 /* UPDATE Functor  */
 template <typename T> struct UpdateFunctorConstantStep {
 
-  static constexpr bool kFastOne = true;
+  using FastOne = std::true_type;
 
   template <bool has_noise>
   __device__ __forceinline__ void applyOne(

@@ -13,7 +13,7 @@ namespace RPU {
 
 template <typename T, bool has_write_noise = false> struct UpdateFunctorPowStep {
 
-  static constexpr bool kFastOne = !has_write_noise;
+  using FastOne = std::integral_constant<bool, !has_write_noise>;
 
   // the division is costly and thus only done once per weight
   T inv_range = (T)0.0;

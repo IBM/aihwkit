@@ -13,7 +13,7 @@ namespace RPU {
 
 template <typename T, bool has_write_noise = false> struct UpdateFunctorLinearStepMult {
 
-  static constexpr bool kFastOne = !has_write_noise;
+  using FastOne = std::integral_constant<bool, !has_write_noise>;
 
   template <bool has_noise>
   __device__ __forceinline__ void applyOne(
@@ -87,7 +87,7 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorLinearSt
 
 template <typename T, bool has_write_noise = false> struct UpdateFunctorLinearStepAdd {
 
-  static constexpr bool kFastOne = !has_write_noise;
+  using FastOne = std::integral_constant<bool, !has_write_noise>;
 
   template <bool has_noise>
   __device__ __forceinline__ void applyOne(

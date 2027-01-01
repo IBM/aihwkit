@@ -21,7 +21,7 @@ template <typename T> struct UpdateFunctorPowStepReference {
     inv_range = (range != (T)0.0) ? (T)1.0 / range : (T)0.0;
   }
 
-  static constexpr bool kFastOne = true;
+  using FastOne = std::true_type;
 
   __device__ __forceinline__ void
   enterWeight(T &w, const param4_t &par_4, const param2_t &, const T &ref) const {
