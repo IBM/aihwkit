@@ -1501,20 +1501,46 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
         if (mixed) {
           // this is enforced for uint64 and never happens
           // for other formats. This is thus always uint64
-          // UNROLLING seems quite a bit slower !?
-          for (int i_bit = 0; i_bit < 32; i_bit++) {
-            uint32_t bit_n = testBit(n, i_bit) ? 1 : 0;
-            if (bit_n != 0) {
+
+          // Each thread jumps to its next pulse, instead of testing all bits. This keeps the order
+          // of the pulses for each weight, but the threads do not need to wait for the pulses of
+          // the others.
+
+          // Most weights have no output within these bits, and then only need to count them
+          const int n_outputs = __popc(weight_output_signal);
+          if (n_outputs > 0 && !(out_chop_prob > (T)0.0)) {
+            int n_until_output = (wo_column ? x_index : d_index) - val_weight_output;
+            if (n_until_output < 0) {
+              n_until_output += wo_in_size;
+            }
+            if (n_until_output >= n_outputs) {
+              i_weight_output += n_outputs;
+              val_weight_output += n_outputs;
+              if (val_weight_output >= wo_in_size) { // never more than once, as n_outputs < size
+                val_weight_output -= wo_in_size;
+              }
+              weight_output_signal = 0;
+            }
+          }
+
+          while (true) {
+            // all bits up to (and including) the bit of the next weight output
+            const uint32_t until_output = weight_output_signal ^ (weight_output_signal - 1);
+#pragma unroll 1
+            for (uint32_t bits = n & until_output; bits != 0; bits &= bits - 1) {
+              const int i_bit = __ffs(bits) - 1;
               uint32_t bit_neg = (testBit(negative, i_bit) != current_chop_neg) ? 1 : 0;
               up_fun(
                   w, 1, bit_neg, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
                   local_state);
             }
-            if (testBit(weight_output_signal, i_bit)) {
-              // do the weight_output
-
-              RPU_SAVE_WEIGHT_OUTPUT;
+            if (weight_output_signal == 0) {
+              break;
             }
+            n &= ~until_output;
+            weight_output_signal &= weight_output_signal - 1;
+
+            RPU_SAVE_WEIGHT_OUTPUT;
           }
         } else { // not mixed. This can only happen for u_int32 and
           // now n is already the number n

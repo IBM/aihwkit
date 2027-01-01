@@ -54,6 +54,7 @@ class Setup(NamedTuple):
     dtod: float = 0.3
     write_noise: float = 0.0
     mult_noise: bool = False
+    management: bool = False  # dynamic length of the pulse trains, needs its own GPU format
 
 
 def create_rpu_config(setup: Setup) -> UnitCellRPUConfig:
@@ -101,7 +102,9 @@ def create_rpu_config(setup: Setup) -> UnitCellRPUConfig:
     return UnitCellRPUConfig(
         device=device,
         update=UpdateParameters(
-            desired_bl=setup.n_pulses, update_bl_management=False, update_management=False
+            desired_bl=setup.n_pulses,
+            update_bl_management=setup.management,
+            update_management=setup.management,
         ),
     )
 
@@ -271,10 +274,35 @@ class TransferUpdateKernelTest(TestCase):
         self.assertGreaterEqual(model.n_transfers, 4 * shape[1])
         self.assert_same(setup, params, model)
 
-    @parameterized.expand(DEVICES, name_func=case_name)
-    def test_exact_large(self, algorithm: str, device: str) -> None:
+    @parameterized.expand(
+        [
+            names + numbers
+            for names, numbers in product(
+                DEVICES, [(1, 5, 5), (7, 5, 1), (32, 1, 5), (33, 7, 5), (70, 10, 31), (70, 3, 3)]
+            )
+        ],
+        name_func=case_name,
+    )
+    def test_exact_management(
+        self, algorithm: str, device: str, m_batch: int, transfer_every: int, n_pulses: int
+    ) -> None:
+        """Same with pulse train management, where the GPU packs several vectors into one number.
+
+        The inputs are large enough to always reach the maximal length of the pulse trains.
+        """
+        setup = Setup(algorithm, device == "cuda", n_pulses, transfer_every, management=True)
+        shape = (37, 11)
+        n_updates = int(np.ceil(5 * shape[1] * transfer_every / m_batch))
+        params, model = run_both(setup, shape, m_batch, n_updates)
+        self.assert_same(setup, params, model)
+
+    @parameterized.expand(
+        [names + (management,) for names, management in product(DEVICES, [False, True])],
+        name_func=case_name,
+    )
+    def test_exact_large(self, algorithm: str, device: str, management: bool) -> None:
         """Same for a larger matrix, which needs several blocks of threads."""
-        setup = Setup(algorithm, device == "cuda")
+        setup = Setup(algorithm, device == "cuda", management=management)
         params, model = run_both(setup, (150, 290), 64, 3)
         self.assert_same(setup, params, model)
 
