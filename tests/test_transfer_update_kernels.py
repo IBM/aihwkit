@@ -240,10 +240,13 @@ def assert_normal(test_case: TestCase, values: np.ndarray, use_cuda: bool) -> No
     values = values.ravel()
     # the CPU version draws from a fixed list of normal numbers of this size
     n_independent = values.size if use_cuda else min(values.size, 32768)
-    for threshold in np.arange(-4, 4.5, 0.5):
-        expected = erfc(-threshold / sqrt(2)) / 2
-        error = sqrt(expected * (1 - expected) / n_independent)
-        test_case.assertLess(abs(np.mean(values < threshold) - expected), 5 * error, threshold)
+    for threshold, sign in product(np.arange(0, 4.5, 0.5), [-1, 1]):
+        # values in the tail. The square root of their (Poisson) count has a standard deviation
+        # of 1 / 2, also if only a few values are expected
+        count = np.mean(sign * values > threshold) * n_independent
+        expected = erfc(threshold / sqrt(2)) / 2 * n_independent
+        deviation = 2 * abs(sqrt(count + 3 / 8) - sqrt(expected + 3 / 8))
+        test_case.assertLess(deviation, 5, sign * threshold)
 
 
 DEVICES = [("agad", "cpu"), ("cttv2", "cpu"), ("agad", "cuda"), ("cttv2", "cuda")]
