@@ -100,8 +100,8 @@ operations of torch, and in the C++ tiles (`tiles`, measured without profiler).
 
 Same measurements for a fully connected network on MNIST, as in `examples/03_mnist_training.py` but
 with larger matrices (2048 x 784, 2048 x 2048, 10 x 2048 with `--hidden-sizes 2048 2048`, the
-default). Each matrix is one tile, that is, it is not split into tiles of 512 x 512. Mini-batches
-have 64 images, and each layer gets one vector per image.
+default). Each matrix is one tile, that is, it is not split into tiles of 512 x 512, unless with
+`--tile-size 512`. Mini-batches have 64 images, and each layer gets one vector per image.
 
 ```bash
 python benchmarks/bench_mnist_training.py --label new --output mnist.json
@@ -110,6 +110,26 @@ python benchmarks/bench_mnist_training.py --label every5 --transfer-every 5 --ou
 
 The first command makes one transfer per vector, as the examples. With `--transfer-every 5`, AGAD
 needs several epochs until the first update of these large matrices, so only use it for the times.
+
+## `bench_resnet_training.py`
+
+Same for ResNet-18 with CIFAR10 (21 analog layers, 11.2 million weights). `--network example` is the
+smaller network of `examples/18_cifar10_on_resnet.py` (30 analog layers, 0.5 million weights):
+
+```bash
+python benchmarks/bench_resnet_training.py --label new --output resnet18.json
+```
+
+By default, each layer is one tile, `--tile-size 512` splits the large layers. An epoch has 12800
+images (`--images`). With `--synthetic`, the images are generated, so that nothing is downloaded.
+
+To start from trained weights, train the network first without analog tiles. It is then converted to
+analog for each learning rule. The second run uses the stored weights again:
+
+```bash
+python benchmarks/bench_resnet_training.py --images 50000 --pretrain-epochs 10 --weights resnet18.pth
+python benchmarks/bench_resnet_training.py --weights resnet18.pth --output resnet18_trained.json
+```
 
 ## `bench_weight_programming.py`
 

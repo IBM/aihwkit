@@ -74,7 +74,9 @@ public:
   inline int getInSize() const { return temp_in_size_; };
   inline int getOutSize() const { return out_size_; };
   inline bool getInTrans() const { return temp_trans_; };
-  inline int getMBatch() const { return temp_m_batch_; };
+  // Number of vectors in the buffers. With bound management, this is smaller than the batch size if
+  // only some of the vectors are repeated.
+  inline int getMBatch() const { return temp_m_batch_part_; };
   inline T getOutScale() const { return temp_out_scale_; };
   inline CudaContextPtr getContext() const { return context_; };
   inline int getInBlocks() const {
@@ -98,6 +100,7 @@ private:
   void applyOutputPCMReadNoise(const T *dev_weights, const bool out_trans);
   void applyIrDrop(const T *dev_weights, const bool out_trans);
   void initializeBatchBuffer(int m_batch);
+  void selectExceededVectors();
   void setInSize(int in_size);
   void setOutSize(int out_size);
 
@@ -118,6 +121,7 @@ private:
 
   int buffer_m_batch_ = 0;
   int temp_m_batch_ = 0;
+  int temp_m_batch_part_ = 0; // vectors of the current round of the bound management
   bool temp_trans_ = false;
   T temp_out_scale_ = 1.0;
   bool temp_is_test_ = false;
@@ -126,7 +130,7 @@ private:
   T reduction_due_to_bound_management_ = 0;
   T bound_management_factor_ = 2.0;
   int bound_management_round_ = 0;
-  int *h_exceeded_ = nullptr;
+  int *h_exceeded_ = nullptr; // pinned memory: any, for each vector, and the vectors to repeat
 
   int nthreads_ = 0;
   int nblocks_batch_max_ = 0;
@@ -139,6 +143,7 @@ private:
   std::unique_ptr<CudaArray<T>> dev_scale_values_ = nullptr;
   std::unique_ptr<CudaArray<int>> dev_bound_exceeded_ = nullptr;
   std::unique_ptr<CudaArray<int>> dev_any_exceeded_ = nullptr;
+  std::unique_ptr<CudaArray<int>> dev_batch_index_ = nullptr;
 };
 
 } // namespace RPU

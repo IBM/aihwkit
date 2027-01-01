@@ -166,6 +166,8 @@ class TileModuleArray(Module, TileModuleBase):
             result = None
             for idx, (x, in_tiles) in enumerate(zip(splits, self.array)):
                 out_result = []
+                # only one copy for all tiles with this input, for their forward and update
+                x = x.contiguous()
 
                 for analog_tile in in_tiles:
                     out_result.append(analog_tile(x, tensor_view=tensor_view))
@@ -271,6 +273,8 @@ class QuantizedTileModuleArray(TileModuleArray):
             result = None
             for idx, (x, in_tiles) in enumerate(zip(splits, self.array)):
                 out_result = []
+                # only one copy for all tiles with this input, for their forward and update
+                x = x.contiguous()
 
                 for analog_tile in in_tiles:
                     out_result.append(analog_tile(x, tensor_view=tensor_view))

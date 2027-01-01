@@ -1112,6 +1112,10 @@ __global__ void kernelUpdateWOneHotFunctor(
   const int n_hot = (m_batch < hot_size) ? m_batch : hot_size;
   const int n_elements = n_hot * other_size;
 
+  // number of vectors that are loaded together. Needs at most 31 pulses, see "packed" below
+  constexpr int kMaxLoad = std::is_same<count_t, uint32_t>::value ? 4 : 1;
+  const int n_load = (nK32 == 1) ? kMaxLoad : 1;
+
   const T noise_std_dw = dw_min_std;
   PulseRng local_state;
   bool has_state = false;
@@ -1132,26 +1136,58 @@ __global__ void kernelUpdateWOneHotFunctor(
     const int idx = xIdx * dsz + dIdx;
     bool is_loaded = false;
 
-    // all vectors that write this weight, one after the other
-    for (int i_batch = i_first; i_batch < m_batch; i_batch += hot_size) {
+    // All vectors that write this weight, one after the other. If there are many (small matrices),
+    // the pulses of a few vectors are loaded together, as otherwise each vector would need to wait
+    // for the memory.
+    for (int i_batch = i_first; i_batch < m_batch; i_batch += n_load * hot_size) {
 
       uint32_t n = 0;
       uint32_t negative = 0;
       bool mixed = false;
-      getNfromCount<one_sided, count_t>(
-          n, negative, mixed, &x_counts[i_batch * nK32 * xsz + xIdx],
-          &d_counts[i_batch * nK32 * dsz + dIdx], nK32, xsz, dsz);
+      uint32_t packed = 0; // 8 bits for each vector: (n << 1) | negative
 
-      if (n > 0) {
-        if (!is_loaded) {
-          RPU_FUNCTOR_LOAD_PARAMS;
-          RPU_FUNCTOR_LOAD_STATE;
-          is_loaded = true;
+      if (n_load == 1) {
+        getNfromCount<one_sided, count_t>(
+            n, negative, mixed, &x_counts[i_batch * nK32 * xsz + xIdx],
+            &d_counts[i_batch * nK32 * dsz + dIdx], nK32, xsz, dsz);
+      } else {
+        count_t x_loaded[kMaxLoad];
+        count_t d_loaded[kMaxLoad];
+#pragma unroll
+        for (int i = 0; i < kMaxLoad; i++) {
+          const int j_batch = i_batch + i * hot_size;
+          const bool in_range = j_batch < m_batch;
+          x_loaded[i] = in_range ? x_counts[j_batch * xsz + xIdx] : (count_t)0;
+          d_loaded[i] = in_range ? d_counts[j_batch * dsz + dIdx] : (count_t)0;
         }
-        up_fun(
-            w, n, negative, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
-            local_state);
+#pragma unroll
+        for (int i = 0; i < kMaxLoad; i++) {
+          getNfromCount<one_sided, count_t>(
+              n, negative, mixed, &x_loaded[i], &d_loaded[i], 1, xsz, dsz);
+          packed |= (n > 0) ? (((n << 1) | (negative & 1u)) << (8 * i)) : 0u;
+        }
+        n = 0;
       }
+
+      do {
+        if (packed != 0) { // take the earliest vector with pulses
+          const int shift = (__ffs(packed) - 1) & ~7;
+          const uint32_t value = (packed >> shift) & 0xffu;
+          packed &= ~(0xffu << shift);
+          n = value >> 1;
+          negative = value & 1u;
+        }
+        if (n > 0) {
+          if (!is_loaded) {
+            RPU_FUNCTOR_LOAD_PARAMS;
+            RPU_FUNCTOR_LOAD_STATE;
+            is_loaded = true;
+          }
+          up_fun(
+              w, n, negative, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
+              local_state);
+        }
+      } while (packed != 0);
     }
 
     if (is_loaded) {

@@ -6,13 +6,16 @@
 
 #include "cuda.h"
 #include "cuda_util.h"
+#include "forward_backward_pass.h"
 #include "io_manager.h"
 #include "noise_manager.h"
 #include "rng.h"
 #include "rpucuda_pulsed.h"
 #include "utility_functions.h"
 #include "gtest/gtest.h"
+#include <algorithm>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <random>
 
@@ -727,10 +730,15 @@ TEST(InputManagementAbsMaxTest, SizesAndBatches) {
             auto check_input = [&](const num_t factor, const int only_batch) {
               std::vector<num_t> got(size * m_batch);
               iom.copyTempArrayToHost(got.data());
+              if (only_batch >= 0) { // the others are not repeated
+                ASSERT_EQ(iom.getMBatch(), 1) << name;
+              }
               for (int b = 0; b < m_batch; b++) {
                 if (only_batch >= 0 && b != only_batch) {
                   continue;
                 }
+                const int n_got = iom.getMBatch();
+                const int b_got = only_batch >= 0 ? 0 : b;
                 num_t scale = Find_Absolute_Max<num_t>(x.data() + b * size, size);
                 if (nm_thres > (num_t)0.0 && scale > nm_thres) {
                   scale = nm_thres;
@@ -744,7 +752,7 @@ TEST(InputManagementAbsMaxTest, SizesAndBatches) {
                       fabsf(fabsf(r - roundf(r)) - 0.5f) < 1e-3f ? io.inp_res * 1.01f : 1e-5f;
                   v = io.inp_res * (num_t)RPU_ROUNDFUNF(r);
                   v = MIN(MAX(v, -bound), bound);
-                  ASSERT_NEAR(v, got[trans ? b + i * m_batch : i + b * size], tol)
+                  ASSERT_NEAR(v, got[trans ? b_got + i * n_got : i + b_got * size], tol)
                       << name << " vector " << b << " value " << i;
                 }
               }
@@ -779,6 +787,141 @@ TEST(InputManagementAbsMaxTest, SizesAndBatches) {
             // restore the output for the first round
             dev_out.assign(out.data());
             c->synchronize();
+          }
+        }
+      }
+    }
+  }
+}
+
+// Only the vectors that exceed the bound are repeated. The others keep their first result.
+TEST(BoundManagementTest, RepeatsOnlyExceededVectors) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr c = &context_container;
+
+  const int x_size = 30;
+  const int d_size = 20;
+  const int m_batch = 40;
+  const num_t out_bound = 2.0;
+  const num_t out_noise = 1e-3;
+
+  std::default_random_engine generator{1357};
+  std::uniform_real_distribution<float> w_dist(0.0f, 0.9f);
+  std::uniform_real_distribution<float> x_dist(0.1f, 1.0f);
+
+  std::vector<num_t> w(x_size * d_size); // d is the first index
+  for (auto &value : w) {
+    value = (num_t)w_dist(generator);
+  }
+
+  // Number of ones in the vector. The more, the larger is the output
+  const std::map<int, int> n_ones = {{3, x_size}, {4, 10}, {17, 5}, {39, x_size}};
+  std::vector<num_t> x(x_size * m_batch, (num_t)0.0), d(d_size * m_batch, (num_t)0.0);
+  std::vector<int> factors(m_batch, 1); // expected increase of the scale
+  for (int b = 0; b < m_batch; b++) {
+    if (n_ones.count(b) > 0) {
+      std::fill_n(x.begin() + b * x_size, n_ones.at(b), (num_t)1.0);
+    } else { // never exceeds the bound
+      x[b * x_size + b % x_size] = (num_t)1.0;
+      x[b * x_size + (b + 7) % x_size] = (num_t)x_dist(generator);
+    }
+    num_t d_max = 0.0;
+    for (int j = 0; j < d_size; j++) {
+      for (int i = 0; i < x_size; i++) {
+        d[b * d_size + j] += w[i * d_size + j] * x[b * x_size + i];
+      }
+      d_max = MAX(d_max, d[b * d_size + j]);
+    }
+    while (d_max / factors[b] > out_bound) {
+      factors[b] *= 2;
+    }
+    ASSERT_GT(fabs(d_max / factors[b] - out_bound), 20 * out_noise) << "unsuitable test values";
+    ASSERT_EQ(factors[b] > 1, n_ones.count(b) > 0);
+  }
+  const int max_factor = *std::max_element(factors.begin(), factors.end());
+  ASSERT_GE(max_factor, 8); // needs to have a third repetition
+
+  std::vector<num_t> x_trans(x), d_trans(d);
+  transpose(x_trans.data(), x.data(), x_size, m_batch);
+  CudaArray<num_t> dev_w(c, w), dev_x(c, x), dev_x_trans(c, x_trans), dev_d(c, d);
+  InputOutputManager<num_t> iom(c, x_size, d_size);
+  c->synchronize();
+
+  for (const auto nm_type : {NoiseManagementType::None, NoiseManagementType::AbsMax}) {
+    for (const bool in_trans : {false, true}) {
+      for (const bool out_trans : {false, true}) {
+        SCOPED_TRACE(
+            "noise management " + std::to_string(nm_type == NoiseManagementType::AbsMax) +
+            " in_trans " + std::to_string(in_trans) + " out_trans " + std::to_string(out_trans));
+
+        IOMetaParameter<num_t> io;
+        io.noise_management = nm_type;
+        io.nm_thres = (num_t)0.0;
+        io.bound_management = BoundManagementType::Iterative;
+        io.inp_bound = (num_t)1.0;
+        io.inp_res = (num_t)-1.0;
+        io.inp_noise = (num_t)0.0;
+        io.inp_sto_round = false;
+        io.out_bound = out_bound;
+        io.out_res = (num_t)-1.0;
+        io.out_noise = out_noise;
+        io.out_sto_round = false;
+        io.max_bm_factor = 1000;
+
+        const num_t *input = in_trans ? dev_x_trans.getDataConst() : dev_x.getDataConst();
+        std::vector<num_t> first(d_size * m_batch), result(d_size * m_batch);
+
+        // twice, as nothing of the first call should influence the next
+        for (int i_call = 0; i_call < 2; i_call++) {
+          dev_d.setConst((num_t)-100.0);
+          iom.initWithInput(input, io, x_size, m_batch, in_trans);
+          bool success = false;
+          for (int factor = 1; !success; factor *= 2) {
+            SCOPED_TRACE("factor " + std::to_string(factor));
+            ASSERT_LE(factor, max_factor);
+            iom.applyToInput(input);
+
+            std::vector<int> expected; // the vectors of this round
+            for (int b = 0; b < m_batch; b++) {
+              if (factors[b] >= factor) {
+                expected.push_back(b);
+              }
+            }
+            const int n = (int)expected.size();
+            ASSERT_EQ(iom.getMBatch(), n);
+            std::vector<num_t> got(x_size * n);
+            iom.copyTempArrayToHost(got.data());
+            for (int k = 0; k < n; k++) {
+              for (int i = 0; i < x_size; i++) {
+                ASSERT_NEAR(
+                    got[in_trans ? k + i * n : i + k * x_size],
+                    x[expected[k] * x_size + i] / factor, 1e-5)
+                    << "vector " << expected[k] << " value " << i;
+              }
+            }
+
+            RPU::detail::forwardMatrix<num_t>(
+                c, dev_w.getDataConst(), iom.getInBuffer(), x_size, in_trans, iom.getOutBuffer(),
+                d_size, out_trans, n, (num_t)1.0, (num_t)0.0);
+            success = iom.applyToOutput(dev_d.getData(), out_trans);
+            ASSERT_EQ(success, factor == max_factor);
+            c->synchronizeDevice();
+            dev_d.copyTo(result.data());
+            if (factor == 1) {
+              first = result;
+            }
+          }
+          iom.releaseBuffer();
+
+          for (int b = 0; b < m_batch; b++) {
+            for (int j = 0; j < d_size; j++) {
+              const int idx = out_trans ? b + j * m_batch : j + b * d_size;
+              ASSERT_NEAR(result[idx], d[b * d_size + j], 8 * factors[b] * out_noise)
+                  << "vector " << b << " value " << j;
+              if (factors[b] == 1) {
+                ASSERT_EQ(result[idx], first[idx]) << "vector " << b << " value " << j;
+              }
+            }
           }
         }
       }

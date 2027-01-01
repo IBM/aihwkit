@@ -72,7 +72,7 @@ private:
       PulsedRPUDeviceCudaBase<T> *rpucuda_device,
       int m_batch,
       const PulsedUpdateMetaParameter<T> &up,
-      bool one_hot);
+      int one_hot_size); // size of the one-hot vectors (x or d), zero if there are none
 
   template <typename InputIteratorT>
   const T *copyIterator2Buffer(InputIteratorT vec, T *buffer, int size);
@@ -115,7 +115,7 @@ private:
   // inner batch loop) from being silently reused for larger batches.
   int tuned_m_batch_ = 0;
   // whether the current kernels are for one-hot vectors
-  bool one_hot_ = false;
+  int one_hot_size_ = 0;
   bool is_async_update_ = false;
   int verbose_ = 0;
   DeviceUpdateType update_type_ = DeviceUpdateType::Undefined;

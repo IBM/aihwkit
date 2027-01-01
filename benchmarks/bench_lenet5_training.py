@@ -76,7 +76,7 @@ def get_parser(description: str) -> argparse.ArgumentParser:
     parser.add_argument("--phase-steps", type=int, default=200, help="steps to time the phases")
     parser.add_argument("--profile-steps", type=int, default=5, help="0 disables the profiler")
     parser.add_argument("--top", type=int, default=8, help="number of kernels to print")
-    parser.add_argument("--data", default=os.path.join("data", "DATASET"), help="MNIST folder")
+    parser.add_argument("--data", default=os.path.join("data", "DATASET"), help="image folder")
     parser.add_argument("--device", default="cuda", help="'cpu' only checks that the script runs")
     parser.add_argument("--label", default="", help="free text stored in the output")
     parser.add_argument("--output", help="write all results to this JSON file")
@@ -94,9 +94,9 @@ def get_library_commit() -> str:
     return result.stdout.strip()
 
 
-def load_mnist(path: str, train: bool, device: torch.device) -> Data:
+def load_mnist(args: argparse.Namespace, train: bool, device: torch.device) -> Data:
     """Load all images and labels to the device."""
-    data = datasets.MNIST(path, download=True, train=train)
+    data = datasets.MNIST(args.data, download=True, train=train)
     return data.data.unsqueeze(1).float().div(255).to(device), data.targets.to(device)
 
 
@@ -366,7 +366,9 @@ def print_summary(results: List[Dict[str, Any]]) -> None:
 
 
 def run_benchmark(
-    args: argparse.Namespace, create_model: Callable[[str, argparse.Namespace], nn.Module]
+    args: argparse.Namespace,
+    create_model: Callable[[str, argparse.Namespace], nn.Module],
+    load_data: Callable[[argparse.Namespace, bool, torch.device], Data] = load_mnist,
 ) -> None:
     """Train the network with all learning rules."""
     device = torch.device(args.device)
@@ -376,8 +378,8 @@ def run_benchmark(
     environment = get_environment(device, args)
     environment["commit"] = get_library_commit()
     print(json.dumps(environment, indent=2))
-    train_data = load_mnist(args.data, True, device)
-    test_data = load_mnist(args.data, False, device)
+    train_data = load_data(args, True, device)
+    test_data = load_data(args, False, device)
     results = []
     for name in args.configs:
         torch.manual_seed(args.seed)

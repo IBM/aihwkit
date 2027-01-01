@@ -179,12 +179,14 @@ public:
   T timing = 0.0;
 
 protected:
-  /* Shared memory for each block, if up to max_resident_blocks run at the same time on one SM. Small
-     matrices need fewer blocks, so that each can use more. */
+  /* Shared memory for each block, if up to max_resident_blocks run at the same time on one SM.
+     Small matrices need fewer blocks, so that each can use more. The total is limited, to leave
+     enough of the L1 cache for the weights. */
   int getMaxSharedMem(CudaContextPtr context, int max_resident_blocks) const {
     const int n_sm = context->getSMCount();
     const int blocks_per_sm = MAX((nblocks + n_sm - 1) / n_sm, 1);
-    return context->getSharedMemPerBlock(MIN(blocks_per_sm, max_resident_blocks));
+    const int n_blocks = MIN(blocks_per_sm, max_resident_blocks);
+    return MIN(context->getSharedMemPerBlock(n_blocks), RPU_UPDATE_SHARED_MEM_PER_SM / n_blocks);
   };
 
   int x_size = 0;

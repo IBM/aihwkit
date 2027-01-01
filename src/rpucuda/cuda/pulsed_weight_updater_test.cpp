@@ -844,7 +844,7 @@ template <typename MetaParameterT> void testOneHotKernel() {
         const int hot_size = x_hot ? x_size : d_size;
         const int other_size = x_hot ? d_size : x_size;
         for (int start : {0, 5}) {
-          for (int m_batch : {1, 11, hot_size, 2 * hot_size + 3}) {
+          for (int m_batch : {1, 11, hot_size, 2 * hot_size + 3, 9 * hot_size + 5}) {
             SCOPED_TRACE(
                 "BL " + std::to_string(BL) + " x_hot " + std::to_string(x_hot) + " start " +
                 std::to_string(start) + " m_batch " + std::to_string(m_batch) + " pulse_type " +

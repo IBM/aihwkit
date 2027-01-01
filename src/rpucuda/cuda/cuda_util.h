@@ -206,6 +206,10 @@
 // compiler limits the registers accordingly (64 per thread, for 4 blocks of 256 threads and 64k
 // registers per SM), and the shared memory is divided by this number.
 #define RPU_UPDATE_RESIDENT_BLOCKS 4
+// Upper limit of the shared memory that the blocks on one SM use together for the pulses. The
+// shared memory is taken from the L1 cache (128 KB in total since the A100), which the weights and
+// device parameters need as well, in particular if a weight gets only a few pulses.
+#define RPU_UPDATE_SHARED_MEM_PER_SM (40 * 1024)
 
 #define RPU_GET_BLOCKS(SIZE) (SIZE + RPU_THREADS_PER_BLOCK - 1) / RPU_THREADS_PER_BLOCK
 
