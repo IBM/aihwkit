@@ -16,7 +16,7 @@ namespace {
     T y = (T)1.0 - A * (T)__expf(gamma * z);                                                       \
     if (y > (T)0.0) {                                                                              \
       if (noise_std_dw > (T)0.0) {                                                                 \
-        T stoch_value = curand_normal(&local_state);                                               \
+        T stoch_value = fastNormal(&local_state);                                                  \
         stoch_value *= noise_std_dw;                                                               \
         w += y * (stoch_value + (T)1.0) * dw;                                                      \
       } else {                                                                                     \
@@ -72,7 +72,7 @@ template <typename T> struct UpdateFunctorExpStep {
       }
       // add update write noise onto apparent weight
       if (uw_std > (T)0.0) {
-        T stoch_value = curand_normal(&local_state);
+        T stoch_value = fastNormal(&local_state);
         apparent_weight = persistent_weight + uw_std * stoch_value;
       }
     }
@@ -86,7 +86,7 @@ template <typename T> struct UpdateFunctorExpStep {
     T y = (T)1.0 - A * (T)__expf(gamma * z);                                                       \
     if (y > (T)0.0) {                                                                              \
       T dw_act = y * dw;                                                                           \
-      T stoch_value = curand_normal(&local_state);                                                 \
+      T stoch_value = fastNormal(&local_state);                                                    \
       stoch_value *= noise_std_dw * (fabs(dw_act) + dw_std_add + dw_std_slope * fabs(w));          \
       w += dw_act + stoch_value;                                                                   \
       w = (w > wmax) ? wmax : w;                                                                   \
@@ -141,7 +141,7 @@ template <typename T> struct UpdateFunctorExpStepComplexNoise {
       }
       // add update write noise onto apparent weight
       if (uw_std > (T)0.0) {
-        T stoch_value = curand_normal(&local_state);
+        T stoch_value = fastNormal(&local_state);
         apparent_weight = persistent_weight + uw_std * stoch_value;
       }
     }

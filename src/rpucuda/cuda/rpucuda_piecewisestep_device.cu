@@ -70,7 +70,7 @@ template <typename T> struct UpdateFunctorPiecewiseStep {
       T interpolated_scale =
           get_interpolated_scale(w, piecewise_vec, scale, n_sections, w_range, wmin);
       if (noise_std_dw > (T)0.0) {
-        T stoch_value = curand_normal(&local_state);
+        T stoch_value = fastNormal(&local_state);
         stoch_value *= noise_std_dw;
         w += interpolated_scale * ((T)1.0 + stoch_value);
       } else {
@@ -81,7 +81,7 @@ template <typename T> struct UpdateFunctorPiecewiseStep {
     } else {
       if (noise_std_dw > (T)0.0) {
         for (int i_updates = 0; i_updates < n; i_updates++) {
-          T stoch_value = curand_normal(&local_state);
+          T stoch_value = fastNormal(&local_state);
           stoch_value *= noise_std_dw;
           T interpolated_scale =
               get_interpolated_scale(w, piecewise_vec, scale, n_sections, w_range, wmin);
@@ -106,7 +106,7 @@ template <typename T> struct UpdateFunctorPiecewiseStep {
 
     // add update write noise onto apparent weight
     if (uw_std > (T)0.0) {
-      T stoch_value = curand_normal(&local_state);
+      T stoch_value = fastNormal(&local_state);
       apparent_weight = persistent_weight + uw_std * stoch_value;
     }
   }

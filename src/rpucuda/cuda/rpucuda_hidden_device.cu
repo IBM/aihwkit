@@ -13,7 +13,7 @@ namespace RPU {
 
 #define UPDATE_ONCE                                                                                \
   if (hs_noise_std_dw > (T)0.0) {                                                                  \
-    T stoch_value = curand_normal(&local_state);                                                   \
+    T stoch_value = fastNormal(&local_state);                                                      \
     stoch_value *= hs_noise_std_dw;                                                                \
     hw += hs_dw * ((T)1.0 + stoch_value);                                                          \
   } else {                                                                                         \
@@ -24,7 +24,7 @@ namespace RPU {
     T dw = (hw > (T)1) ? ((T)par_4.w) : ((T) - par_4.y);                                           \
     hw = (T)0.0;                                                                                   \
     if (noise_std_dw > (T)0.0) {                                                                   \
-      T stoch_value = curand_normal(&local_state);                                                 \
+      T stoch_value = fastNormal(&local_state);                                                    \
       stoch_value *= noise_std_dw;                                                                 \
       w += dw * ((T)1.0 + stoch_value);                                                            \
     } else {                                                                                       \

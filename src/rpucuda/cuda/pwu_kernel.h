@@ -278,6 +278,33 @@ __device__ __forceinline__ void prepareFunctor(UpdateFunctor &, const param4_t &
   }
 
 /*********************************************************************************/
+/* Fast normal random numbers for the noise of the pulses
+
+   Same as curand_normal (Box-Muller, which gives two numbers at once, the second is kept in
+   the state for the next call), but with reduced precision. Computing accurate normal
+   numbers would otherwise dominate the time of the update:
+
+   -- The radius and the angle use 16 bits each, so that only one random integer is needed.
+      The largest possible absolute value is 4.85.
+   -- Uses the fast hardware approximations of log, sqrt, sin, and cos. */
+__device__ __forceinline__ float fastNormal(curandState *state) {
+  if (state->boxmuller_flag == EXTRA_FLAG_NORMAL) {
+    state->boxmuller_flag = 0;
+    return state->boxmuller_extra;
+  }
+  const uint32_t bits = curand(state);
+  // use the center of the bins, so that u is never 0 or 1
+  const float u = ((float)(bits >> 16) + 0.5f) * (1.0f / 65536.0f);
+  const float angle = ((float)(bits & 0xffff) + 0.5f) * (6.2831853f / 65536.0f);
+  const float radius_sq = -2.0f * __logf(u);
+  const float radius = radius_sq * rsqrtf(radius_sq);
+
+  state->boxmuller_extra = radius * __cosf(angle);
+  state->boxmuller_flag = EXTRA_FLAG_NORMAL;
+  return radius * __sinf(angle);
+}
+
+/*********************************************************************************/
 /*********************************************************************************/
 /* UPDATE Functor  */
 template <typename T> struct UpdateFunctorConstantStep {
@@ -309,7 +336,7 @@ template <typename T> struct UpdateFunctorConstantStep {
     // n is larger 0 in any case
     if (n == 1) {
       if (sigma > (T)0.0) {
-        T stoch_value = (T)curand_normal(&local_state);
+        T stoch_value = (T)fastNormal(&local_state);
         stoch_value *= sigma;
         w += dw * ((T)1.0 + stoch_value);
       } else {
@@ -317,7 +344,7 @@ template <typename T> struct UpdateFunctorConstantStep {
       }
     } else {
       if (sigma > (T)0.0) {
-        T stoch_value = (T)curand_normal(&local_state);
+        T stoch_value = (T)fastNormal(&local_state);
         stoch_value *= sigma;
         w += dw * (T)n * ((T)1.0 + rsqrt((T)n) * stoch_value); // rsqrt(x) = 1/sqrt(x) is faster
       } else {
@@ -461,12 +488,12 @@ __global__ void kernelUpdateWFunctor(
                                                                                                    \
       if (noise_std_dw > (T)0.0) {                                                                 \
         if (pos_n > 0) {                                                                           \
-          T stoch_value = (T)curand_normal(&local_state);                                          \
-          dw_pos += sqrt(dw_pos) * noise_std_dw;                                                   \
+          T stoch_value = (T)fastNormal(&local_state);                                             \
+          dw_pos += sqrt(dw_pos) * noise_std_dw * stoch_value;                                     \
         }                                                                                          \
         if (neg_n > 0) {                                                                           \
-          T stoch_value = (T)curand_normal(&local_state);                                          \
-          dw_neg += sqrt(dw_neg) * noise_std_dw;                                                   \
+          T stoch_value = (T)fastNormal(&local_state);                                             \
+          dw_neg += sqrt(dw_neg) * noise_std_dw * stoch_value;                                     \
         }                                                                                          \
       } dw_pos *= (T)par_4.y;                                                                      \
       dw_neg *= (T)par_4.w;                                                                        \

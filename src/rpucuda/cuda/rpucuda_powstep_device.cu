@@ -48,7 +48,7 @@ template <typename T> struct UpdateFunctorPowStep {
       T dw = scale * ((negative > 0) ? (T)__powf(x, gamma) : (T)__powf((T)1.0 - x, gamma));
 
       if (noise_std_dw > (T)0.0) {
-        T stoch_value = curand_normal(&local_state);
+        T stoch_value = fastNormal(&local_state);
         stoch_value *= noise_std_dw;
         w += dw * ((T)1.0 + stoch_value);
       } else {
@@ -60,7 +60,7 @@ template <typename T> struct UpdateFunctorPowStep {
     } else {
       if (noise_std_dw > (T)0.0) {
         for (int i_updates = 0; i_updates < n; i_updates++) {
-          T stoch_value = curand_normal(&local_state);
+          T stoch_value = fastNormal(&local_state);
           stoch_value *= noise_std_dw;
           T x = (wmax - w) / range;
           T dw = scale * ((negative > 0) ? (T)__powf(x, gamma) : (T)__powf((T)1.0 - x, gamma));
@@ -82,7 +82,7 @@ template <typename T> struct UpdateFunctorPowStep {
 
     // add update write noise onto apparent weight
     if (uw_std > (T)0.0) {
-      T stoch_value = curand_normal(&local_state);
+      T stoch_value = fastNormal(&local_state);
       apparent_weight = persistent_weight + uw_std * stoch_value;
     }
   }

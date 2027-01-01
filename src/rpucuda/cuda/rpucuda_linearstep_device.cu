@@ -38,7 +38,7 @@ template <typename T> struct UpdateFunctorLinearStepMult {
     // n is larger 0 in any case
     if (n == 1) {
       if (noise_std_dw > (T)0.0) {
-        T stoch_value = curand_normal(&local_state);
+        T stoch_value = fastNormal(&local_state);
         stoch_value *= noise_std_dw;
         w += (lin_a * w + lin_dw) * ((T)1.0 + stoch_value);
       } else {
@@ -49,7 +49,7 @@ template <typename T> struct UpdateFunctorLinearStepMult {
     } else {
       if (noise_std_dw > (T)0.0) {
         for (int i_updates = 0; i_updates < n; i_updates++) {
-          T stoch_value = (T)curand_normal(&local_state);
+          T stoch_value = (T)fastNormal(&local_state);
           stoch_value *= noise_std_dw;
           w += (lin_a * w + lin_dw) * ((T)1.0 + stoch_value);
           // better always check both bounds
@@ -68,7 +68,7 @@ template <typename T> struct UpdateFunctorLinearStepMult {
 
     // add update write noise onto apparent weight
     if (uw_std > (T)0.0) {
-      T stoch_value = (T)curand_normal(&local_state);
+      T stoch_value = (T)fastNormal(&local_state);
       apparent_weight = w + uw_std * stoch_value;
     }
   }
@@ -100,7 +100,7 @@ template <typename T> struct UpdateFunctorLinearStepAdd {
     // n is larger 0 in any case
     if (n == 1) {
       if (noise_std_dw > (T)0) {
-        T stoch_value = curand_normal(&local_state);
+        T stoch_value = fastNormal(&local_state);
         stoch_value *= noise_std_dw;
         w += lin_a * w + lin_dw * ((T)1.0 + stoch_value);
       } else {
@@ -111,7 +111,7 @@ template <typename T> struct UpdateFunctorLinearStepAdd {
     } else {
       if (noise_std_dw > (T)0.0) {
         for (int i_updates = 0; i_updates < n; i_updates++) {
-          T stoch_value = curand_normal(&local_state);
+          T stoch_value = fastNormal(&local_state);
           stoch_value *= noise_std_dw;
           w += lin_a * w + lin_dw * ((T)1.0 + stoch_value);
           w = (w > wmax) ? wmax : w;
@@ -127,7 +127,7 @@ template <typename T> struct UpdateFunctorLinearStepAdd {
     }
     // add update write noise onto apparent weight
     if (uw_std > (T)0.0) {
-      T stoch_value = curand_normal(&local_state);
+      T stoch_value = fastNormal(&local_state);
       apparent_weight = w + uw_std * stoch_value;
     }
   }

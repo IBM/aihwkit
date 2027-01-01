@@ -4,7 +4,7 @@
 #
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 
-"""Verify the update of the fast matrix A of AGAD / Chopped-TTv2 against a numpy model.
+"""Verify the pulsed update, mainly of the fast matrix A of AGAD / Chopped-TTv2.
 
 The tests protect changes of the (CUDA) update kernels. The numpy model applies every single
 pulse one after the other, for soft-bounds devices whose step size depends on the current state.
@@ -12,9 +12,11 @@ It thus has a different result as soon as the order of the pulses on a device is
 
 * Without noise and with pulse probability 1, all numbers have to agree.
 * With noise, or with random pulses, mean and variance over many devices have to agree.
+* The noise of a single pulse has to be normal distributed, including its tails.
 """
 
 from itertools import product
+from math import erfc, sqrt
 from typing import Any, Dict, NamedTuple, Tuple
 from unittest import SkipTest, TestCase
 
@@ -24,8 +26,10 @@ from torch import device as torch_device, from_numpy, manual_seed
 
 from aihwkit.simulator.configs import (
     ChoppedTransferCompound,
+    ConstantStepDevice,
     DynamicTransferCompound,
     IOParameters,
+    SingleRPUConfig,
     SoftBoundsReferenceDevice,
     UnitCellRPUConfig,
     UpdateParameters,
@@ -212,6 +216,17 @@ def case_name(func: Any, _: Any, param: Any) -> str:
     return func.__name__ + "_" + "_".join(str(arg) for arg in param.args)
 
 
+def assert_normal(test_case: TestCase, values: np.ndarray, use_cuda: bool) -> None:
+    """Independent standard normal values: compare the cumulative distribution with theory."""
+    values = values.ravel()
+    # the CPU version draws from a fixed list of normal numbers of this size
+    n_independent = values.size if use_cuda else min(values.size, 32768)
+    for threshold in np.arange(-4, 4.5, 0.5):
+        expected = erfc(-threshold / sqrt(2)) / 2
+        error = sqrt(expected * (1 - expected) / n_independent)
+        test_case.assertLess(abs(np.mean(values < threshold) - expected), 5 * error, threshold)
+
+
 DEVICES = [("agad", "cpu"), ("cttv2", "cpu"), ("agad", "cuda"), ("cttv2", "cuda")]
 
 
@@ -306,6 +321,23 @@ class TransferUpdateKernelTest(TestCase):
             self.assertLess(abs(correlation), 5 / np.sqrt(result.size))
 
     @parameterized.expand(DEVICES, name_func=case_name)
+    def test_noise_distribution(self, algorithm: str, device: str) -> None:
+        """The noise of a single pulse is normal distributed."""
+        setup = Setup(algorithm, device == "cuda", 1, noise=0.3, dtod=0.0)
+        # large enough to use the same random generators several times on the GPU
+        params, model = run_both(setup, (1024, 1024), 1, 1, constant_sign=True)
+        start = model.params["hidden_weights_0"]
+        reference = model.params["reference_0"]
+        step = params["hidden_weights_0"] - start
+        going_up = step > 0  # 1 + xi * 0.3 > 0 in nearly all cases, as is the soft-bounds factor
+        self.assertIn(round(going_up.mean(), 2), [0, 1])
+        bound, dw_min = ("max_bound_0", "dwmin_up_0")
+        if going_up.mean() < 0.5:
+            bound, dw_min, step = "min_bound_0", "dwmin_down_0", -step
+        factor = 1 - (start + reference) / model.params[bound]
+        assert_normal(self, (step / model.params[dw_min] - factor) / setup.noise, setup.use_cuda)
+
+    @parameterized.expand(DEVICES, name_func=case_name)
     def test_random_pulses(self, algorithm: str, device: str) -> None:
         """Statistics for pulse trains that are only partly filled."""
         chopper = algorithm == "agad"
@@ -327,6 +359,67 @@ class TransferUpdateKernelTest(TestCase):
         noise = (params["hidden_weights_0"] - persistent) / (write_noise * DW_MIN)
         self.assertLess(abs(noise.mean()), 5 / np.sqrt(noise.size))
         self.assertLess(abs(noise.std() - 1), 5 / np.sqrt(2 * noise.size))
+        assert_normal(self, noise, setup.use_cuda)
         for shift, axis in product([1, 2, 16, 32], [0, 1]):
             correlation = np.mean(noise * np.roll(noise, shift, axis=axis))
             self.assertLess(abs(correlation), 5 / np.sqrt(noise.size))
+
+
+class ConstantStepUpdateKernelTest(TestCase):
+    """Update of devices with constant step size, which has its own kernels."""
+
+    @parameterized.expand(
+        product(["cpu", "cuda"], [False, True], [(37, 211), (256, 256)], [32, 256]),
+        name_func=case_name,
+    )
+    def test_pulse_noise(
+        self, device: str, use_management: bool, shape: Tuple[int, int], m_batch: int
+    ) -> None:
+        """The number of pulses is exact, and the noise is independent for each pulse.
+
+        With pulse train management, the GPU packs the pulses of several vectors into one
+        number, so that it has pulses of both directions.
+        """
+        # pylint: disable=too-many-locals
+        if device == "cuda" and not cuda.is_compiled():
+            raise SkipTest("not compiled with CUDA support")
+
+        dw_min, noise, n_pulses = 1e-3, 0.3, 5
+        rpu_config = SingleRPUConfig(
+            device=ConstantStepDevice(
+                w_max=20.0,
+                w_min=-20.0,
+                w_max_dtod=0.0,
+                w_min_dtod=0.0,
+                dw_min=dw_min,
+                dw_min_dtod=0.0,
+                dw_min_std=noise,
+                up_down_dtod=0.0,
+            ),
+            update=UpdateParameters(
+                desired_bl=31 if use_management else n_pulses,
+                update_bl_management=use_management,
+                update_management=use_management,
+            ),
+        )
+        manual_seed(4321)
+        rng = np.random.default_rng(4321)
+        analog_tile = AnalogTileWithoutPeriphery(*shape, rpu_config)
+        if device == "cuda":
+            analog_tile = analog_tile.cuda()
+        analog_tile.set_learning_rate(dw_min * n_pulses)
+        analog_tile.tile.set_weights(from_numpy(np.zeros(shape, dtype=np.float32)))
+
+        n_updates, expected = 5, np.zeros(shape)
+        for _ in range(n_updates):
+            x_input = rng.choice([-1, 1], (m_batch, shape[1])).astype(np.float32)
+            d_input = rng.choice([-1, 1], (m_batch, shape[0])).astype(np.float32)
+            analog_tile.tile.update(
+                from_numpy(x_input).to(device), from_numpy(d_input).to(device), False
+            )
+            expected -= dw_min * n_pulses * d_input.T @ x_input
+
+        weights = analog_tile.tile.get_weights().cpu().numpy()
+        n_total = n_updates * m_batch * n_pulses
+        difference = (weights - expected) / (dw_min * noise * np.sqrt(n_total))
+        assert_normal(self, difference, device == "cuda")

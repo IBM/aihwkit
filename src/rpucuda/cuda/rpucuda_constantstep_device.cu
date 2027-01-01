@@ -37,7 +37,7 @@ template <typename T> struct UpdateFunctorConstantStepLargeNoise {
 
     // n is larger 0 in any case
     if (n == 1) { // short-cut without loop
-      float stoch_value = curand_normal(&local_state);
+      float stoch_value = fastNormal(&local_state);
       stoch_value *= sigma;
       w += dw * ((float)1.0 + stoch_value);
 
@@ -47,7 +47,7 @@ template <typename T> struct UpdateFunctorConstantStepLargeNoise {
     } else {
       for (int i = 0; i < n; i++) { // need to loop here because noise can be large and hit the
                                     // boundary and retract again because of sign reverse
-        float stoch_value = curand_normal(&local_state);
+        float stoch_value = fastNormal(&local_state);
         stoch_value *= sigma;
         w += dw * ((float)1.0 + stoch_value);
 
