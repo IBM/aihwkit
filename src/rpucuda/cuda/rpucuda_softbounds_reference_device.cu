@@ -17,7 +17,7 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
   T slope_down = (T)0.0;
   T slope_up = (T)0.0;
 
-  __device__ __forceinline__ void prepare(const param4_t &par_4) {
+  __device__ __forceinline__ void prepare(const param4_t &par_4, const T *) {
     T wmin = par_4.x; // [0]
     T wmax = par_4.z; // [2]
     slope_down = (wmin < (T)0.0) ? (T)par_4.y / wmin : (T)0.0;
@@ -87,7 +87,7 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceAdd {
   T slope_down = (T)0.0;
   T slope_up = (T)0.0;
 
-  __device__ __forceinline__ void prepare(const param4_t &par_4) {
+  __device__ __forceinline__ void prepare(const param4_t &par_4, const T *) {
     T wmin = par_4.x; // [0]
     T wmax = par_4.z; // [2]
     slope_down = (wmin < (T)0.0) ? (T)par_4.y / wmin : (T)0.0;

@@ -10,24 +10,24 @@
 
 namespace RPU {
 namespace {
-#define UPDATE_ONCE                                                                                \
-  {                                                                                                \
-    T z = (T)2.0 * w / b_diff * a + b;                                                             \
-    T y = (T)1.0 - A * (T)__expf(gamma * z);                                                       \
-    if (y > (T)0.0) {                                                                              \
-      if (noise_std_dw > (T)0.0) {                                                                 \
-        T stoch_value = fastNormal(&local_state);                                                  \
-        stoch_value *= noise_std_dw;                                                               \
-        w += y * (stoch_value + (T)1.0) * dw;                                                      \
-      } else {                                                                                     \
-        w += y * dw;                                                                               \
-      }                                                                                            \
-      w = (w > wmax) ? wmax : w;                                                                   \
-      w = (w < wmin) ? wmin : w;                                                                   \
-    }                                                                                              \
-  }
-
 template <typename T> struct UpdateFunctorExpStep {
+
+  // y = 1 - A * exp(gamma * z) with z = 2 * w / (wmax - wmin) * a + b is written as
+  // y = 1 - factor * exp(slope * w), where factor and slope are only computed once per weight
+  T factor_up = (T)0.0;
+  T factor_down = (T)0.0;
+  T slope_up = (T)0.0;
+  T slope_down = (T)0.0;
+
+  __device__ __forceinline__ void prepare(const param4_t &par_4, const T *global_pars) {
+    // global_pars order (A_down, A_up, gamma_down, gamma_up, a, b, write noise, ..)
+    T b_diff = (T)par_4.z - (T)par_4.x;
+    T z_slope = (b_diff > (T)0.0) ? (T)2.0 * global_pars[4] / b_diff : (T)0.0;
+    factor_up = global_pars[1] * (T)__expf(global_pars[3] * global_pars[5]);
+    factor_down = global_pars[0] * (T)__expf(-global_pars[2] * global_pars[5]);
+    slope_up = global_pars[3] * z_slope;
+    slope_down = -global_pars[2] * z_slope;
+  }
 
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
@@ -46,55 +46,69 @@ template <typename T> struct UpdateFunctorExpStep {
     UNUSED(global_params_count); // fixed anyway
     // par_4 order (min_bound, scale_down, max_bound, scale_up )
 
-    // global_pars see below
     T uw_std = global_pars[6];
     T wmax = par_4.z; //[2];
     T wmin = par_4.x; //[0];
-    T b_diff = (wmax - wmin);
+    if (wmax <= wmin) {
+      return; // only do something when bounds make sense
+    }
 
-    T &w = uw_std > (T)0.0 ? persistent_weight : apparent_weight;
+    const bool use_persistent = uw_std > (T)0.0;
+    // needs to be a copy. With a reference, the weight could not be kept in a register
+    T w = use_persistent ? persistent_weight : apparent_weight;
 
-    if (b_diff > (T)0.0) { // only do something when bounds make sense
+    // negative > 0 means going up here ...
+    T dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y); // [3], [1]
+    T factor = (negative > 0) ? factor_up : factor_down;
+    T slope = (negative > 0) ? slope_up : slope_down;
 
-      T A = negative ? global_pars[1] : global_pars[0];        // 1: up, 0: down
-      T gamma = negative ? global_pars[3] : (-global_pars[2]); // 3: up, 2 down
-      T a = global_pars[4];
-      T b = global_pars[5];
-      T dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y); // [3], [1]
-
-      // n is larger 0 in any case
-      if (n == 1) {
-        UPDATE_ONCE;
-      } else {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          UPDATE_ONCE;
+    // n is larger 0 in any case. Uses a single loop (not unrolled, and no special case for n == 1),
+    // so that the threads of a warp do their pulses together even if their n differs
+#pragma unroll 1
+    for (int i_updates = 0; i_updates < n; i_updates++) {
+      T y = (T)1.0 - factor * (T)__expf(slope * w);
+      if (y > (T)0.0) {
+        if (noise_std_dw > (T)0.0) {
+          T stoch_value = fastNormal(&local_state);
+          stoch_value *= noise_std_dw;
+          w += y * (stoch_value + (T)1.0) * dw;
+        } else {
+          w += y * dw;
         }
+        w = (w > wmax) ? wmax : w;
+        w = (w < wmin) ? wmin : w;
       }
-      // add update write noise onto apparent weight
-      if (uw_std > (T)0.0) {
-        T stoch_value = fastNormal(&local_state);
-        apparent_weight = persistent_weight + uw_std * stoch_value;
-      }
+    }
+
+    // add update write noise onto apparent weight
+    if (use_persistent) {
+      persistent_weight = w;
+      T stoch_value = fastNormal(&local_state);
+      apparent_weight = w + uw_std * stoch_value;
+    } else {
+      apparent_weight = w;
     }
   }
 };
-#undef UPDATE_ONCE
-
-#define UPDATE_ONCE_COMPLEX_NOISE                                                                  \
-  {                                                                                                \
-    T z = (T)2.0 * w / b_diff * a + b;                                                             \
-    T y = (T)1.0 - A * (T)__expf(gamma * z);                                                       \
-    if (y > (T)0.0) {                                                                              \
-      T dw_act = y * dw;                                                                           \
-      T stoch_value = fastNormal(&local_state);                                                    \
-      stoch_value *= noise_std_dw * (fabs(dw_act) + dw_std_add + dw_std_slope * fabs(w));          \
-      w += dw_act + stoch_value;                                                                   \
-      w = (w > wmax) ? wmax : w;                                                                   \
-      w = (w < wmin) ? wmin : w;                                                                   \
-    }                                                                                              \
-  }
 
 template <typename T> struct UpdateFunctorExpStepComplexNoise {
+
+  // y = 1 - A * exp(gamma * z) with z = 2 * w / (wmax - wmin) * a + b is written as
+  // y = 1 - factor * exp(slope * w), where factor and slope are only computed once per weight
+  T factor_up = (T)0.0;
+  T factor_down = (T)0.0;
+  T slope_up = (T)0.0;
+  T slope_down = (T)0.0;
+
+  __device__ __forceinline__ void prepare(const param4_t &par_4, const T *global_pars) {
+    // global_pars order (A_down, A_up, gamma_down, gamma_up, a, b, write noise, ..)
+    T b_diff = (T)par_4.z - (T)par_4.x;
+    T z_slope = (b_diff > (T)0.0) ? (T)2.0 * global_pars[4] / b_diff : (T)0.0;
+    factor_up = global_pars[1] * (T)__expf(global_pars[3] * global_pars[5]);
+    factor_down = global_pars[0] * (T)__expf(-global_pars[2] * global_pars[5]);
+    slope_up = global_pars[3] * z_slope;
+    slope_down = -global_pars[2] * z_slope;
+  }
 
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
@@ -111,43 +125,51 @@ template <typename T> struct UpdateFunctorExpStepComplexNoise {
   {
     UNUSED(par_2);               // no used here
     UNUSED(global_params_count); // fixed anyway
-
     // par_4 order (min_bound, scale_down, max_bound, scale_up )
-    // global_pars see below
+
     T uw_std = global_pars[6];
     T dw_std_add = global_pars[7];
     T dw_std_slope = global_pars[8];
-    T wmax = (T)par_4.z; //[2];
-    T wmin = (T)par_4.x; //[0];
-    T b_diff = (wmax - wmin);
+    T wmax = par_4.z; //[2];
+    T wmin = par_4.x; //[0];
+    if (wmax <= wmin) {
+      return; // only do something when bounds make sense
+    }
 
-    T &w = uw_std > (T)0.0 ? persistent_weight : apparent_weight;
+    const bool use_persistent = uw_std > (T)0.0;
+    // needs to be a copy. With a reference, the weight could not be kept in a register
+    T w = use_persistent ? persistent_weight : apparent_weight;
 
-    if (b_diff > (T)0.0) { // only do something when bounds make sense
+    // negative > 0 means going up here ...
+    T dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y); // [3], [1]
+    T factor = (negative > 0) ? factor_up : factor_down;
+    T slope = (negative > 0) ? slope_up : slope_down;
 
-      T A = negative ? global_pars[1] : global_pars[0];        // 1: up, 0: down
-      T gamma = negative ? global_pars[3] : (-global_pars[2]); // 3: up, 2 down
-      T a = global_pars[4];
-      T b = global_pars[5];
-      T dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y); // [3], [1]
-
-      // n is larger 0 in any case
-      if (n == 1) {
-        UPDATE_ONCE_COMPLEX_NOISE;
-      } else {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          UPDATE_ONCE_COMPLEX_NOISE;
-        }
-      }
-      // add update write noise onto apparent weight
-      if (uw_std > (T)0.0) {
+    // n is larger 0 in any case. Uses a single loop (not unrolled, and no special case for n == 1),
+    // so that the threads of a warp do their pulses together even if their n differs
+#pragma unroll 1
+    for (int i_updates = 0; i_updates < n; i_updates++) {
+      T y = (T)1.0 - factor * (T)__expf(slope * w);
+      if (y > (T)0.0) {
+        T dw_act = y * dw;
         T stoch_value = fastNormal(&local_state);
-        apparent_weight = persistent_weight + uw_std * stoch_value;
+        stoch_value *= noise_std_dw * (fabs(dw_act) + dw_std_add + dw_std_slope * fabs(w));
+        w += dw_act + stoch_value;
+        w = (w > wmax) ? wmax : w;
+        w = (w < wmin) ? wmin : w;
       }
+    }
+
+    // add update write noise onto apparent weight
+    if (use_persistent) {
+      persistent_weight = w;
+      T stoch_value = fastNormal(&local_state);
+      apparent_weight = w + uw_std * stoch_value;
+    } else {
+      apparent_weight = w;
     }
   }
 };
-#undef UPDATE_ONCE_COMPLEX_NOISE
 
 } // namespace
 

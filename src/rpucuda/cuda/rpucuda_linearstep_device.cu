@@ -28,15 +28,19 @@ template <typename T> struct UpdateFunctorLinearStepMult {
     UNUSED(global_params_count); // fixed
     // negative > 0 means going up here ...
     T uw_std = *write_noise_std;
-    T lin_dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);        //[3], [1]
-    T lin_a = (negative > 0) ? ((T)lin_slope.y) : (-(T)lin_slope.x); // [1],[0]
+    T lin_dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);        // [3], [1]
+    T lin_a = (negative > 0) ? ((T)lin_slope.y) : (-(T)lin_slope.x); // [1], [0]
     T wmax = par_4.z;                                                // [2]
     T wmin = par_4.x;                                                // [0]
 
-    T &w = uw_std > (T)0.0 ? persistent_weight : apparent_weight;
+    const bool use_persistent = uw_std > (T)0.0;
+    // needs to be a copy. With a reference, the weight could not be kept in a register
+    T w = use_persistent ? persistent_weight : apparent_weight;
 
-    // n is larger 0 in any case
-    if (n == 1) {
+    // n is larger 0 in any case. Uses a single loop (not unrolled, and no special case for n == 1),
+    // so that the threads of a warp do their pulses together even if their n differs
+#pragma unroll 1
+    for (int i_updates = 0; i_updates < n; i_updates++) {
       if (noise_std_dw > (T)0.0) {
         T stoch_value = fastNormal(&local_state);
         stoch_value *= noise_std_dw;
@@ -44,32 +48,18 @@ template <typename T> struct UpdateFunctorLinearStepMult {
       } else {
         w += lin_a * w + lin_dw;
       }
+      // better always check both bounds
       w = (w > wmax) ? wmax : w;
       w = (w < wmin) ? wmin : w;
-    } else {
-      if (noise_std_dw > (T)0.0) {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          T stoch_value = (T)fastNormal(&local_state);
-          stoch_value *= noise_std_dw;
-          w += (lin_a * w + lin_dw) * ((T)1.0 + stoch_value);
-          // better always check both bounds
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      } else {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          w += lin_a * w + lin_dw;
-          // better always check both bounds
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      }
     }
 
     // add update write noise onto apparent weight
-    if (uw_std > (T)0.0) {
-      T stoch_value = (T)fastNormal(&local_state);
+    if (use_persistent) {
+      persistent_weight = w;
+      T stoch_value = fastNormal(&local_state);
       apparent_weight = w + uw_std * stoch_value;
+    } else {
+      apparent_weight = w;
     }
   }
 };
@@ -90,45 +80,40 @@ template <typename T> struct UpdateFunctorLinearStepAdd {
 
     UNUSED(global_params_count); // fixed
 
+    // negative > 0 means going up here ...
     T uw_std = *write_noise_std;
-    T lin_dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);        // [3] [1]
-    T lin_a = (negative > 0) ? ((T)lin_slope.y) : (-(T)lin_slope.x); //[1],[0]
-    T &w = uw_std > (T)0.0 ? persistent_weight : apparent_weight;
-    T wmax = (T)par_4.z; // [2]
-    T wmin = (T)par_4.x; // [0]
+    T lin_dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);        // [3], [1]
+    T lin_a = (negative > 0) ? ((T)lin_slope.y) : (-(T)lin_slope.x); // [1], [0]
+    T wmax = par_4.z;                                                // [2]
+    T wmin = par_4.x;                                                // [0]
 
-    // n is larger 0 in any case
-    if (n == 1) {
-      if (noise_std_dw > (T)0) {
+    const bool use_persistent = uw_std > (T)0.0;
+    // needs to be a copy. With a reference, the weight could not be kept in a register
+    T w = use_persistent ? persistent_weight : apparent_weight;
+
+    // n is larger 0 in any case. Uses a single loop (not unrolled, and no special case for n == 1),
+    // so that the threads of a warp do their pulses together even if their n differs
+#pragma unroll 1
+    for (int i_updates = 0; i_updates < n; i_updates++) {
+      if (noise_std_dw > (T)0.0) {
         T stoch_value = fastNormal(&local_state);
         stoch_value *= noise_std_dw;
         w += lin_a * w + lin_dw * ((T)1.0 + stoch_value);
       } else {
         w += lin_a * w + lin_dw;
       }
+      // better always check both bounds
       w = (w > wmax) ? wmax : w;
       w = (w < wmin) ? wmin : w;
-    } else {
-      if (noise_std_dw > (T)0.0) {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          T stoch_value = fastNormal(&local_state);
-          stoch_value *= noise_std_dw;
-          w += lin_a * w + lin_dw * ((T)1.0 + stoch_value);
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      } else {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          w += lin_a * w + lin_dw;
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      }
     }
+
     // add update write noise onto apparent weight
-    if (uw_std > (T)0.0) {
+    if (use_persistent) {
+      persistent_weight = w;
       T stoch_value = fastNormal(&local_state);
       apparent_weight = w + uw_std * stoch_value;
+    } else {
+      apparent_weight = w;
     }
   }
 };

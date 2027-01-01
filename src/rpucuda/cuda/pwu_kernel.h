@@ -237,15 +237,18 @@ DEFINE_GETNFROMCOUNT64(1, data &= neg; neg = ~0;);
 #undef DEFINE_GETNFROMCOUNT64
 #undef COMMA
 
-// Functors can implement "prepare(par_4)" to pre-compute values for the current weight, which are
-// then used for all its pulses. It is called once after the parameters of the weight are loaded.
-template <typename UpdateFunctor>
-__device__ __forceinline__ auto prepareFunctor(UpdateFunctor &up_fun, const param4_t &par_4, int)
-    -> decltype(up_fun.prepare(par_4)) {
-  up_fun.prepare(par_4);
+// Functors can implement "prepare(par_4, global_par)" to pre-compute values for the current weight,
+// which are then used for all its pulses. It is called once after the parameters of the weight are
+// loaded.
+template <typename T, typename UpdateFunctor>
+__device__ __forceinline__ auto
+prepareFunctor(UpdateFunctor &up_fun, const param4_t &par_4, const T *global_par, int)
+    -> decltype(up_fun.prepare(par_4, global_par)) {
+  up_fun.prepare(par_4, global_par);
 }
-template <typename UpdateFunctor>
-__device__ __forceinline__ void prepareFunctor(UpdateFunctor &, const param4_t &, long) {}
+template <typename T, typename UpdateFunctor>
+__device__ __forceinline__ void prepareFunctor(UpdateFunctor &, const param4_t &, const T *, long) {
+}
 
 #define RPU_FUNCTOR_INIT_VARS                                                                      \
   T w = 0;                                                                                         \
@@ -274,7 +277,7 @@ __device__ __forceinline__ void prepareFunctor(UpdateFunctor &, const param4_t &
     if (use_par_1) {                                                                               \
       par_1 = params_1[idx];                                                                       \
     }                                                                                              \
-    prepareFunctor(up_fun, par_4, 0);                                                              \
+    prepareFunctor(up_fun, par_4, global_par, 0);                                                  \
   }
 
 // loads the random state if not yet done. Use "has_state" to decide whether it needs to be saved

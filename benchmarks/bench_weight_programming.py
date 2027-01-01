@@ -52,7 +52,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--n-states", type=float, default=50)
     parser.add_argument("--reference-std", type=float, default=0.0, help="offset (sigma_r)")
     parser.add_argument("--transfer-every", type=float, default=5, help="in number of vectors")
-    parser.add_argument("--tail-weightening", type=float, default=5.0, help="only for AGAD")
+    parser.add_argument("--tail-weightening", type=float, default=1.0, help="only for AGAD")
     parser.add_argument("--learning-rate", type=float, default=0.1)
     parser.add_argument(
         "--sgd-learning-rate", type=float, default=0.5, help="divided by the matrix size"
@@ -60,6 +60,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--n-vectors", type=int, help="number of inputs, the same for all sizes")
     parser.add_argument("--n-sweeps", type=float, default=100, help="read-outs of each column of A")
     parser.add_argument("--min-vectors", type=int, default=50000, help="for the small matrices")
+    parser.add_argument("--n-seeds", type=int, default=1, help="average over device variations")
     parser.add_argument("--io-noise", action="store_true", help="use the IO of the presets")
     parser.add_argument("--phase-steps", type=int, default=100, help="steps to time the phases")
     parser.add_argument("--n-evaluations", type=int, default=10, help="points of the error curve")
@@ -69,13 +70,14 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def create_rpu_config(name: str, args: argparse.Namespace) -> Any:
+def create_rpu_config(name: str, args: argparse.Namespace, seed: int) -> Any:
     """Parameters of Fig. 4."""
     rpu_config = CONFIGS[name]()
     use_paper_settings(name, rpu_config, args.n_states)
     compound = rpu_config.device
     devices = [compound] if name == "single" else compound.unit_cell_devices
-    for device in devices:
+    for i, device in enumerate(devices):
+        device.construction_seed = 100 * seed + i + 1
         device.up_down_dtod = 0.1
         device.reference_std = args.reference_std
     devices[-1].w_max_dtod = 0.0
@@ -87,7 +89,7 @@ def create_rpu_config(name: str, args: argparse.Namespace) -> Any:
         compound.transfer_every = args.transfer_every
         if not args.io_noise:
             compound.transfer_forward = IOParameters(is_perfect=True)
-    if name == "agad":  # beta = 0.5 in the paper is tail_weightening * in_chop_prob
+    if name == "agad":
         compound.tail_weightening = args.tail_weightening
     return rpu_config
 
@@ -95,13 +97,15 @@ def create_rpu_config(name: str, args: argparse.Namespace) -> Any:
 class WeightProgramming:
     """One matrix that learns the target weights."""
 
-    def __init__(self, name: str, size: int, args: argparse.Namespace):
+    def __init__(self, name: str, size: int, args: argparse.Namespace, seed: int = 0):
         self.args = args
         self.size = size
         self.device = torch.device(args.device)
-        torch.manual_seed(1)
+        torch.manual_seed(1)  # same target and inputs for all learning rules and devices
         self.target = TARGET_STD * torch.randn(size, size, device=self.device)
-        self.analog_tile = AnalogTileWithoutPeriphery(size, size, create_rpu_config(name, args))
+        self.analog_tile = AnalogTileWithoutPeriphery(
+            size, size, create_rpu_config(name, args, seed)
+        )
         self.analog_tile.tile.set_weights(torch.zeros(size, size))
         is_sgd = name == "single"
         self.analog_tile.set_learning_rate(
@@ -199,7 +203,10 @@ def main() -> None:
     results = []
     for size in args.sizes:
         for name in args.configs:
-            result = {"config": name, "size": size, **WeightProgramming(name, size, args).run()}
+            runs = [WeightProgramming(name, size, args, i).run() for i in range(args.n_seeds)]
+            errors = [run["error"] for run in runs]
+            result = {"config": name, "size": size, **runs[0], "errors": errors}
+            result["error"] = statistics.mean(errors)
             results.append(result)
             values = [result["error"], result["time_s"], *result["phases_ms"].values()]
             print(
