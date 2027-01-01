@@ -9,11 +9,14 @@
 #include <mutex>
 
 #if defined RPU_TORCH_CUDA_BUFFERS
-#include <ATen/ATen.h>
 #define RPU_CUB_NS_QUALIFIER ::cub::
 #endif
 
 namespace RPU {
+
+#if defined RPU_TORCH_CUDA_BUFFERS
+struct TorchBuffer; // holds the at::Tensor, defined in cuda_buffer.cu
+#endif
 
 class CudaContext;
 typedef CudaContext *CudaContextPtr;
@@ -45,7 +48,7 @@ public:
 
 private:
 #if defined RPU_TORCH_CUDA_BUFFERS
-  at::Tensor buffer_;
+  std::shared_ptr<TorchBuffer> buffer_ = nullptr;
   CudaContextPtr tmp_context_ = nullptr;
 #else
   std::unique_ptr<CudaArray<T>> buffer_ = nullptr;

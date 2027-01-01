@@ -6,13 +6,23 @@
 
 #include "cuda_buffer.h"
 #include "cuda_util.h"
+#if defined(RPU_TORCH_CUDA_BUFFERS)
+#include <ATen/ATen.h>
+#endif
 
 namespace RPU {
 
 #if defined(RPU_TORCH_CUDA_BUFFERS)
 
+struct TorchBuffer {
+  at::Tensor tensor;
+};
+
 template <typename T> void CudaBuffer<T>::print(size_t size) const {
-  auto values = buffer_.cpu();
+  if (!buffer_) {
+    return;
+  }
+  auto values = buffer_->tensor.cpu();
 
   size_t n = values.numel() > size ? size : values.numel();
   for (size_t i = 0; i < n; ++i) {
@@ -27,7 +37,8 @@ template <typename T> void CudaBuffer<T>::print(size_t size) const {
 template <typename T> T *CudaBuffer<T>::get(CudaContextPtr c, size_t size) {
   mutex_.lock(); // need to be explicitely released to avoid multi-threading issues
 
-  if (buffer_.numel() < size || c->getGPUId() != buffer_.device().index()) {
+  if (!buffer_ || (size_t)buffer_->tensor.numel() < size ||
+      c->getGPUId() != buffer_->tensor.device().index()) {
     // Build the buffers.
     std::vector<int64_t> dims{(signed long)size};
     auto options = at::TensorOptions().device(at::kCUDA, c->getGPUId()).requires_grad(false);
@@ -43,20 +54,20 @@ template <typename T> T *CudaBuffer<T>::get(CudaContextPtr c, size_t size) {
       options = options.dtype(at::kFloat);
     }
     c->synchronize();
-    buffer_ = at::empty(dims, options);
+    buffer_ = std::make_shared<TorchBuffer>(TorchBuffer{at::empty(dims, options)});
   }
   tmp_context_ = c;
 #ifdef RPU_DEFINE_CUDA_HALF_ARRAY
   if (std::is_same<T, half_t>::value) {
-    return reinterpret_cast<T *>(buffer_.template data_ptr<at::Half>());
+    return reinterpret_cast<T *>(buffer_->tensor.template data_ptr<at::Half>());
   }
 #endif
-  return buffer_.template data_ptr<T>();
+  return buffer_->tensor.template data_ptr<T>();
 }
 
 // copy constructor
 template <typename T> CudaBuffer<T>::CudaBuffer(const CudaBuffer<T> &other) {
-  if (other.buffer_.numel() > 0) {
+  if (other.buffer_) {
     buffer_ = other.buffer_;
   }
 }
@@ -65,7 +76,7 @@ template <typename T> void CudaBuffer<T>::release() {
   // explicitly delete to save memory (memory is cached in torch)
   if (tmp_context_ != nullptr) {
     tmp_context_->synchronize();
-    buffer_ = at::empty(std::vector<int64_t>{});
+    buffer_ = nullptr;
     tmp_context_ = nullptr;
   }
   mutex_.unlock();

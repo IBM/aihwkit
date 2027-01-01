@@ -4,6 +4,12 @@
 
 set(python_module_name rpu_base)
 
+# pybind11 enables link-time optimization of the bindings by default, which slows
+# down each rebuild but does not optimize the (separately compiled) simulator.
+if(NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION)
+  set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
+endif()
+
 file(GLOB RPU_BINDINGS_SRCS rpu_base_src/*.cpp)
 pybind11_add_module(${python_module_name} MODULE ${RPU_BINDINGS_SRCS})
 target_link_libraries(${python_module_name} PRIVATE torch_python)

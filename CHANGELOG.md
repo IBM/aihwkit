@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog], and this project adheres to
 * Compile the C++/CUDA library with `pip install -e . --no-build-isolation`, optionally with CUDA (`USE_CUDA=ON`) for the detected GPU architectures, and with `cmake` options passed through the `CMAKE_ARGS` environment variable
 * Support Apple's Accelerate framework as BLAS backend on macOS with `-DRPU_BLAS=Accelerate`
 
+### Changed
+
+* Reduce the compile time of CUDA builds: include the torch headers only where needed, compile the kernels of `bit_line_maker.cu` in parallel, and disable link-time optimization of the Python bindings
+
 ### Fixed
 
 * Support `scikit-build` 1.x, and stop with a clear message if it is missing when installing with `--no-build-isolation`

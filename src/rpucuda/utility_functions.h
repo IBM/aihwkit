@@ -12,9 +12,6 @@
 #include <string.h>
 #include <unordered_map>
 #include <vector>
-#ifdef RPU_USE_WITH_TORCH
-#include <ATen/ATen.h>
-#endif
 
 // NOTE: fp16 only available for CUDA
 #ifdef RPU_USE_CUDA

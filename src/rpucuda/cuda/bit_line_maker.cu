@@ -4,6 +4,14 @@
  * Licensed under the MIT license. See LICENSE file in the project root for details.
  */
 
+// The explicit instantiations of BitLineMaker<T>::makeCounts at the end of this
+// file generate many kernels. To compile them in parallel, they are distributed
+// over several compilation units: bit_line_maker_part<N>.cu defines RPU_BLM_PART
+// as N and includes this file. Everything else is only compiled in part 0.
+#ifndef RPU_BLM_PART
+#define RPU_BLM_PART 0
+#endif
+
 #include "bit_line_maker.h"
 
 #include <bitset>
@@ -247,6 +255,7 @@ __device__ __forceinline__ void getCountsSimpleLoop(
     atomicAdd(&PTR[0], (uint32_t)1);                                                               \
   }
 
+#if RPU_BLM_PART == 0
 namespace test_helper {
 // helper function for debugging
 
@@ -321,6 +330,7 @@ void checkCounts(
   delete[] host_d_input;
 }
 } // namespace test_helper
+#endif
 
 /******************************************************************************
  * COUNT KERNELS *
@@ -404,6 +414,7 @@ __global__ void kernelUpdateGetCounts_Linear(
   }
 }
 
+#if RPU_BLM_PART == 0
 namespace test_helper {
 
 template <typename T, int ITEMS_PER_THREAD>
@@ -484,6 +495,7 @@ template int debugKernelUpdateGetCounts_Linear<half_t, 32>(
 #endif
 
 } // namespace test_helper
+#endif
 
 // *********************************************************************************
 // kernelUpdateGetCountsBatch_Loop2
@@ -622,6 +634,7 @@ __global__ void kernelUpdateGetCountsBatch_Loop2(
   NUMBER_OF_ZEROS_FINALIZE(d_noz, threadIdx.x == 0);
 }
 
+#if RPU_BLM_PART == 0
 namespace test_helper {
 template <typename T>
 int debugKernelUpdateGetCountsBatch_Loop2(
@@ -668,6 +681,7 @@ template int debugKernelUpdateGetCountsBatch_Loop2<half_t>(
 #endif
 
 } // namespace test_helper
+#endif
 
 // *********************************************************************************
 // kernelUpdateGetCountsBatch_SimpleLoop2
@@ -1101,6 +1115,7 @@ __global__ void kernelUpdateGetCountsBatch_SimpleLoop2(
   NUMBER_OF_ZEROS_FINALIZE(d_noz, threadIdx.x == 0 && tid >= tid_nx);
 }
 
+#if RPU_BLM_PART == 0
 namespace test_helper {
 template <typename T>
 int debugKernelUpdateGetCountsBatch_SimpleLoop2(
@@ -1145,6 +1160,7 @@ template int debugKernelUpdateGetCountsBatch_SimpleLoop2<half_t>(
 #endif
 
 } // namespace test_helper
+#endif
 
 // *********************************************************************************
 // kernelUpdateGetCounts_Loop2
@@ -1210,6 +1226,7 @@ __global__ void kernelUpdateGetCounts_Loop2(
   NUMBER_OF_ZEROS_FINALIZE(d_noz, threadIdx.x == 0);
 }
 
+#if RPU_BLM_PART == 0
 namespace test_helper {
 template <typename T>
 int debugKernelUpdateGetCounts_Loop2(
@@ -1253,6 +1270,7 @@ template int debugKernelUpdateGetCounts_Loop2<half_t>(
 #endif
 
 } // namespace test_helper
+#endif
 
 // *********************************************************************************
 // kernelUpdateGetImplicitPulses
@@ -1355,6 +1373,7 @@ __global__ void kernelUpdateGetCountsBatchImplicit(
   NUMBER_OF_ZEROS_FINALIZE(d_noz, tid >= tid_nx && threadIdx.x == 0);
 }
 
+#if RPU_BLM_PART == 0
 namespace test_helper {
 template <typename T>
 int debugKernelUpdateGetCountsBatchImplicit(
@@ -1400,13 +1419,11 @@ template int debugKernelUpdateGetCountsBatchImplicit<half_t>(
 #endif
 
 } // namespace test_helper
+#endif
 
 /****************************************************************************************************************/
 /* BITLINEMAKER */
 /******************************************************************************************************************/
-
-#define RPU_BLM_ITEMS_PER_THREAD 4
-#define RPU_BLM_BL_TO_SELECT_SIMPLE_LOOP 0
 
 template <typename T>
 BitLineMaker<T>::BitLineMaker(CudaContextPtr c, int x_size, int d_size)
@@ -1930,18 +1947,6 @@ template <typename T> void BitLineMaker<T>::getAverageLogAbsMax(T &m_x, T &m_d) 
   umh_->getAverageLogAbsMax(m_x, m_d, current_m_batch_);
 }
 
-#define RPU_BLM_START_KERNEL_LINEAR(ITEM_PER_THREAD)                                               \
-  int n = (Kplus1 / ITEM_PER_THREAD);                                                              \
-  int nblocks = context_->getNBlocks(x_size_ * n, nthreads_);                                      \
-  kernelUpdateGetCounts_Linear<T, ITEM_PER_THREAD><<<nblocks, nthreads_, 0, s>>>(                  \
-      x_in, x_size_, B, dev_x_counts_->getData(), nullptr, Kplus1,                                 \
-      context_->getRandomStates(nthreads_ * nblocks), res, sr);                                    \
-                                                                                                   \
-  nblocks = context_->getNBlocks(d_size_ * n, nthreads_);                                          \
-  kernelUpdateGetCounts_Linear<T, ITEM_PER_THREAD><<<nblocks, nthreads_, 0, s>>>(                  \
-      d_in, d_size_, A, dev_d_counts_->getData(), dev_d_noz, Kplus1,                               \
-      context_->getRandomStates(nthreads_ * nblocks), res, sr);
-
 template <typename T>
 template <typename XInputIteratorT, typename DInputIteratorT>
 void BitLineMaker<T>::makeCounts(
@@ -2078,88 +2083,45 @@ void BitLineMaker<T>::makeCounts(
       RPU_FATAL("Expects to be NOT in floating point mode!");
     }
 
-    int Kplus1 = current_BL_ + 1;
-    bool possible_linear = (Kplus1 <= 32) && ((32 % Kplus1) == 0);
-    // always do simple_loop: fastest in any case
-    bool simple_loop = (Kplus1 > RPU_BLM_BL_TO_SELECT_SIMPLE_LOOP) || um_if;
-    simple_loop |= use_bo64 == 1; // direct bo64 only supported in simple loop
+    // always use the simple loop: fastest in any case, and the only kernel that
+    // supports update management and direct bo64
+    int m = (d_size_ + x_size_) * m_batch;
+    int nblocks = context_->getNBlocks(m, nthreads_);
+    nblocks = MAX(MIN(max_block_count_, nblocks), 2);
 
-    if ((m_batch == 1) && (possible_linear && (!simple_loop))) {
+    if (use_bo64 == 1) {
 
-      if (!possible_linear) {
+      // need to set buffers to zero
+      dev_x_counts_bo64_->setConst(0);
+      dev_d_counts_bo64_->setConst(0);
 
-        // one block  is a little bit faster than TWOBLOCKS
-        int nblocks = context_->getNBlocks(MAX(d_size_, x_size_) * 32, nthreads_);
-
-        kernelUpdateGetCounts_Loop2<<<nblocks, nthreads_, 0, s>>>(
-            x_in, x_size_, B, dev_x_counts_->getData(), d_in, d_size_, A, dev_d_counts_->getData(),
-            dev_d_noz, Kplus1, context_->getRandomStates(nthreads_ * nblocks), res, sr);
-
-      } else {
-        // fast path for smaller K values (needs to be K<=32! and (K + 1) % 2 == 0)
-
-        if ((Kplus1 % RPU_BLM_ITEMS_PER_THREAD) != 0) {
-          // just set to 2 (smallest possible)
-          RPU_BLM_START_KERNEL_LINEAR(2);
-        } else {
-          RPU_BLM_START_KERNEL_LINEAR(RPU_BLM_ITEMS_PER_THREAD);
-        }
+      kagg_t *Kc_values = nullptr;
+      kagg_t *Kn = nullptr;
+      if (current_ublm_) {
+        Kc_values = umh_->getKcValueData();
+        Kn = umh_->getKnData(current_ublm_, m_batch);
       }
-
+      auto *random_states = context_->getRandomStates(nthreads_ * nblocks);
+      RPU_BLM_SWITCH_TRANS_TEMPLATE_UM(
+          x_trans, d_trans, out_trans, current_um_, current_ublm_,
+          kernelUpdateGetCountsBatch_SimpleLoop2,
+          (x_in, x_size_, B, dev_x_counts_bo64_->getData(), d_in, d_size_, A,
+           dev_d_counts_bo64_->getData(), dev_d_noz, current_BL_ + 1, m_batch, random_states, res,
+           sr, scale_values, K_values, lr / weight_granularity, Kc_values, Kn));
     } else {
-      // batch or single batch with simple loop
 
-      if (simple_loop) {
+      // need to set buffers to zero for zero short-cut
+      dev_x_counts_->setConst(0);
+      dev_d_counts_->setConst(0);
 
-        int m = (d_size_ + x_size_) * m_batch;
-        int nblocks = context_->getNBlocks(m, nthreads_);
-        nblocks = MAX(MIN(max_block_count_, nblocks), 2);
-
-        if (use_bo64 == 1) {
-
-          // need to set buffers to zero
-          dev_x_counts_bo64_->setConst(0);
-          dev_d_counts_bo64_->setConst(0);
-
-          kagg_t *Kc_values = nullptr;
-          kagg_t *Kn = nullptr;
-          if (current_ublm_) {
-            Kc_values = umh_->getKcValueData();
-            Kn = umh_->getKnData(current_ublm_, m_batch);
-          }
-          auto *random_states = context_->getRandomStates(nthreads_ * nblocks);
-          RPU_BLM_SWITCH_TRANS_TEMPLATE_UM(
-              x_trans, d_trans, out_trans, current_um_, current_ublm_,
-              kernelUpdateGetCountsBatch_SimpleLoop2,
-              (x_in, x_size_, B, dev_x_counts_bo64_->getData(), d_in, d_size_, A,
-               dev_d_counts_bo64_->getData(), dev_d_noz, current_BL_ + 1, m_batch, random_states,
-               res, sr, scale_values, K_values, lr / weight_granularity, Kc_values, Kn));
-        } else {
-
-          // need to set buffers to zero for zero short-cut
-          dev_x_counts_->setConst(0);
-          dev_d_counts_->setConst(0);
-
-          RPU_BLM_SWITCH_TRANS_TEMPLATE_UM(
-              x_trans, d_trans, out_trans, current_um_, current_ublm_,
-              kernelUpdateGetCountsBatch_SimpleLoop2,
-              (x_in, x_size_, B, dev_x_counts_->getData(), d_in, d_size_, A,
-               dev_d_counts_->getData(), dev_d_noz, current_BL_ + 1, m_batch,
-               context_->getRandomStates(nthreads_ * nblocks), res, sr, scale_values, K_values,
-               lr / weight_granularity));
-        }
-      } else {
-        int m = MAX(d_size_, x_size_) * m_batch * 32;
-        int nblocks = context_->getNBlocks(m, nthreads_);
-        nblocks = MIN(max_block_count_, nblocks);
-
-        RPU_BLM_SWITCH_TRANS_TEMPLATE(
-            x_trans, d_trans, out_trans, kernelUpdateGetCountsBatch_Loop2,
-            (x_in, x_size_, B, dev_x_counts_->getData(), d_in, d_size_, A, dev_d_counts_->getData(),
-             dev_d_noz, current_BL_ + 1, m_batch, context_->getRandomStates(nthreads_ * nblocks),
-             res, sr), );
-      }
+      RPU_BLM_SWITCH_TRANS_TEMPLATE_UM(
+          x_trans, d_trans, out_trans, current_um_, current_ublm_,
+          kernelUpdateGetCountsBatch_SimpleLoop2,
+          (x_in, x_size_, B, dev_x_counts_->getData(), d_in, d_size_, A, dev_d_counts_->getData(),
+           dev_d_noz, current_BL_ + 1, m_batch, context_->getRandomStates(nthreads_ * nblocks), res,
+           sr, scale_values, K_values, lr / weight_granularity));
     }
+
     // translate to BO64 if necessary
     if (use_bo64 > 1) {
       umh_->translateTransToBatchOrder64(
@@ -2192,6 +2154,7 @@ void BitLineMaker<T>::dumpExtra(RPU::state_t &extra, const std::string prefix) {
 template <typename T>
 void BitLineMaker<T>::loadExtra(const RPU::state_t &extra, const std::string prefix, bool strict) {}
 
+#if RPU_BLM_PART == 0
 template class BitLineMaker<float>;
 #ifdef RPU_USE_DOUBLE
 template class BitLineMaker<double>;
@@ -2199,97 +2162,65 @@ template class BitLineMaker<double>;
 #ifdef RPU_USE_FP16
 template class BitLineMaker<half_t>;
 #endif
+#endif
 
 #define RPU_BLM_ITER_TEMPLATE(NUM_T, XITERT, DITERT)                                               \
   template void BitLineMaker<NUM_T>::makeCounts(                                                   \
       XITERT, DITERT, const PulsedUpdateMetaParameter<NUM_T> &, const NUM_T, const NUM_T,          \
       const int, const bool, const bool, const bool, const int, const bool);
 
-#define TRANSFLOAT(TRANS) TRANS, float
+#define TRANS(TRANS_VALUE, NUM_T) TRANS_VALUE, NUM_T
 
-RPU_BLM_ITER_TEMPLATE(float, const float *, const float *);
-RPU_BLM_ITER_TEMPLATE(float, float *, float *);
-RPU_BLM_ITER_TEMPLATE(float, IndexReaderInputIterator<float>, const float *);
-RPU_BLM_ITER_TEMPLATE(float, IndexReaderTransInputIterator<float>, const float *);
+// Instantiations of each part, for one number type.
+#if RPU_BLM_PART == 0
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, const NUM_T *, const NUM_T *);                                      \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, const NUM_T *, PermuterTransInputIterator<NUM_T>);
+#elif RPU_BLM_PART == 1
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, NUM_T *, NUM_T *);                                                  \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, const NUM_T *, SliceInputIterator<TRANS(true, NUM_T)>);
+#elif RPU_BLM_PART == 2
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, IndexReaderInputIterator<NUM_T>, const NUM_T *);                    \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, const NUM_T *, SliceInputIterator<TRANS(false, NUM_T)>);
+#elif RPU_BLM_PART == 3
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, IndexReaderTransInputIterator<NUM_T>, const NUM_T *);               \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, IndexReaderSliceInputIterator<TRANS(true, NUM_T)>, const NUM_T *);
+#elif RPU_BLM_PART == 4
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(                                                                           \
+      NUM_T, IndexReaderTransInputIterator<NUM_T>, PermuterTransInputIterator<NUM_T>);             \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, IndexReaderSliceInputIterator<TRANS(false, NUM_T)>, const NUM_T *);
+#elif RPU_BLM_PART == 5
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(                                                                           \
+      NUM_T, IndexReaderSliceInputIterator<TRANS(true, NUM_T)>,                                    \
+      SliceInputIterator<TRANS(true, NUM_T)>);                                                     \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, EyeInputIterator<NUM_T>, const NUM_T *);
+#elif RPU_BLM_PART == 6
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(                                                                           \
+      NUM_T, IndexReaderSliceInputIterator<TRANS(false, NUM_T)>,                                   \
+      SliceInputIterator<TRANS(false, NUM_T)>);                                                    \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, const NUM_T *, EyeInputIterator<NUM_T>);
+#endif
 
-RPU_BLM_ITER_TEMPLATE(
-    float, IndexReaderTransInputIterator<float>, PermuterTransInputIterator<float>);
-RPU_BLM_ITER_TEMPLATE(
-    float, IndexReaderSliceInputIterator<TRANSFLOAT(true)>, SliceInputIterator<TRANSFLOAT(true)>);
-RPU_BLM_ITER_TEMPLATE(
-    float, IndexReaderSliceInputIterator<TRANSFLOAT(false)>, SliceInputIterator<TRANSFLOAT(false)>);
-
-RPU_BLM_ITER_TEMPLATE(float, const float *, PermuterTransInputIterator<float>);
-RPU_BLM_ITER_TEMPLATE(float, const float *, SliceInputIterator<TRANSFLOAT(true)>);
-RPU_BLM_ITER_TEMPLATE(float, const float *, SliceInputIterator<TRANSFLOAT(false)>);
-RPU_BLM_ITER_TEMPLATE(float, IndexReaderSliceInputIterator<TRANSFLOAT(true)>, const float *);
-RPU_BLM_ITER_TEMPLATE(float, IndexReaderSliceInputIterator<TRANSFLOAT(false)>, const float *);
-RPU_BLM_ITER_TEMPLATE(float, EyeInputIterator<float>, const float *);
-RPU_BLM_ITER_TEMPLATE(float, const float *, EyeInputIterator<float>);
-
-#undef TRANSFLOAT
-
+RPU_BLM_INSTANTIATE_PART(float)
 #ifdef RPU_USE_DOUBLE
-#define TRANSDOUBLE(TRANS) TRANS, double
-
-RPU_BLM_ITER_TEMPLATE(double, const double *, const double *);
-RPU_BLM_ITER_TEMPLATE(double, double *, double *);
-RPU_BLM_ITER_TEMPLATE(double, IndexReaderInputIterator<double>, const double *);
-RPU_BLM_ITER_TEMPLATE(double, IndexReaderTransInputIterator<double>, const double *);
-RPU_BLM_ITER_TEMPLATE(
-    double, IndexReaderTransInputIterator<double>, PermuterTransInputIterator<double>);
-RPU_BLM_ITER_TEMPLATE(
-    double,
-    IndexReaderSliceInputIterator<TRANSDOUBLE(true)>,
-    SliceInputIterator<TRANSDOUBLE(true)>);
-RPU_BLM_ITER_TEMPLATE(
-    double,
-    IndexReaderSliceInputIterator<TRANSDOUBLE(false)>,
-    SliceInputIterator<TRANSDOUBLE(false)>);
-
-RPU_BLM_ITER_TEMPLATE(double, const double *, PermuterTransInputIterator<double>);
-RPU_BLM_ITER_TEMPLATE(double, const double *, SliceInputIterator<TRANSDOUBLE(true)>);
-RPU_BLM_ITER_TEMPLATE(double, const double *, SliceInputIterator<TRANSDOUBLE(false)>);
-RPU_BLM_ITER_TEMPLATE(double, IndexReaderSliceInputIterator<TRANSDOUBLE(true)>, const double *);
-RPU_BLM_ITER_TEMPLATE(double, IndexReaderSliceInputIterator<TRANSDOUBLE(false)>, const double *);
-RPU_BLM_ITER_TEMPLATE(double, EyeInputIterator<double>, const double *);
-RPU_BLM_ITER_TEMPLATE(double, const double *, EyeInputIterator<double>);
-
-#undef TRANSDOUBLE
+RPU_BLM_INSTANTIATE_PART(double)
 #endif
-
 #ifdef RPU_USE_FP16
-#define TRANSHALF(TRANS) TRANS, half_t
-
-RPU_BLM_ITER_TEMPLATE(half_t, const half_t *, const half_t *);
-RPU_BLM_ITER_TEMPLATE(half_t, half_t *, half_t *);
-RPU_BLM_ITER_TEMPLATE(half_t, IndexReaderInputIterator<half_t>, const half_t *);
-RPU_BLM_ITER_TEMPLATE(half_t, IndexReaderTransInputIterator<half_t>, const half_t *);
-RPU_BLM_ITER_TEMPLATE(
-    half_t, IndexReaderTransInputIterator<half_t>, PermuterTransInputIterator<half_t>);
-RPU_BLM_ITER_TEMPLATE(
-    half_t, IndexReaderSliceInputIterator<TRANSHALF(true)>, SliceInputIterator<TRANSHALF(true)>);
-RPU_BLM_ITER_TEMPLATE(
-    half_t, IndexReaderSliceInputIterator<TRANSHALF(false)>, SliceInputIterator<TRANSHALF(false)>);
-
-RPU_BLM_ITER_TEMPLATE(half_t, const half_t *, PermuterTransInputIterator<half_t>);
-RPU_BLM_ITER_TEMPLATE(half_t, const half_t *, SliceInputIterator<TRANSHALF(true)>);
-RPU_BLM_ITER_TEMPLATE(half_t, const half_t *, SliceInputIterator<TRANSHALF(false)>);
-RPU_BLM_ITER_TEMPLATE(half_t, IndexReaderSliceInputIterator<TRANSHALF(true)>, const half_t *);
-RPU_BLM_ITER_TEMPLATE(half_t, IndexReaderSliceInputIterator<TRANSHALF(false)>, const half_t *);
-RPU_BLM_ITER_TEMPLATE(half_t, EyeInputIterator<half_t>, const half_t *);
-RPU_BLM_ITER_TEMPLATE(half_t, const half_t *, EyeInputIterator<half_t>);
-
-#undef TRANSHALF
+RPU_BLM_INSTANTIATE_PART(half_t)
 #endif
 
+#undef RPU_BLM_INSTANTIATE_PART
+#undef TRANS
 #undef RPU_BLM_ITER_TEMPLATE
 
 #undef RPU_BLM_SWITCH_TRANS_TEMPLATE
 #undef RPU_BLM_SWITCH_TRANS_TEMPLATE_UM
-#undef RPU_BLM_ITEMS_PER_THREAD
-#undef RPU_BLM_START_KERNEL_LINEAR
-#undef RPU_BLM_BL_TO_SELECT_SIMPLE_LOOP
 #undef LASTK32MASK
 #undef RPU_BLM_DEFINE_NK32
 #undef RPU_BLM_DEFINE_NK32_BATCH
