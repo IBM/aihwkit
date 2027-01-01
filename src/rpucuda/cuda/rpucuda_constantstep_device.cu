@@ -12,7 +12,7 @@ namespace RPU {
 
 template <typename T> struct UpdateFunctorConstantStepLargeNoise {
 
-  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *) const { return true; }
+  static constexpr bool kFastOne = true;
 
   template <bool has_noise>
   __device__ __forceinline__ void applyOne(

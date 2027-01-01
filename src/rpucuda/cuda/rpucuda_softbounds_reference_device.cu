@@ -11,7 +11,9 @@
 
 namespace RPU {
 
-template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
+template <typename T, bool has_write_noise = false> struct UpdateFunctorSoftBoundsReferenceMult {
+
+  static constexpr bool kFastOne = !has_write_noise;
 
   // the divisions are costly and thus only done once per weight
   T slope_down = (T)0.0;
@@ -22,10 +24,6 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
     T wmax = par_4.z; // [2]
     slope_down = (wmin < (T)0.0) ? (T)par_4.y / wmin : (T)0.0;
     slope_up = (wmax > (T)0.0) ? -(T)par_4.w / wmax : (T)0.0;
-  }
-
-  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *write_noise_std) const {
-    return !(*write_noise_std > (T)0.0);
   }
 
   __device__ __forceinline__ void
@@ -114,7 +112,9 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
   }
 };
 
-template <typename T> struct UpdateFunctorSoftBoundsReferenceAdd {
+template <typename T, bool has_write_noise = false> struct UpdateFunctorSoftBoundsReferenceAdd {
+
+  static constexpr bool kFastOne = !has_write_noise;
 
   // the divisions are costly and thus only done once per weight
   T slope_down = (T)0.0;
@@ -125,10 +125,6 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceAdd {
     T wmax = par_4.z; // [2]
     slope_down = (wmin < (T)0.0) ? (T)par_4.y / wmin : (T)0.0;
     slope_up = (wmax > (T)0.0) ? -(T)par_4.w / wmax : (T)0.0;
-  }
-
-  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *write_noise_std) const {
-    return !(*write_noise_std > (T)0.0);
   }
 
   __device__ __forceinline__ void
@@ -220,46 +216,41 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceAdd {
   (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
    par.getName())
 
+#define ADD_KERNELS(FUNCTOR)                                                                       \
+  v.push_back(RPU::make_unique<PWUKernelParameterSingleFunctor<T, FUNCTOR, 1>> ARGS);              \
+  v.push_back(RPU::make_unique<PWUKernelParameterBatchFunctor<T, FUNCTOR, 1>> ARGS);               \
+  v.push_back(RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, FUNCTOR, 1>> ARGS);         \
+  v.push_back(                                                                                     \
+      RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<T, FUNCTOR, 1>> ARGS);
+
 template <typename T>
 pwukpvec_t<T> SoftBoundsReferenceRPUDeviceCuda<T>::getUpdateKernels(
     int m_batch, int nK32, int use_bo64, bool out_trans, const PulsedUpdateMetaParameter<T> &up) {
 
   pwukpvec_t<T> v;
   const auto &par = getPar();
+  const bool has_wn = par.usesPersistentWeight();
   if (par.mult_noise) {
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterSingleFunctor<T, UpdateFunctorSoftBoundsReferenceMult<T>, 1>> ARGS);
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterBatchFunctor<T, UpdateFunctorSoftBoundsReferenceMult<T>, 1>> ARGS);
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorSoftBoundsReferenceMult<T>, 1>>
-            ARGS);
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<
-            T, UpdateFunctorSoftBoundsReferenceMult<T>, 1>> ARGS);
-
+    if (has_wn) {
+      using F = UpdateFunctorSoftBoundsReferenceMult<T, true>;
+      ADD_KERNELS(F);
+    } else {
+      using F = UpdateFunctorSoftBoundsReferenceMult<T, false>;
+      ADD_KERNELS(F);
+    }
   } else {
-
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterSingleFunctor<T, UpdateFunctorSoftBoundsReferenceAdd<T>, 1>> ARGS);
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterBatchFunctor<T, UpdateFunctorSoftBoundsReferenceAdd<T>, 1>> ARGS);
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorSoftBoundsReferenceAdd<T>, 1>>
-            ARGS);
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<
-            T, UpdateFunctorSoftBoundsReferenceAdd<T>, 1>> ARGS);
+    if (has_wn) {
+      using F = UpdateFunctorSoftBoundsReferenceAdd<T, true>;
+      ADD_KERNELS(F);
+    } else {
+      using F = UpdateFunctorSoftBoundsReferenceAdd<T, false>;
+      ADD_KERNELS(F);
+    }
   }
   return v;
 }
 
+#undef ADD_KERNELS
 #undef ARGS
 
 template class SoftBoundsReferenceRPUDeviceCuda<float>;

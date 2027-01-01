@@ -265,10 +265,11 @@ DEFINE_GETNFROMCOUNT64(1, data &= neg; neg = ~0;);
 #undef DEFINE_GETNFROMCOUNT64
 #undef COMMA
 
-// Optional functor hooks (discovered via SFINAE):
+// Optional functor hooks (discovered via SFINAE / type traits):
 // - prepare(par_4, global_par): pre-compute per-weight values once after parameters are loaded.
-// - canUseFastOne(par_4, global_par): whether applyOne() can be used for single pulses (e.g. no
-//   persistent write noise).
+// - static constexpr bool kFastOne: compile-time flag indicating whether applyOne() can be used
+//   for single pulses (e.g. no persistent write noise), enabling if constexpr dead-code
+//   elimination of the full operator() fallback.
 // - enterWeight(w, par_4, par_2, par_1) / getApparentWeight(w, par_2, par_1): hoist per-weight
 //   reference add/sub out of the inner pulse loop.
 // - applyOne<has_noise>(w, negative, par_4, par_2, global_par, noise_std_dw, stoch_z): fast
@@ -283,17 +284,12 @@ template <typename T, typename UpdateFunctor>
 __device__ __forceinline__ void prepareFunctor(UpdateFunctor &, const param4_t &, const T *, long) {
 }
 
-template <typename T, typename UpdateFunctor>
-__device__ __forceinline__ auto
-canUseFastOne(const UpdateFunctor &up_fun, const param4_t &par_4, const T *global_par, int)
-    -> decltype(up_fun.canUseFastOne(par_4, global_par)) {
-  return up_fun.canUseFastOne(par_4, global_par);
-}
-template <typename T, typename UpdateFunctor>
-__device__ __forceinline__ bool
-canUseFastOne(const UpdateFunctor &, const param4_t &, const T *, long) {
-  return false;
-}
+template <typename UpdateFunctor, typename = void>
+struct FunctorAlwaysFastOne : std::false_type {};
+
+template <typename UpdateFunctor>
+struct FunctorAlwaysFastOne<UpdateFunctor, typename std::enable_if<UpdateFunctor::kFastOne>::type>
+    : std::true_type {};
 
 template <typename T, typename UpdateFunctor>
 __device__ __forceinline__ auto enterWeightFunctor(
@@ -435,9 +431,9 @@ __device__ __forceinline__ float fastLg2Ftz(float x) {
   return out;
 }
 
-__device__ __forceinline__ float fastRsqrtFtz(float x) {
+__device__ __forceinline__ float fastSqrtFtz(float x) {
   float out;
-  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
+  asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
   return out;
 }
 #endif
@@ -452,14 +448,18 @@ fastNormalPair(PulseRng &rng, float &z0, float &z1, bool need_second) {
 #else
   const uint32_t bits = rng.next32();
   // use the center of the bins, so that u is never 0, 1, or subnormal (max |z| ~ 4.85)
-  const float u = ((float)(bits >> 16) + 0.5f) * (1.0f / 65536.0f);
-  const float angle = ((float)(bits & 0xffffu) + 0.5f) * (6.2831853f / 65536.0f);
+  const float u = fmaf((float)(bits >> 16), 1.0f / 65536.0f, 0.5f / 65536.0f);
+  const float angle =
+      fmaf((float)(bits & 0xffffu), 6.2831853f / 65536.0f, 0.5f * 6.2831853f / 65536.0f);
   // -2 * ln(u) = (-2 * ln(2)) * log2(u)
-  const float radius_sq = -1.38629436f * fastLg2Ftz(u);
-  const float radius = radius_sq * fastRsqrtFtz(radius_sq);
-  z0 = radius * __sinf(angle);
+  const float radius = fastSqrtFtz(-1.38629436f * fastLg2Ftz(u));
   if (need_second) {
-    z1 = radius * __cosf(angle);
+    float s, c;
+    __sincosf(angle, &s, &c);
+    z0 = radius * s;
+    z1 = radius * c;
+  } else {
+    z0 = radius * __sinf(angle);
   }
 #endif
 }
@@ -475,10 +475,10 @@ __device__ __forceinline__ float fastNormal(curandState *state) {
   return curand_normal(state);
 #else
   const uint32_t bits = curand(state);
-  const float u = ((float)(bits >> 16) + 0.5f) * (1.0f / 65536.0f);
-  const float angle = ((float)(bits & 0xffffu) + 0.5f) * (6.2831853f / 65536.0f);
-  const float radius_sq = -1.38629436f * fastLg2Ftz(u);
-  const float radius = radius_sq * fastRsqrtFtz(radius_sq);
+  const float u = fmaf((float)(bits >> 16), 1.0f / 65536.0f, 0.5f / 65536.0f);
+  const float angle =
+      fmaf((float)(bits & 0xffffu), 6.2831853f / 65536.0f, 0.5f * 6.2831853f / 65536.0f);
+  const float radius = fastSqrtFtz(-1.38629436f * fastLg2Ftz(u));
   return radius * __sinf(angle);
 #endif
 }
@@ -488,7 +488,7 @@ __device__ __forceinline__ float fastNormal(curandState *state) {
 /* UPDATE Functor  */
 template <typename T> struct UpdateFunctorConstantStep {
 
-  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *) const { return true; }
+  static constexpr bool kFastOne = true;
 
   template <bool has_noise>
   __device__ __forceinline__ void applyOne(
@@ -916,6 +916,8 @@ __global__ void kernelUpdateWBatchFunctor(
     bool mixed = false;
     uint32_t negative = 0;
     uint32_t n = 0;
+    constexpr bool kUseFastBo64 =
+        std::is_same<count_t, uint64_t>::value && FunctorAlwaysFastOne<UpdateFunctor>::value;
 
     // First find the first pulse. Often most weights do not get any, e.g. when only a few columns
     // are written in a transfer. In this case, the weight and its parameters are not needed.
@@ -926,7 +928,8 @@ __global__ void kernelUpdateWBatchFunctor(
         continue;
       }
       dptr = &d_counts[getIdxToLoad<d_trans>(i_batch, dIdx, dsz, m_batch, d_count_offset)];
-      getNfromCount<one_sided, count_t>(n, negative, mixed, xptr, dptr, nK32, xsz, dsz);
+      getNfromCount<one_sided, count_t>(
+          n, negative, mixed, xptr, dptr, nK32, xsz, dsz, kUseFastBo64);
       if (n > 0) {
         break;
       }
@@ -939,52 +942,48 @@ __global__ void kernelUpdateWBatchFunctor(
     RPU_FUNCTOR_LOAD_PARAMS;
     RPU_FUNCTOR_LOAD_STATE;
 
-    const bool fast_one = canUseFastOne(up_fun, par_4, global_par, 0);
     const bool with_noise = noise_std_dw > (T)0.0;
-    bool entered = false;
+    if constexpr (kUseFastBo64) {
+      enterWeightFunctor(up_fun, w, par_4, par_2, par_1, 0);
+    }
 
     while (true) {
-      if (mixed) {
-        // now n/negative are bit strings; jump directly to each set bit
-        if (fast_one) {
-          if (!entered) {
-            enterWeightFunctor(up_fun, w, par_4, par_2, par_1, 0);
-            entered = true;
-          }
-          uint32_t bits = n;
+      if constexpr (kUseFastBo64) {
+        uint32_t bits = n;
 #pragma unroll 1
-          while (bits != 0) {
-            const int i_bit0 = __ffs(bits) - 1;
-            bits &= bits - 1;
-            const bool has_second = (bits != 0);
-            if (with_noise) {
-              float z0, z1;
-              const bool any_second = __any_sync(__activemask(), has_second);
-              fastNormalPair(local_state, z0, z1, any_second);
+        while (bits != 0) {
+          const int i_bit0 = __ffs(bits) - 1;
+          bits &= bits - 1;
+          const bool has_second = (bits != 0);
+          if (with_noise) {
+            float z0, z1;
+            const bool any_second = __any_sync(__activemask(), has_second);
+            fastNormalPair(local_state, z0, z1, any_second);
+            applyOneFunctor<true>(
+                up_fun, w, (negative >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
+                (T)z0, 0);
+            if (has_second) {
+              const int i_bit1 = __ffs(bits) - 1;
+              bits &= bits - 1;
               applyOneFunctor<true>(
-                  up_fun, w, (negative >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
-                  (T)z0, 0);
-              if (has_second) {
-                const int i_bit1 = __ffs(bits) - 1;
-                bits &= bits - 1;
-                applyOneFunctor<true>(
-                    up_fun, w, (negative >> i_bit1) & 1u, par_4, par_2, global_par, noise_std_dw,
-                    (T)z1, 0);
-              }
-            } else {
+                  up_fun, w, (negative >> i_bit1) & 1u, par_4, par_2, global_par, noise_std_dw,
+                  (T)z1, 0);
+            }
+          } else {
+            applyOneFunctor<false>(
+                up_fun, w, (negative >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
+                (T)0.0, 0);
+            if (has_second) {
+              const int i_bit1 = __ffs(bits) - 1;
+              bits &= bits - 1;
               applyOneFunctor<false>(
-                  up_fun, w, (negative >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
+                  up_fun, w, (negative >> i_bit1) & 1u, par_4, par_2, global_par, noise_std_dw,
                   (T)0.0, 0);
-              if (has_second) {
-                const int i_bit1 = __ffs(bits) - 1;
-                bits &= bits - 1;
-                applyOneFunctor<false>(
-                    up_fun, w, (negative >> i_bit1) & 1u, par_4, par_2, global_par, noise_std_dw,
-                    (T)0.0, 0);
-              }
             }
           }
-        } else {
+        }
+      } else {
+        if (mixed) {
 #pragma unroll 1
           for (uint32_t bits = n; bits != 0; bits &= bits - 1) {
             const int i_bit = __ffs(bits) - 1;
@@ -993,15 +992,11 @@ __global__ void kernelUpdateWBatchFunctor(
                 w, 1, bit_neg, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
                 local_state);
           }
+        } else if (n > 0) {
+          up_fun(
+              w, n, negative, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
+              local_state);
         }
-      } else if (n > 0) {
-        if (entered) {
-          w = getApparentWeightFunctor(up_fun, w, par_2, par_1, 0);
-          entered = false;
-        }
-        up_fun(
-            w, n, negative, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
-            local_state);
       }
 
       i_batch++;
@@ -1012,7 +1007,8 @@ __global__ void kernelUpdateWBatchFunctor(
           continue;
         }
         dptr = &d_counts[getIdxToLoad<d_trans>(i_batch, dIdx, dsz, m_batch, d_count_offset)];
-        getNfromCount<one_sided, count_t>(n, negative, mixed, xptr, dptr, nK32, xsz, dsz);
+        getNfromCount<one_sided, count_t>(
+            n, negative, mixed, xptr, dptr, nK32, xsz, dsz, kUseFastBo64);
         if (n > 0) {
           break;
         }
@@ -1021,9 +1017,13 @@ __global__ void kernelUpdateWBatchFunctor(
         break;
       }
     }
-    weights[idx] = entered ? getApparentWeightFunctor(up_fun, w, par_2, par_1, 0) : w;
-    if (use_par_1 && !fast_one) {
-      params_1[idx] = par_1;
+    if constexpr (kUseFastBo64) {
+      weights[idx] = getApparentWeightFunctor(up_fun, w, par_2, par_1, 0);
+    } else {
+      weights[idx] = w;
+      if (use_par_1) {
+        params_1[idx] = par_1;
+      }
     }
   }
   if (has_state) {
@@ -1388,13 +1388,12 @@ __global__ void kernelUpdateWBatchSharedFunctor(
 
   RPU_UWBS_DEF_AND_STRIDE_LOOP(noise_std_dw > (T)0.0);
 
-  bool fast_one = false;
-  bool entered = false;
+  constexpr bool kUseFastBo64 =
+      std::is_same<count_t, uint64_t>::value && FunctorAlwaysFastOne<UpdateFunctor>::value;
   bool modified = false;
   const bool with_noise = noise_std_dw > (T)0.0;
   if (within_range) {
     RPU_FUNCTOR_LOAD_PARAMS;
-    fast_one = canUseFastOne(up_fun, par_4, global_par, 0);
   }
 
   for (int i_stride = 0; i_stride < m_batch; i_stride += batch_stride) { // for batch loading
@@ -1412,50 +1411,52 @@ __global__ void kernelUpdateWBatchSharedFunctor(
 
       for (int i_batch = 0; (i_batch < batch_stride) && (i_batch + i_stride < m_batch); i_batch++) {
 
-        RPU_UWBS_LOAD_COUNTS_N(count_t, false);
+        RPU_UWBS_LOAD_COUNTS_N(count_t, kUseFastBo64);
 
-        if (mixed) {
+        if constexpr (kUseFastBo64) {
           if (n != 0) {
-            modified = true;
-            if (fast_one) {
-              if (!entered) {
-                enterWeightFunctor(up_fun, w, par_4, par_2, par_1, 0);
-                entered = true;
-              }
-              uint32_t bits = n;
+            if (!modified) {
+              enterWeightFunctor(up_fun, w, par_4, par_2, par_1, 0);
+              modified = true;
+            }
+            uint32_t bits = n;
 #pragma unroll 1
-              while (bits != 0) {
-                const int i_bit0 = __ffs(bits) - 1;
-                bits &= bits - 1;
-                const bool has_second = (bits != 0);
-                if (with_noise) {
-                  float z0, z1;
-                  const bool any_second = __any_sync(__activemask(), has_second);
-                  fastNormalPair(local_state, z0, z1, any_second);
+            while (bits != 0) {
+              const int i_bit0 = __ffs(bits) - 1;
+              bits &= bits - 1;
+              const bool has_second = (bits != 0);
+              if (with_noise) {
+                float z0, z1;
+                const bool any_second = __any_sync(__activemask(), has_second);
+                fastNormalPair(local_state, z0, z1, any_second);
+                applyOneFunctor<true>(
+                    up_fun, w, (negative >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
+                    (T)z0, 0);
+                if (has_second) {
+                  const int i_bit1 = __ffs(bits) - 1;
+                  bits &= bits - 1;
                   applyOneFunctor<true>(
-                      up_fun, w, (negative >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
-                      (T)z0, 0);
-                  if (has_second) {
-                    const int i_bit1 = __ffs(bits) - 1;
-                    bits &= bits - 1;
-                    applyOneFunctor<true>(
-                        up_fun, w, (negative >> i_bit1) & 1u, par_4, par_2, global_par,
-                        noise_std_dw, (T)z1, 0);
-                  }
-                } else {
+                      up_fun, w, (negative >> i_bit1) & 1u, par_4, par_2, global_par, noise_std_dw,
+                      (T)z1, 0);
+                }
+              } else {
+                applyOneFunctor<false>(
+                    up_fun, w, (negative >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
+                    (T)0.0, 0);
+                if (has_second) {
+                  const int i_bit1 = __ffs(bits) - 1;
+                  bits &= bits - 1;
                   applyOneFunctor<false>(
-                      up_fun, w, (negative >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
+                      up_fun, w, (negative >> i_bit1) & 1u, par_4, par_2, global_par, noise_std_dw,
                       (T)0.0, 0);
-                  if (has_second) {
-                    const int i_bit1 = __ffs(bits) - 1;
-                    bits &= bits - 1;
-                    applyOneFunctor<false>(
-                        up_fun, w, (negative >> i_bit1) & 1u, par_4, par_2, global_par,
-                        noise_std_dw, (T)0.0, 0);
-                  }
                 }
               }
-            } else {
+            }
+          }
+        } else {
+          if (mixed) {
+            if (n != 0) {
+              modified = true;
 #pragma unroll 1
               for (uint32_t bits = n; bits != 0; bits &= bits - 1) {
                 const int i_bit = __ffs(bits) - 1;
@@ -1465,19 +1466,15 @@ __global__ void kernelUpdateWBatchSharedFunctor(
                     noise_std_dw, local_state);
               }
             }
-          }
-        } else { // not mixed
-          // now n is already the number n
+          } else { // not mixed
+            // now n is already the number n
 
-          if (n > 0) {
-            modified = true;
-            if (entered) {
-              w = getApparentWeightFunctor(up_fun, w, par_2, par_1, 0);
-              entered = false;
+            if (n > 0) {
+              modified = true;
+              up_fun(
+                  w, n, negative, par_4, par_2, par_1, global_par, global_params_count,
+                  noise_std_dw, local_state);
             }
-            up_fun(
-                w, n, negative, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
-                local_state);
           }
         }
       } // batch
@@ -1486,9 +1483,13 @@ __global__ void kernelUpdateWBatchSharedFunctor(
   } // batch strides
 
   if (within_range && modified) {
-    weights[idx] = entered ? getApparentWeightFunctor(up_fun, w, par_2, par_1, 0) : w;
-    if (use_par_1 && !fast_one) {
-      params_1[idx] = par_1;
+    if constexpr (kUseFastBo64) {
+      weights[idx] = getApparentWeightFunctor(up_fun, w, par_2, par_1, 0);
+    } else {
+      weights[idx] = w;
+      if (use_par_1) {
+        params_1[idx] = par_1;
+      }
     }
   }
 
@@ -1615,15 +1616,15 @@ __device__ __forceinline__ void updateChopper(
     const bool wo_column,
     const T in_chop_prob,
     const T out_chop_prob,
+    const int in_chop_every,
     const uint64_t nwo_counter_start) {
   if (wo_column) {
     // in is x, out is d
     // in chopper:
     if (x_index == val_weight_output && in_chop_prob > (T)0.0) {
       if (x_switching_probs == nullptr) {
-        int i_every = (int)ceilf((T)1.0 / in_chop_prob);
-        x_chop =
-            (((nwo_counter_start + i_weight_output) / x_size) % i_every == 0) ? -x_chop : x_chop;
+        x_chop = (((nwo_counter_start + i_weight_output) / x_size) % in_chop_every == 0) ? -x_chop
+                                                                                         : x_chop;
       } else {
         x_chop = (T)x_switching_probs[i_weight_output] < in_chop_prob ? -x_chop : x_chop;
       }
@@ -1638,9 +1639,8 @@ __device__ __forceinline__ void updateChopper(
     // in chopper:
     if (d_index == val_weight_output && in_chop_prob > (T)0.0) {
       if (d_switching_probs == nullptr) {
-        int i_every = (int)ceil((T)1.0 / in_chop_prob);
-        d_chop =
-            (((nwo_counter_start + i_weight_output) / d_size) % i_every == 0) ? -d_chop : d_chop;
+        d_chop = (((nwo_counter_start + i_weight_output) / d_size) % in_chop_every == 0) ? -d_chop
+                                                                                         : d_chop;
       } else {
         d_chop = (T)d_switching_probs[i_weight_output] < in_chop_prob ? -d_chop : d_chop;
       }
@@ -1659,10 +1659,12 @@ __device__ __forceinline__ void updateChopper(
     int wo_idx = getWeightOutputIdx(                                                               \
         x_index, d_index, i_weight_output, wo_column, xsz, dsz, n_wo, wo_val_start,                \
         wo_flexible_in_size);                                                                      \
-    weight_output[wo_idx] =                                                                        \
-        (std::is_same<count_t, uint64_t>::value && fast_one && modified)                           \
-            ? getApparentWeightFunctor(up_fun, w, par_2, par_1, 0)                                 \
-            : w;                                                                                   \
+    if constexpr (kIsBo64 && kFastOne) {                                                           \
+      weight_output[wo_idx] =                                                                      \
+          modified ? getApparentWeightFunctor(up_fun, w, par_2, par_1, 0) : w;                     \
+    } else {                                                                                       \
+      weight_output[wo_idx] = w;                                                                   \
+    }                                                                                              \
     int out_index = (wo_column ? d_index : x_index);                                               \
     int out_size = (wo_column ? dsz : xsz);                                                        \
     weight_output_out_chopper[out_index + i_weight_output * out_size] =                            \
@@ -1674,7 +1676,7 @@ __device__ __forceinline__ void updateChopper(
   updateChopper(                                                                                   \
       current_chop_neg, i_weight_output, val_weight_output, x_chop, d_chop, x_switching_probs,     \
       d_switching_probs, x_index, d_index, xsz, dsz, wo_column, in_chop_prob, out_chop_prob,       \
-      nwo_counter - n_weight_outputs);                                                             \
+      in_chop_every, nwo_counter_start);                                                           \
   i_weight_output++;                                                                               \
   val_weight_output++;                                                                             \
   if (val_weight_output == wo_in_size) {                                                           \
@@ -1780,15 +1782,20 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
 
   // Counters, as the modulo would be costly when evaluated for each weight and each batch
   const int wo_in_size = wo_column ? xsz : dsz;
+  const int wo_in_index = wo_column ? x_index : d_index;
+  const bool has_out_chop = out_chop_prob > (T)0.0;
+  const int in_chop_every =
+      (in_chop_prob > (T)0.0) ? (int)ceilf((float)((T)1.0 / in_chop_prob)) : 1;
+  const uint64_t nwo_counter_start = nwo_counter - n_weight_outputs;
   int val_weight_output = wo_val_start % wo_in_size;
   // number of batches until the next weight output. Zero means never
   int wo_countdown = (n_wo > 0 && wo_every > 0) ? wo_every - wo_batch_start % wo_every : 0;
 
-  bool fast_one = false;
+  constexpr bool kIsBo64 = std::is_same<count_t, uint64_t>::value;
+  constexpr bool kFastOne = FunctorAlwaysFastOne<UpdateFunctor>::value;
   bool modified = false;
   if (within_range) {
     RPU_FUNCTOR_LOAD_PARAMS;
-    fast_one = canUseFastOne(up_fun, par_4, global_par, 0);
     if (x_chopper_in) {
       x_chop = x_chopper_in[x_index];
     }
@@ -1805,7 +1812,7 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
 
     // this is loaded again for each x/d stride. How to best avoid? Just load at the beginning for
     // all batches?
-    if (std::is_same<count_t, uint64_t>::value) {
+    if constexpr (kIsBo64) {
       if (n_wo > 0 && weight_output_signals_shared != nullptr) {
         for (int i_load_batch = threadIdx.x;
              (i_load_batch < batch_stride) && (i_load_batch + i_stride < m_batch);
@@ -1831,7 +1838,7 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
         RPU_UWBS_LOAD_COUNTS_N(count_t, true);
 
         uint32_t weight_output_signal = 0;
-        if (std::is_same<count_t, uint64_t>::value) {
+        if constexpr (kIsBo64) {
           weight_output_signal = isWeightOutputBatch<count_t>(
               i_load_batch + i_stride, wo_every, wo_batch_start, n_wo, BL,
               weight_output_signals_shared, i_load_batch, org_m_batch);
@@ -1843,38 +1850,43 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
           }
         }
 
-        if (mixed) {
-          // this is enforced for uint64 and never happens
-          // for other formats. This is thus always uint64
-
+        if constexpr (kIsBo64) {
           // Each thread jumps to its next pulse, instead of testing all bits. This keeps the order
           // of the pulses for each weight, but the threads do not need to wait for the pulses of
           // the others.
 
-          // Most weights have no output within these bits, and then only need to count them
-          const int n_outputs = __popc(weight_output_signal);
-          if (n_outputs > 0 && !(out_chop_prob > (T)0.0)) {
-            int n_until_output = (wo_column ? x_index : d_index) - val_weight_output;
-            if (n_until_output < 0) {
-              n_until_output += wo_in_size;
-            }
-            if (n_until_output >= n_outputs) {
-              i_weight_output += n_outputs;
-              val_weight_output += n_outputs;
-              if (val_weight_output >= wo_in_size) { // never more than once, as n_outputs < size
-                val_weight_output -= wo_in_size;
-              }
-              weight_output_signal = 0;
-            }
-          }
-
           while (true) {
+            // When out_chop_prob == 0, skip all WO bits that do not belong to this thread's
+            // column/row (even on words where our own column/row is hit once). This keeps longer
+            // unbroken pulse runs for lockstep fastNormalPair and avoids no-op RPU_SAVE_WEIGHT_OUTPUT.
+            if (!has_out_chop && weight_output_signal != 0) {
+              int n_until_output = wo_in_index - val_weight_output;
+              if (n_until_output < 0) {
+                n_until_output += wo_in_size;
+              }
+              const int n_rem = __popc(weight_output_signal);
+              if (n_until_output >= n_rem) {
+                i_weight_output += n_rem;
+                val_weight_output += n_rem;
+                if (val_weight_output >= wo_in_size) { // never more than once, as n_rem < wo_in_size
+                  val_weight_output -= wo_in_size;
+                }
+                weight_output_signal = 0;
+              } else if (n_until_output > 0) {
+                i_weight_output += n_until_output;
+                val_weight_output = wo_in_index;
+                for (int s = 0; s < n_until_output; s++) {
+                  weight_output_signal &= weight_output_signal - 1;
+                }
+              }
+            }
+
             // all bits up to (and including) the bit of the next weight output
             const uint32_t until_output = weight_output_signal ^ (weight_output_signal - 1);
             uint32_t bits = n & until_output;
             if (bits != 0) {
               const uint32_t neg_mask = current_chop_neg ? ~negative : negative;
-              if (fast_one) {
+              if constexpr (kFastOne) {
                 if (!modified) {
                   enterWeightFunctor(up_fun, w, par_4, par_2, par_1, 0);
                   modified = true;
@@ -1885,7 +1897,7 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
                   bits &= bits - 1;
                   const bool has_second = (bits != 0);
                   float z0 = 0.0f, z1 = 0.0f;
-                  if (has_noise) {
+                  if constexpr (has_noise) {
                     const bool any_second = __any_sync(__activemask(), has_second);
                     fastNormalPair(local_state, z0, z1, any_second);
                   }
@@ -1920,9 +1932,7 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
 
             RPU_SAVE_WEIGHT_OUTPUT;
           }
-        } else { // not mixed. This can only happen for u_int32 and
-          // now n is already the number n
-
+        } else { // not BO64 (uint32 or implicit float): n is already the pulse count
           if (n > 0) {
             modified = true;
             negative = ((negative > 0) != current_chop_neg) ? 1 : 0;
@@ -1943,11 +1953,13 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
 
   if (within_range) {
     if (modified) {
-      weights[idx] = (std::is_same<count_t, uint64_t>::value && fast_one)
-                         ? getApparentWeightFunctor(up_fun, w, par_2, par_1, 0)
-                         : w;
-      if (use_par_1 && !fast_one) {
-        params_1[idx] = par_1;
+      if constexpr (kIsBo64 && kFastOne) {
+        weights[idx] = getApparentWeightFunctor(up_fun, w, par_2, par_1, 0);
+      } else {
+        weights[idx] = w;
+        if (use_par_1) {
+          params_1[idx] = par_1;
+        }
       }
     }
     if (d_index == 0 && x_chopper_out) {

@@ -16,7 +16,10 @@ namespace {
 // expects global_params_count to be factor of two: 16 32 64 etc
 // -- first half is piecewise up, second piecewise down
 // -- last value of halves is reserved for n_points and write_std
-template <typename T, int global_params_count_> struct UpdateFunctorPiecewiseStep {
+template <typename T, int global_params_count_, bool has_write_noise = false>
+struct UpdateFunctorPiecewiseStep {
+
+  static constexpr bool kFastOne = !has_write_noise;
 
   // only done once per weight
   T sections_per_weight = (T)0.0;
@@ -28,10 +31,6 @@ template <typename T, int global_params_count_> struct UpdateFunctorPiecewiseSte
     T w_range = (T)par_4.z - (T)par_4.x;
     sections_per_weight = (w_range > (T)0.0) ? n_sections / w_range : (T)0.0;
     last_section = MAX((int)((float)n_sections + 0.5f) - 1, 0);
-  }
-
-  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *global_pars) const {
-    return !(global_pars[global_params_count_ - 1] > (T)0.0);
   }
 
   template <bool has_noise>
@@ -125,19 +124,25 @@ template <typename T, int global_params_count_> struct UpdateFunctorPiecewiseSte
   (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
    par.getName())
 
-#define ADD_KERNELS(GC)                                                                            \
-  v.push_back(                                                                                     \
-      RPU::make_unique<PWUKernelParameterSingleFunctor<T, UpdateFunctorPiecewiseStep<T, GC>, GC>>  \
-          ARGS);                                                                                   \
-  v.push_back(                                                                                     \
-      RPU::make_unique<PWUKernelParameterBatchFunctor<T, UpdateFunctorPiecewiseStep<T, GC>, GC>>   \
-          ARGS);                                                                                   \
+#define ADD_KERNELS_WN(GC, WN)                                                                     \
+  v.push_back(RPU::make_unique<                                                                    \
+              PWUKernelParameterSingleFunctor<T, UpdateFunctorPiecewiseStep<T, GC, WN>, GC>>       \
+                  ARGS);                                                                           \
   v.push_back(                                                                                     \
       RPU::make_unique<                                                                            \
-          PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorPiecewiseStep<T, GC>, GC>> ARGS);   \
-  v.push_back(                                                                                     \
-      RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<                           \
-          T, UpdateFunctorPiecewiseStep<T, GC>, GC>> ARGS);
+          PWUKernelParameterBatchFunctor<T, UpdateFunctorPiecewiseStep<T, GC, WN>, GC>> ARGS);     \
+  v.push_back(RPU::make_unique<                                                                    \
+              PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorPiecewiseStep<T, GC, WN>, GC>>  \
+                  ARGS);                                                                           \
+  v.push_back(RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<                   \
+                  T, UpdateFunctorPiecewiseStep<T, GC, WN>, GC>> ARGS);
+
+#define ADD_KERNELS(GC)                                                                            \
+  if (has_wn) {                                                                                    \
+    ADD_KERNELS_WN(GC, true);                                                                      \
+  } else {                                                                                         \
+    ADD_KERNELS_WN(GC, false);                                                                     \
+  }
 
 template <typename T>
 pwukpvec_t<T> PiecewiseStepRPUDeviceCuda<T>::getUpdateKernels(
@@ -145,6 +150,7 @@ pwukpvec_t<T> PiecewiseStepRPUDeviceCuda<T>::getUpdateKernels(
 
   pwukpvec_t<T> v;
   const auto &par = getPar();
+  const bool has_wn = par.usesPersistentWeight();
 
   switch (gp_count_) {
   case 32:
@@ -164,6 +170,7 @@ pwukpvec_t<T> PiecewiseStepRPUDeviceCuda<T>::getUpdateKernels(
 
 #undef ARGS
 #undef ADD_KERNELS
+#undef ADD_KERNELS_WN
 
 template class PiecewiseStepRPUDeviceCuda<float>;
 #ifdef RPU_USE_DOUBLE

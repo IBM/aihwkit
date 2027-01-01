@@ -11,7 +11,9 @@
 
 namespace RPU {
 
-template <typename T> struct UpdateFunctorPowStep {
+template <typename T, bool has_write_noise = false> struct UpdateFunctorPowStep {
+
+  static constexpr bool kFastOne = !has_write_noise;
 
   // the division is costly and thus only done once per weight
   T inv_range = (T)0.0;
@@ -19,10 +21,6 @@ template <typename T> struct UpdateFunctorPowStep {
   __device__ __forceinline__ void prepare(const param4_t &par_4, const T *) {
     T range = (T)par_4.z - (T)par_4.x;
     inv_range = (range != (T)0.0) ? (T)1.0 / range : (T)0.0;
-  }
-
-  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *write_noise_std) const {
-    return !(*write_noise_std > (T)0.0) && (inv_range != (T)0.0);
   }
 
   template <bool has_noise>
@@ -34,6 +32,9 @@ template <typename T> struct UpdateFunctorPowStep {
       const T *,
       T noise_std_dw,
       T stoch_z) const {
+    if (inv_range == (T)0.0) {
+      return;
+    }
     T wmin = (T)par_4.x;
     T wmax = (T)par_4.z;
     T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
@@ -114,23 +115,30 @@ template <typename T> struct UpdateFunctorPowStep {
   (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
    par.getName())
 
+#define ADD_KERNELS(FUNCTOR)                                                                       \
+  v.push_back(RPU::make_unique<PWUKernelParameterSingleFunctor<T, FUNCTOR, 1>> ARGS);              \
+  v.push_back(RPU::make_unique<PWUKernelParameterBatchFunctor<T, FUNCTOR, 1>> ARGS);               \
+  v.push_back(RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, FUNCTOR, 1>> ARGS);         \
+  v.push_back(                                                                                     \
+      RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<T, FUNCTOR, 1>> ARGS);
+
 template <typename T>
 pwukpvec_t<T> PowStepRPUDeviceCuda<T>::getUpdateKernels(
     int m_batch, int nK32, int use_bo64, bool out_trans, const PulsedUpdateMetaParameter<T> &up) {
 
   pwukpvec_t<T> v;
   const auto &par = getPar();
-  v.push_back(
-      RPU::make_unique<PWUKernelParameterSingleFunctor<T, UpdateFunctorPowStep<T>, 1>> ARGS);
-  v.push_back(RPU::make_unique<PWUKernelParameterBatchFunctor<T, UpdateFunctorPowStep<T>, 1>> ARGS);
-  v.push_back(
-      RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorPowStep<T>, 1>> ARGS);
-  v.push_back(
-      RPU::make_unique<
-          PWUKernelParameterBatchSharedWeightOutputFunctor<T, UpdateFunctorPowStep<T>, 1>> ARGS);
+  if (par.usesPersistentWeight()) {
+    using F = UpdateFunctorPowStep<T, true>;
+    ADD_KERNELS(F);
+  } else {
+    using F = UpdateFunctorPowStep<T, false>;
+    ADD_KERNELS(F);
+  }
   return v;
 }
 
+#undef ADD_KERNELS
 #undef ARGS
 
 template class PowStepRPUDeviceCuda<float>;

@@ -10,7 +10,9 @@
 
 namespace RPU {
 namespace {
-template <typename T> struct UpdateFunctorExpStep {
+template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStep {
+
+  static constexpr bool kFastOne = !has_write_noise;
 
   // y = 1 - A * exp(gamma * z) with z = 2 * w / (wmax - wmin) * a + b is written as
   // y = 1 - factor * exp(slope * w), where factor and slope are only computed once per weight
@@ -29,11 +31,6 @@ template <typename T> struct UpdateFunctorExpStep {
     slope_down = -global_pars[2] * z_slope;
   }
 
-  __device__ __forceinline__ bool
-  canUseFastOne(const param4_t &par_4, const T *global_pars) const {
-    return !(global_pars[6] > (T)0.0) && ((T)par_4.z > (T)par_4.x);
-  }
-
   template <bool has_noise>
   __device__ __forceinline__ void applyOne(
       T &w,
@@ -43,6 +40,9 @@ template <typename T> struct UpdateFunctorExpStep {
       const T *,
       T noise_std_dw,
       T stoch_z) const {
+    if ((T)par_4.z <= (T)par_4.x) {
+      return;
+    }
     T dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
     T factor = (negative > 0) ? factor_up : factor_down;
     T slope = (negative > 0) ? slope_up : slope_down;
@@ -119,7 +119,9 @@ template <typename T> struct UpdateFunctorExpStep {
   }
 };
 
-template <typename T> struct UpdateFunctorExpStepComplexNoise {
+template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStepComplexNoise {
+
+  static constexpr bool kFastOne = !has_write_noise;
 
   // y = 1 - A * exp(gamma * z) with z = 2 * w / (wmax - wmin) * a + b is written as
   // y = 1 - factor * exp(slope * w), where factor and slope are only computed once per weight
@@ -138,11 +140,6 @@ template <typename T> struct UpdateFunctorExpStepComplexNoise {
     slope_down = -global_pars[2] * z_slope;
   }
 
-  __device__ __forceinline__ bool
-  canUseFastOne(const param4_t &par_4, const T *global_pars) const {
-    return !(global_pars[6] > (T)0.0) && ((T)par_4.z > (T)par_4.x);
-  }
-
   template <bool has_noise>
   __device__ __forceinline__ void applyOne(
       T &w,
@@ -152,6 +149,9 @@ template <typename T> struct UpdateFunctorExpStepComplexNoise {
       const T *global_pars,
       T noise_std_dw,
       T stoch_z) const {
+    if ((T)par_4.z <= (T)par_4.x) {
+      return;
+    }
     T dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
     T factor = (negative > 0) ? factor_up : factor_down;
     T slope = (negative > 0) ? slope_up : slope_down;
@@ -232,61 +232,48 @@ template <typename T> struct UpdateFunctorExpStepComplexNoise {
 
 } // namespace
 
+#define EXP_ARGS                                                                                   \
+  (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
+   pars.getName())
+
+#define ADD_EXP_KERNELS(FUNCTOR, GC)                                                               \
+  v.push_back(RPU::make_unique<PWUKernelParameterSingleFunctor<T, FUNCTOR, GC>> EXP_ARGS);         \
+  v.push_back(RPU::make_unique<PWUKernelParameterBatchFunctor<T, FUNCTOR, GC>> EXP_ARGS);          \
+  v.push_back(RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, FUNCTOR, GC>> EXP_ARGS);    \
+  v.push_back(                                                                                     \
+      RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<T, FUNCTOR, GC>>           \
+          EXP_ARGS);
+
 template <typename T>
 pwukpvec_t<T> ExpStepRPUDeviceCuda<T>::getUpdateKernels(
     int m_batch, int nK32, int use_bo64, bool out_trans, const PulsedUpdateMetaParameter<T> &up) {
 
   pwukpvec_t<T> v;
   const auto &pars = getPar();
+  const bool has_wn = pars.usesPersistentWeight();
 
   if (pars.hasComplexNoise()) {
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterSingleFunctor<T, UpdateFunctorExpStepComplexNoise<T>, 9>>(
-            this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,
-            pars.getName()));
-
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterBatchFunctor<T, UpdateFunctorExpStepComplexNoise<T>, 9>>(
-            this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,
-            pars.getName()));
-
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorExpStepComplexNoise<T>, 9>>(
-            this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,
-            pars.getName()));
-
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<
-            T, UpdateFunctorExpStepComplexNoise<T>, 9>>(
-            this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,
-            pars.getName()));
-
+    if (has_wn) {
+      using F = UpdateFunctorExpStepComplexNoise<T, true>;
+      ADD_EXP_KERNELS(F, 9);
+    } else {
+      using F = UpdateFunctorExpStepComplexNoise<T, false>;
+      ADD_EXP_KERNELS(F, 9);
+    }
   } else {
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterSingleFunctor<T, UpdateFunctorExpStep<T>, 7>>(
-            this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,
-            pars.getName()));
-
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterBatchFunctor<T, UpdateFunctorExpStep<T>, 7>>(
-            this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,
-            pars.getName()));
-
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorExpStep<T>, 7>>(
-            this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,
-            pars.getName()));
-
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterBatchSharedWeightOutputFunctor<T, UpdateFunctorExpStep<T>, 7>>(
-            this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,
-            pars.getName()));
+    if (has_wn) {
+      using F = UpdateFunctorExpStep<T, true>;
+      ADD_EXP_KERNELS(F, 7);
+    } else {
+      using F = UpdateFunctorExpStep<T, false>;
+      ADD_EXP_KERNELS(F, 7);
+    }
   }
   return v;
 }
+
+#undef ADD_EXP_KERNELS
+#undef EXP_ARGS
 
 template class ExpStepRPUDeviceCuda<float>;
 #ifdef RPU_USE_DOUBLE

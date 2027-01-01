@@ -11,11 +11,9 @@
 
 namespace RPU {
 
-template <typename T> struct UpdateFunctorLinearStepMult {
+template <typename T, bool has_write_noise = false> struct UpdateFunctorLinearStepMult {
 
-  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *write_noise_std) const {
-    return !(*write_noise_std > (T)0.0);
-  }
+  static constexpr bool kFastOne = !has_write_noise;
 
   template <bool has_noise>
   __device__ __forceinline__ void applyOne(
@@ -87,11 +85,9 @@ template <typename T> struct UpdateFunctorLinearStepMult {
   }
 };
 
-template <typename T> struct UpdateFunctorLinearStepAdd {
+template <typename T, bool has_write_noise = false> struct UpdateFunctorLinearStepAdd {
 
-  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *write_noise_std) const {
-    return !(*write_noise_std > (T)0.0);
-  }
+  static constexpr bool kFastOne = !has_write_noise;
 
   template <bool has_noise>
   __device__ __forceinline__ void applyOne(
@@ -168,45 +164,41 @@ template <typename T> struct UpdateFunctorLinearStepAdd {
   (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
    par.getName())
 
+#define ADD_KERNELS(FUNCTOR)                                                                       \
+  v.push_back(RPU::make_unique<PWUKernelParameterSingleFunctor<T, FUNCTOR, 1>> ARGS);              \
+  v.push_back(RPU::make_unique<PWUKernelParameterBatchFunctor<T, FUNCTOR, 1>> ARGS);               \
+  v.push_back(RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, FUNCTOR, 1>> ARGS);         \
+  v.push_back(                                                                                     \
+      RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<T, FUNCTOR, 1>> ARGS);
+
 template <typename T>
 pwukpvec_t<T> LinearStepRPUDeviceCuda<T>::getUpdateKernels(
     int m_batch, int nK32, int use_bo64, bool out_trans, const PulsedUpdateMetaParameter<T> &up) {
 
   pwukpvec_t<T> v;
   const auto &par = getPar();
+  const bool has_wn = par.usesPersistentWeight();
   if (par.ls_mult_noise) {
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterSingleFunctor<T, UpdateFunctorLinearStepMult<T>, 1>>
-            ARGS);
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterBatchFunctor<T, UpdateFunctorLinearStepMult<T>, 1>>
-            ARGS);
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorLinearStepMult<T>, 1>>
-            ARGS);
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterBatchSharedWeightOutputFunctor<T, UpdateFunctorLinearStepMult<T>, 1>>
-            ARGS);
-
+    if (has_wn) {
+      using F = UpdateFunctorLinearStepMult<T, true>;
+      ADD_KERNELS(F);
+    } else {
+      using F = UpdateFunctorLinearStepMult<T, false>;
+      ADD_KERNELS(F);
+    }
   } else {
-
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterSingleFunctor<T, UpdateFunctorLinearStepAdd<T>, 1>>
-            ARGS);
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterBatchFunctor<T, UpdateFunctorLinearStepAdd<T>, 1>> ARGS);
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorLinearStepAdd<T>, 1>>
-            ARGS);
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterBatchSharedWeightOutputFunctor<T, UpdateFunctorLinearStepAdd<T>, 1>>
-            ARGS);
+    if (has_wn) {
+      using F = UpdateFunctorLinearStepAdd<T, true>;
+      ADD_KERNELS(F);
+    } else {
+      using F = UpdateFunctorLinearStepAdd<T, false>;
+      ADD_KERNELS(F);
+    }
   }
   return v;
 }
 
+#undef ADD_KERNELS
 #undef ARGS
 
 template class LinearStepRPUDeviceCuda<float>;

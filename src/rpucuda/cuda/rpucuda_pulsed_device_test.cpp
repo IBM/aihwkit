@@ -546,17 +546,15 @@ TEST(RPUDeviceNoiseTest, PulseNoiseDistributionAndWriteNoise) {
     check_pulse_noise(dp, (num_t)0.01, (num_t)0.5);
   }
 
-  // Verify write_noise_std > 0 with dw_min_std == 0 still generates noise (has_noise stays true)
-  {
-    LinearStepRPUDeviceMetaParameter<num_t> dp;
+  // Verify write_noise_std > 0 with dw_min_std == 0 across all write-noise functor specializations
+  // (exercises the has_write_noise=true BO64 dispatch where kFastOne == false).
+  auto check_write_noise = [&](auto dp) {
+    specific_settings(dp);
     dp.dw_min = 0.01;
     dp.dw_min_std = 0.0;
     dp.dw_min_dtod = 0.0;
+    dp.up_down_dtod = 0.0;
     dp.write_noise_std = 5.0; // scaled write noise = 5.0 * 0.01 = 0.05
-    dp.ls_decrease_up = 0.0;
-    dp.ls_decrease_down = 0.0;
-    dp.ls_decrease_up_dtod = 0.0;
-    dp.ls_decrease_down_dtod = 0.0;
     dp.w_max = 10.0;
     dp.w_min = -10.0;
     dp.w_max_dtod = 0.0;
@@ -601,7 +599,37 @@ TEST(RPUDeviceNoiseTest, PulseNoiseDistributionAndWriteNoise) {
       var += ((double)w[i] - mean) * ((double)w[i] - mean);
     }
     double std_emp = std::sqrt(var / (N - 1));
-    EXPECT_NEAR(std_emp, 0.05, 0.005);
+    EXPECT_NEAR(std_emp, 0.05, 0.005) << dp.getName();
+  };
+
+  {
+    LinearStepRPUDeviceMetaParameter<num_t> dp;
+    dp.ls_decrease_up = 0.0;
+    dp.ls_decrease_down = 0.0;
+    dp.ls_decrease_up_dtod = 0.0;
+    dp.ls_decrease_down_dtod = 0.0;
+    check_write_noise(dp);
+  }
+  {
+    SoftBoundsReferenceRPUDeviceMetaParameter<num_t> dp;
+    dp.reference_mean = 0.0;
+    dp.reference_std = 0.0;
+    dp.subtract_symmetry_point = false;
+    check_write_noise(dp);
+  }
+  {
+    ExpStepRPUDeviceMetaParameter<num_t> dp;
+    check_write_noise(dp);
+  }
+  {
+    PowStepRPUDeviceMetaParameter<num_t> dp;
+    dp.ps_gamma_dtod = 0.0;
+    dp.ps_gamma_up_down_dtod = 0.0;
+    check_write_noise(dp);
+  }
+  {
+    PiecewiseStepRPUDeviceMetaParameter<num_t> dp;
+    check_write_noise(dp);
   }
 }
 
