@@ -266,6 +266,7 @@ TEST_P(IOManagerTestFixture, OutputManagement) {
   io.bound_management = BoundManagementType::None;
 
   iom->initWithInput(curx->getDataConst(), io, x_size, 1, false);
+  iom->applyToInput(curx->getDataConst()); // sets the scale values
 
   CUDA_TIMING_START((this->context));
   iom->applyToOutputInPlace(curd->getData(), false);
