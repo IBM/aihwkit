@@ -103,11 +103,40 @@ Install the rest of the required packages::
 The quotes are needed in shells such as ``zsh``, where ``[...]`` is otherwise
 interpreted as a glob pattern.
 
+.. note::
+    These commands use pip's build isolation, where ``torch`` is not visible to
+    the build. They only install the dependencies and do not compile the library.
+
 
 Compile the library for development
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 After installing the requirements listed in the :ref:`Install-the-required-packages-label` section above, you can compile the ``aihwkit`` shared library.  There are several ways to compile the library.
+
+Via pip (editable install)
+""""""""""""""""""""""""""
+
+With ``torch`` and the packages in ``build-system.requires`` (see
+``pyproject.toml``) installed, the library can be compiled and installed in
+editable mode in one step::
+
+    $ pip install -e . --no-build-isolation
+
+This compiles a ``Release`` build, places the shared library under
+``src/aihwkit/simulator`` and makes ``aihwkit`` importable from any folder,
+without setting ``PYTHONPATH``. Changes in the Python files are picked up
+directly. After changing C++ or CUDA files, run the command again: only the
+changed files are recompiled.
+
+The ``cmake`` options are passed with the ``CMAKE_ARGS`` environment variable.
+For example, for a GPU build with ``MKL`` from the conda environment::
+
+    $ CMAKE_ARGS="-DUSE_CUDA=ON -DRPU_CUDA_ARCHITECTURES=$CUDA_ARCH -DRPU_BLAS=MKL -DCMAKE_PREFIX_PATH=$CONDA_PREFIX" \
+      pip install -e . --no-build-isolation
+
+See below for how to find ``CUDA_ARCH``. Add ``-v`` to the ``pip`` command to
+see the compiler output. If ``torch`` is not installed, the compilation is
+skipped with a warning that ``pip`` only shows with ``-v``.
 
 Via python command
 """"""""""""""""""
@@ -224,6 +253,9 @@ of the host.
 Use the compiled library
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
+After ``pip install -e . --no-build-isolation`` the library can be used
+directly. The rest of this section applies to the other ways of compiling.
+
 Once the library is compiled, the shared library will be created under the
 ``src/aihwkit/simulator`` directory when you are using ``inplace`` option. By default, this folder is not in the path
 that Python uses for finding modules: it needs to be added to the
@@ -308,6 +340,7 @@ process:
 =====================================  ===========================================================
 Environment variable                   Description
 =====================================  ===========================================================
+``CMAKE_ARGS``                         Additional ``cmake`` options, e.g. for ``pip install -e .``
 ``USE_CUDA``                           Default value of the ``USE_CUDA`` ``cmake`` option
 ``VIRTUAL_ENV``                        If present, its ``include``/``lib`` folders are added
                                        to the search paths and it is used as ``CMAKE_PREFIX_PATH``

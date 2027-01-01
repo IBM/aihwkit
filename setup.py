@@ -6,7 +6,10 @@
 
 """Setup.py for `aihwkit`."""
 
+import importlib.util
 import os
+import subprocess
+import sys
 
 from setuptools import find_packages
 from skbuild import setup
@@ -40,6 +43,32 @@ def get_long_description() -> str:
     with open(readme_path, encoding="utf-8") as readme_file:
         return readme_file.read().strip()
 
+
+def build_inplace_for_editable_install() -> None:
+    """Compile the C++/CUDA library in the source tree for ``pip install -e``.
+
+    ``pip install -e`` uses the setuptools ``editable_wheel`` command, for which
+    scikit-build does not run ``cmake``. Hence run the in-place build explicitly.
+    The ``cmake`` options can be set with the ``CMAKE_ARGS`` environment variable.
+    """
+    if "editable_wheel" not in sys.argv:
+        return
+
+    if importlib.util.find_spec("torch") is None:
+        # Always the case with build isolation: only install the dependencies.
+        print(
+            "WARNING: torch is not available at build time, skipping the compilation of aihwkit. "
+            "Install torch first and use `pip install -e . --no-build-isolation` to compile it.",
+            file=sys.stderr,
+        )
+        return
+
+    result = subprocess.run([sys.executable, "setup.py", "build_ext", "--inplace"], check=False)
+    if result.returncode != 0:
+        sys.exit("ERROR: compiling aihwkit for the editable install failed (see output above).")
+
+
+build_inplace_for_editable_install()
 
 setup(
     name="aihwkit",

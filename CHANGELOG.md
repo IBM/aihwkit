@@ -12,6 +12,12 @@ The format is based on [Keep a Changelog], and this project adheres to
 * `Fixed` for any bug fixes.
 * `Security` in case of vulnerabilities.
 
+## [Unreleased]
+
+### Added
+
+* Compile the C++/CUDA library with `pip install -e . --no-build-isolation`, with `cmake` options passed through the `CMAKE_ARGS` environment variable
+
 ## [1.2.0] - 2026/10/21
 
 ### Added 
