@@ -364,6 +364,14 @@ template <typename T> void Maximizer<T>::initializeBatchBuffer(int m_batch) {
   }
 }
 
+template <typename T> void Maximizer<T>::copyFirstMaxValueToHost(T *dest) {
+  context_->enforceDeviceId();
+  CUDA_CALL(cudaMemcpyAsync(
+      dest, dev_max_values_->getDataConst(), sizeof(T), cudaMemcpyDeviceToHost,
+      context_->getStream()));
+  context_->synchronizeStream();
+}
+
 template <typename T> void Maximizer<T>::setZeroBelow(T thres) {
   RPU::math::elemsetbelowzero(
       context_, dev_max_values_->getData(), dev_max_values_->getSize(), (T)thres);

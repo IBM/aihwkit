@@ -222,16 +222,16 @@ __global__ void kernelMixedPrecIntTransfer(
     const int size,
     const T *x_nm,
     const T *d_nm,
-    const T w_width_div_lr_chi_scale,
+    const T w_width_div_lr,
     const T momentum) {
 
   unsigned int tid = blockDim.x * blockIdx.x + threadIdx.x;
 
   if (tid < size) {
-    T d_width = *d_nm; //  already divided by d_bins/2 below
-    T x_width = *x_nm; //  already divided by x_bins/2 below
+    T d_width = *d_nm; // division by d_bins/2 is already included in w_width_div_lr
+    T x_width = *x_nm; // division by x_bins/2 is already included in w_width_div_lr
     T value = round(chi[tid]);
-    T thres = MAX(round(w_width_div_lr_chi_scale / (d_width * x_width)), (T)1.0);
+    T thres = MAX(round(w_width_div_lr / (d_width * x_width)), (T)1.0);
     T dw = trunc(value / thres); // multiplies of thres OK
 
     transfer_out[tid] = dw;
@@ -258,6 +258,7 @@ void MixedPrecIntRPUDeviceCuda<T>::forwardUpdate(
   }
 
   const auto &par = this->getPar();
+  // chi is in units of (d_nm / (d_bins / 2)) * (x_nm / (x_bins / 2))
   int chi_scale = (par.n_d_bins / 2) * (par.n_x_bins / 2);
 
   int nthreads = this->context_->getNThreads();
@@ -265,7 +266,7 @@ void MixedPrecIntRPUDeviceCuda<T>::forwardUpdate(
   kernelMixedPrecIntTransfer<T><<<nblocks, nthreads, 0, this->context_->getStream()>>>(
       this->dev_transfer_tmp_->getData(), dev_chi_->getData() + i_row_start * this->x_size_, t_size,
       this->noise_manager_x_->getScaleValues(), this->noise_manager_d_->getScaleValues(),
-      this->granularity_ / (T)(fabsf(lr) * chi_scale), par.momentum_chi);
+      this->granularity_ * (T)chi_scale / (T)fabsf(lr), par.momentum_chi);
 
   // requires to turn on update_managment / bl managment as well
   this->transfer_pwu_->update(

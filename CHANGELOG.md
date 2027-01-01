@@ -29,6 +29,9 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 * Support `scikit-build` 1.x, and stop with a clear message if it is missing when installing with `--no-build-isolation`
 * Find `OpenBLAS` installed with Homebrew on Apple silicon
+* Transfer threshold of `MixedPrecIntRPUDeviceCuda`, which was too small, so that it transferred more than the CPU version
+* Average of the maximal values (auto scale) on CUDA for a single vector after a larger batch, which wrote beyond the memory of the result
+* Use the given `PYTHON_EXECUTABLE` in `cmake` if several Python versions are installed
 * Declare all packages needed for compiling (`setuptools`, `wheel`, `ninja`) as dependencies, add `datasets` and `wandb` to the `examples` extra, and add the missing `visualization` and `fitting` extras
 
 ## [1.2.0] - 2026/10/21

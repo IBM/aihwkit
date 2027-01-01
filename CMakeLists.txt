@@ -243,7 +243,7 @@ if(BUILD_TEST)
     get_filename_component(test_name ${test_src} NAME_WE)
     add_executable(${test_name} ${test_src})
     target_link_libraries(${test_name} gtest gmock)
-    target_link_libraries(${test_name} torch_python c10 torch_cpu)
+    target_link_libraries(${test_name} c10 torch_cpu)
     set_target_properties(${test_name} PROPERTIES CXX_STANDARD ${RPU_CXX_STANDARD}
       POSITION_INDEPENDENT_CODE ON)
 

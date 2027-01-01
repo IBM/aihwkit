@@ -177,6 +177,17 @@ template <typename T> void testComputeScaleAndK(bool update_bl_management) {
     ASSERT_NEAR(m_x, x_sum / m_batch, 1e-4);
     ASSERT_NEAR(m_d, d_sum / m_batch, 1e-4);
 
+    T x_max = 0.0;
+    T d_max = 0.0;
+    umh.getAbsMax(x_max, d_max, m_batch);
+    ASSERT_FLOAT_EQ(x_max, Find_Absolute_Max<T>(x.data(), x_size * m_batch));
+    ASSERT_FLOAT_EQ(d_max, Find_Absolute_Max<T>(d.data(), d_size * m_batch));
+
+    // these values are computed again after getAbsMax, which uses the same buffer
+    umh.computeKandScaleValues(
+        cu_x.getData(), cu_d.getData(), dw_min, lr, true, update_bl_management, m_batch, false,
+        false, BL, 1.0, 1.0);
+
     // same values, but without waiting for the copy
     umh.copySumAbsMaxToHost(host_values, m_batch);
     const T *sums = host_values.wait();

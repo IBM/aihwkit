@@ -53,3 +53,9 @@ pytest:
 
 black:
 	git ls-files | grep \.py$$ | xargs black -t py310 -C --config .black
+
+.PHONY: cpp_tests
+cpp_tests:
+	cmake -S . -B _skbuild/cpp_tests -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=ON -DPYTHON_EXECUTABLE=$$(which python) -DTorch_DIR=$$(python -c "import torch; print(torch.__path__[0])")/share/cmake/Torch ${flags}
+	cmake --build _skbuild/cpp_tests --target cpp_tests -j8
+	ctest --test-dir _skbuild/cpp_tests --output-on-failure

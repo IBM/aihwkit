@@ -105,8 +105,10 @@ public:
     } else {
       p.up.pulse_type = PulseType::DeterministicImplicit;
       p.up._debug_kernel_index = abs(kernelidx) - 1;
-      p.up.x_res_implicit = 0.01;
-      p.up.d_res_implicit = 0.01;
+      // x * d * BL should never be halfway between two pulse numbers (as for a resolution of 0.01),
+      // since CPU and GPU might round these cases differently
+      p.up.x_res_implicit = 1.0 / 101;
+      p.up.d_res_implicit = 1.0 / 101;
       p.up.desired_BL = 5 * K;
     }
 
@@ -307,6 +309,8 @@ TEST(RPUDeviceResetTest, ConsecutiveResets) {
   ConstantStepRPUDeviceMetaParameter<num_t> dp;
   dp.w_max = 10;
   dp.w_min = -10;
+  dp.w_max_dtod = 0.0; // otherwise, some of the bounds are on the other side of zero
+  dp.w_min_dtod = 0.0;
   dp.reset = 0.0;
   dp.reset_dtod = 0.0;
   dp.reset_std = reset_std;

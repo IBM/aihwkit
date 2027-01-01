@@ -95,6 +95,22 @@ else()
 endif()
 
 # Python and pybind11
+# If only PYTHON_EXECUTABLE is given, FindPython would ignore it and might pick
+# another installed version. Ask it for its real path, as it might be a wrapper
+# script (e.g. of pyenv).
+if(PYTHON_EXECUTABLE AND NOT Python3_EXECUTABLE)
+  execute_process(COMMAND "${PYTHON_EXECUTABLE}" -c "import sys; print(sys.executable)"
+      RESULT_VARIABLE RPU_PYTHON_RESULT
+      OUTPUT_VARIABLE RPU_PYTHON_PATH
+      OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(NOT RPU_PYTHON_RESULT EQUAL 0)
+    message(FATAL_ERROR "Could not run the given PYTHON_EXECUTABLE: ${PYTHON_EXECUTABLE}")
+  endif()
+  set(Python3_EXECUTABLE "${RPU_PYTHON_PATH}")
+  if(NOT Python_EXECUTABLE)
+    set(Python_EXECUTABLE "${RPU_PYTHON_PATH}")
+  endif()
+endif()
 find_package(Python3 COMPONENTS Interpreter Development.Module)
 include_directories(${Python3_INCLUDE_DIRS})  # order matters (before pybind)
 

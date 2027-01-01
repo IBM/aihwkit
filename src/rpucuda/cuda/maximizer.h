@@ -33,7 +33,10 @@ public:
   void saturateAbove(T thres);
 
   inline T *getMaxValues() { return dev_max_values_->getData(); };
+  /* CAUTION: copies the whole buffer, which might be larger than the current batch */
   inline void copyMaxValuesToHost(T *dest) { dev_max_values_->copyTo(dest); };
+  /* only the value of the first vector */
+  void copyFirstMaxValueToHost(T *dest);
 
   void printMaxValues() { dev_max_values_->printValues(); };
 

@@ -704,8 +704,8 @@ void UpdateManagementHelper<T>::getAverageAbsMax(T &m_x, T &m_d, int m_batch) co
   // CAUTION needs computeKandScaleValues to be called !
 
   if (m_batch == 1) {
-    x_maximizer_->copyMaxValuesToHost(&m_x);
-    d_maximizer_->copyMaxValuesToHost(&m_d);
+    x_maximizer_->copyFirstMaxValueToHost(&m_x);
+    d_maximizer_->copyFirstMaxValueToHost(&m_d);
     return;
   }
 
@@ -722,8 +722,8 @@ void UpdateManagementHelper<T>::getAverageLogAbsMax(T &m_x, T &m_d, int m_batch)
   // CAUTION needs computeKandScaleValues to be called !
 
   if (m_batch == 1) {
-    x_maximizer_->copyMaxValuesToHost(&m_x);
-    d_maximizer_->copyMaxValuesToHost(&m_d);
+    x_maximizer_->copyFirstMaxValueToHost(&m_x);
+    d_maximizer_->copyFirstMaxValueToHost(&m_d);
     return;
   }
 
@@ -750,8 +750,8 @@ template <typename T> void UpdateManagementHelper<T>::getAbsMax(T &m_x, T &m_d, 
   // CAUTION needs computeKandScaleValues to be called !
 
   if (m_batch == 1) {
-    x_maximizer_->copyMaxValuesToHost(&m_x);
-    d_maximizer_->copyMaxValuesToHost(&m_d);
+    x_maximizer_->copyFirstMaxValueToHost(&m_x);
+    d_maximizer_->copyFirstMaxValueToHost(&m_d);
     return;
   }
 

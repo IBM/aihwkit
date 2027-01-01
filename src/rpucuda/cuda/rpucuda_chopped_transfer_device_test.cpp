@@ -95,14 +95,12 @@ public:
     std::uniform_real_distribution<float> udist(-1.2, 1.2);
     auto urnd = std::bind(udist, generator);
 
-    // just assign some numbers from the weight matrix
-    float tol = 0.01;
     for (int i = 0; i < x_size * m_batch; i++) {
-      rx[i] = (num_t)(std::round(urnd() / tol) * tol);
+      rx[i] = (num_t)urnd();
     }
 
     for (int j = 0; j < d_size * m_batch; j++) {
-      rd[j] = (num_t)(std::round(urnd() / tol) * tol);
+      rd[j] = (num_t)urnd();
     }
 
     up_pwu = RPU::make_unique<PulsedWeightUpdater<num_t>>(context, x_size, d_size);
@@ -356,8 +354,10 @@ TEST_P(RPUDeviceCudaTestFixture, CUDAvsCPU) {
 
   PulsedMetaParameter<num_t> p;
   p.up = up;
-  p.up.x_res_implicit = 0.1;
-  p.up.d_res_implicit = 0.1;
+  // CPU and GPU might round values exactly in the middle differently. Thus avoid that
+  // x * d * BL is halfway between two pulse numbers (as it would be for a resolution of 0.1)
+  p.up.x_res_implicit = 1.0 / 11;
+  p.up.d_res_implicit = 1.0 / 11;
   p.up.desired_BL = 100;
   p.up.update_bl_management = true;
   p.up.update_management = true;
@@ -370,6 +370,8 @@ TEST_P(RPUDeviceCudaTestFixture, CUDAvsCPU) {
   dp->transfer_up.pulse_type = PulseType::None;
 
   dp->transfer_io.is_perfect = true;
+  // the fast weights are multiples of dw_min, thus the threshold should not be one
+  dp->buffer_granularity = 0.7;
 
   CudaArray<num_t> dev_x(context, x_size * m_batch, this->rx.data());
   CudaArray<num_t> dev_d(context, d_size * m_batch, this->rd.data());
@@ -410,7 +412,7 @@ TEST_P(RPUDeviceCudaTestFixture, CUDAvsCPU) {
   DEBUG_OUT("CUDA vs. CPU:");
   for (int i = 0; i < size; i++) {
     DEBUG_OUT("[" << i / x_size << "," << i % x_size << "]: " << w2[i] << " \tvs. \t" << w[i]);
-    EXPECT_NEAR(w[i], w2[i], 0.10001); // rounding differences between CPU and CUDA?
+    EXPECT_NEAR(w[i], w2[i], 1e-4); // dw_min is 0.1
   }
 }
 
