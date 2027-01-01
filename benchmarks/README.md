@@ -69,6 +69,10 @@ PYTHONPATH=../aihwkit_old/src python benchmarks/bench_lenet5_training.py \
     --label old --output lenet5_old.json
 ```
 
+By default, aihwkit waits for the GPU at the end of each forward, backward, and update of a tile.
+`--non-blocking` switches that off (`analog_tile.non_blocking = True` for all tiles), so that the
+host can already prepare the next step.
+
 The `commit` in the output is the one of the library that was used. `--transfer-every` changes the
 number of vectors between two transfers, which is 1 in the example.
 

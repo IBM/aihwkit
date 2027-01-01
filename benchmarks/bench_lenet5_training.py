@@ -65,6 +65,11 @@ def get_parser(description: str) -> argparse.ArgumentParser:
     parser.add_argument("--learning-rate", type=float, default=0.01)
     parser.add_argument("--dw-min", type=float, default=0.05, help="step size of the devices")
     parser.add_argument("--transfer-every", type=float, help="override, in number of vectors")
+    parser.add_argument(
+        "--non-blocking",
+        action="store_true",
+        help="do not wait for the GPU at the end of each forward, backward, and update of a tile",
+    )
     parser.add_argument("--warmup", type=int, default=100, help="first steps, not timed")
     parser.add_argument("--phase-steps", type=int, default=200, help="steps to time the phases")
     parser.add_argument("--profile-steps", type=int, default=5, help="0 disables the profiler")
@@ -129,6 +134,8 @@ class Trainer:
         self.images, self.labels = train_data
         self.device = self.images.device
         self.model = model.to(self.device)
+        for analog_tile in self.model.analog_tiles():
+            analog_tile.non_blocking = args.non_blocking
         self.optimizer = AnalogSGD(self.model.parameters(), lr=args.learning_rate)
         self.optimizer.regroup_param_groups(self.model)
         self.loss = torch.zeros((), device=self.device)
