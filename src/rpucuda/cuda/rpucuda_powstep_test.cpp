@@ -13,6 +13,7 @@
 #include "utility_functions.h"
 #include "gtest/gtest.h"
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <random>
 
@@ -47,8 +48,10 @@ public:
 
     p.up.desired_BL = K;
     p.up.pulse_type = PulseType::DeterministicImplicit;
-    p.up.d_res_implicit = 0.01;
-    p.up.x_res_implicit = 0.01;
+    // CPU and CUDA round exact .5 differently. An odd number of steps avoids it
+    const int n_steps = 101;
+    p.up.d_res_implicit = (num_t)1.0 / n_steps;
+    p.up.x_res_implicit = (num_t)1.0 / n_steps;
 
     dp.w_max = 1;
     dp.w_min = -1;
@@ -106,12 +109,16 @@ public:
     std::uniform_real_distribution<float> udist(-1., 1.);
     auto urnd = std::bind(udist, generator);
 
-    // just assign some numbers from the weigt matrix
-    for (int i = 0; i < x_size * m_batch; i++)
-      rx[i] = (num_t)urnd();
+    // Random multiples of the resolution, and 1 as the maximum of each vector, so that the scales of
+    // the update management are the same for all vectors. Otherwise, a value can be so close to the
+    // middle of two steps that CPU and CUDA round it differently (and the pulse counts differ)
+    auto random_step = [&]() { return (num_t)(std::round(urnd() * n_steps) / n_steps); };
+    for (int i = 0; i < x_size * m_batch; i++) {
+      rx[i] = (i % x_size == 0) ? (num_t)1.0 : random_step();
+    }
 
     for (int j = 0; j < d_size * m_batch; j++) {
-      rd[j] = (num_t)urnd();
+      rd[j] = (j % d_size == 0) ? (num_t)1.0 : random_step();
     }
 
     x_cuvec = RPU::make_unique<CudaArray<num_t>>(context, x_size);
