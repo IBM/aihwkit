@@ -27,5 +27,23 @@ The AGAD / Chopped-TTv2 update is also split into the stages `fast` (update of A
 
 `--device cpu` only checks that the script runs. `--nvtx` marks the phases for `nsys`.
 
+The synapse is by default the soft-bounds model of the AGAD paper (Rasch et al., Nat. Commun. 15,
+7133 (2024), Eqs. (4)-(6) and Fig. 3). `--synapse reram-sb` selects the `ReRamSB` presets, which
+are also soft-bounds devices, but with other parameters (used for `baseline.json`):
+
+|                        | `paper` (default)      | `reram-sb`              |
+| ---------------------- | ---------------------- | ----------------------- |
+| `w_min`, `w_max`       | -1, 1                  | -0.75, 1.25             |
+| `dw_min`               | 0.1 (`--n-states 20`)  | 0.002 (1000 states)     |
+| `dw_min_std`           | 0.3                    | 3.75                    |
+| `write_noise_std`      | 0                      | 56                      |
+| `desired_bl`           | 5                      | 31                      |
+| `transfer_every`       | 5                      | 1                       |
+| `in_chop_prob`         | 0.1                    | 0.02 AGAD, 0.01 c-TTv2  |
+| `fast_lr`              | 1                      | 0.5                     |
+| `auto_granularity`     | 200                    | 1000                    |
+
+`--desired-bl`, `--transfer-every` and `--in-chop-prob` override single values.
+
 `--dw-min-std 0` and `--write-noise-std 0` switch off the pulse noise / write noise of the
 devices, which shows how much of the update is spent on random numbers.

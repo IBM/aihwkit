@@ -1,0 +1,303 @@
+# -*- coding: utf-8 -*-
+
+# (C) Copyright 2026 IBM. All Rights Reserved.
+#
+# Licensed under the MIT license. See LICENSE file in the project root for details.
+
+"""Verify the update of the fast matrix A of AGAD / Chopped-TTv2 against a numpy model.
+
+The tests protect changes of the (CUDA) update kernels. The numpy model applies every single
+pulse one after the other, for soft-bounds devices whose step size depends on the current state.
+It thus has a different result as soon as the order of the pulses on a device is changed.
+
+* Without noise and with pulse probability 1, all numbers have to agree.
+* With noise, or with random pulses, mean and variance over many devices have to agree.
+"""
+
+from itertools import product
+from typing import Any, Dict, NamedTuple, Optional, Tuple
+from unittest import SkipTest, TestCase
+
+import numpy as np
+from parameterized import parameterized
+from torch import device as torch_device, from_numpy, manual_seed
+
+from aihwkit.simulator.configs import (
+    ChoppedTransferCompound,
+    DynamicTransferCompound,
+    IOParameters,
+    SoftBoundsReferenceDevice,
+    UnitCellRPUConfig,
+    UpdateParameters,
+)
+from aihwkit.simulator.rpu_base import cuda
+from aihwkit.simulator.tiles.analog import AnalogTileWithoutPeriphery
+
+DW_MIN = 0.1
+TAIL_WEIGHTENING = 1.0
+CHOP_EVERY = 2  # regular chopper: switches with every 2nd read-out of the same column
+
+
+class Setup(NamedTuple):
+    """Parameters of one test case."""
+
+    algorithm: str  # "agad" or "cttv2"
+    use_cuda: bool
+    n_pulses: int = 5
+    transfer_every: int = 5
+    chopper: bool = True
+    noise: float = 0.0
+    dtod: float = 0.3
+
+
+def create_rpu_config(setup: Setup) -> UnitCellRPUConfig:
+    """Soft-bounds synapse as in the AGAD paper, with a fixed pulse probability."""
+
+    def soft_bounds() -> SoftBoundsReferenceDevice:
+        return SoftBoundsReferenceDevice(
+            w_max=1.0,
+            w_min=-1.0,
+            w_max_dtod=setup.dtod,
+            w_min_dtod=setup.dtod,
+            dw_min=DW_MIN,
+            dw_min_dtod=setup.dtod,
+            dw_min_dtod_log_normal=True,
+            up_down_dtod=setup.dtod,
+            dw_min_std=setup.noise,
+            write_noise_std=0.0,
+            subtract_symmetry_point=True,
+            construction_seed=123,
+        )
+
+    kwargs: Dict[str, Any] = {
+        "unit_cell_devices": [soft_bounds(), soft_bounds()],
+        "transfer_every": setup.transfer_every,
+        "units_in_mbatch": False,
+        "transfer_columns": True,
+        "transfer_forward": IOParameters(is_perfect=True),
+        "transfer_update": UpdateParameters(
+            desired_bl=1, update_bl_management=False, update_management=False
+        ),
+        "fast_lr": DW_MIN * setup.n_pulses,  # pulse probability is |x * d|
+        "scale_fast_lr": False,
+        "auto_scale": False,
+        "auto_granularity": 0.0,
+        "buffer_granularity": 1e6,  # no write to C, the buffer just accumulates
+        "in_chop_prob": 1.0 / CHOP_EVERY if setup.chopper else 0.0,
+        "in_chop_random": False,
+        "out_chop_prob": 0.0,
+    }
+    if setup.algorithm == "agad":
+        device: Any = DynamicTransferCompound(tail_weightening=TAIL_WEIGHTENING, **kwargs)
+    else:
+        device = ChoppedTransferCompound(**kwargs)
+    return UnitCellRPUConfig(
+        device=device,
+        update=UpdateParameters(
+            desired_bl=setup.n_pulses, update_bl_management=False, update_management=False
+        ),
+    )
+
+
+class NumpyModel:
+    """Sequential model of the update of A, of the choppers, and of the read-outs of A."""
+
+    def __init__(self, setup: Setup, params: Dict[str, np.ndarray], seed: int = 1):
+        self.setup = setup
+        self.w_fast = params["hidden_weights_0"].astype(np.float64)
+        self.params = {key: value.astype(np.float64) for key, value in params.items()}
+        self.chopper = np.ones(self.w_fast.shape[1])
+        self.readout = np.zeros_like(self.w_fast)
+        self.n_vectors = 0
+        self.n_transfers = 0
+        self.rng = np.random.default_rng(seed)
+
+    def apply_pulse(self, up_pulse: np.ndarray, down_pulse: np.ndarray) -> None:
+        """Apply one pulse, Eq. (4) of the AGAD paper."""
+        par = self.params
+        weight = self.w_fast + par["reference_0"]
+        xi_noise = self.setup.noise * self.rng.standard_normal(weight.shape)
+        step_up = par["dwmin_up_0"] * (1 - weight / par["max_bound_0"] + xi_noise)
+        step_down = -par["dwmin_down_0"] * (1 - weight / par["min_bound_0"] + xi_noise)
+        new = weight + np.where(up_pulse, step_up, 0) + np.where(down_pulse, step_down, 0)
+        new = np.clip(new, par["min_bound_0"], par["max_bound_0"])
+        self.w_fast = np.where(up_pulse | down_pulse, new - par["reference_0"], self.w_fast)
+
+    def transfer(self) -> None:
+        """Read one column of A, and switch its chopper."""
+        in_size = self.w_fast.shape[1]
+        column, i_round = self.n_transfers % in_size, self.n_transfers // in_size
+        value = self.w_fast[:, column]
+        if self.setup.algorithm == "agad":  # running average without the chopper sign
+            rate = min(TAIL_WEIGHTENING / CHOP_EVERY, 1.0)
+            self.readout[:, column] += rate * (value - self.readout[:, column])
+        else:
+            self.readout[:, column] += self.chopper[column] * value
+        # the CPU version switches in the last round of a period, the CUDA version in the first
+        switch_round = 0 if self.setup.use_cuda else CHOP_EVERY - 1
+        if self.setup.chopper and i_round % CHOP_EVERY == switch_round:
+            self.chopper[column] *= -1
+        self.n_transfers += 1
+
+    def update(self, x_input: np.ndarray, d_input: np.ndarray) -> None:
+        """Update with one mini-batch."""
+        for x_vec, d_vec in zip(x_input, d_input):
+            sign = -np.outer(np.sign(d_vec), np.sign(x_vec) * self.chopper)
+            for _ in range(self.setup.n_pulses):
+                x_on = self.rng.random(x_vec.shape) < np.abs(x_vec)
+                d_on = self.rng.random(d_vec.shape) < np.abs(d_vec)
+                coincidence = np.outer(d_on, x_on)
+                self.apply_pulse(coincidence & (sign > 0), coincidence & (sign < 0))
+            self.n_vectors += 1
+            if self.n_vectors % self.setup.transfer_every == 0:
+                self.transfer()
+
+
+def run_both(  # pylint: disable=too-many-positional-arguments
+    setup: Setup,
+    shape: Tuple[int, int],
+    m_batch: int,
+    n_updates: int,
+    magnitude: float = 1.5,  # pulse probability above 1, thus no randomness
+    constant_sign: bool = False,
+) -> Tuple[Dict[str, np.ndarray], NumpyModel]:
+    """Update tile and numpy model with the same inputs (magnitude times -1, 0, or 1)."""
+    if setup.use_cuda and not cuda.is_compiled():
+        raise SkipTest("not compiled with CUDA support")
+
+    manual_seed(4321)
+    rng = np.random.default_rng(4321)
+    out_size, in_size = shape
+    device = torch_device("cuda" if setup.use_cuda else "cpu")
+    analog_tile = AnalogTileWithoutPeriphery(out_size, in_size, create_rpu_config(setup))
+    if setup.use_cuda:
+        analog_tile = analog_tile.cuda(device)
+    analog_tile.set_learning_rate(1.0)
+
+    def get_params() -> Dict[str, np.ndarray]:
+        params = analog_tile.get_hidden_parameters()
+        return {key: value.cpu().numpy() for key, value in params.items()}
+
+    model = NumpyModel(setup, get_params())
+    for _ in range(n_updates):
+        if constant_sign:
+            # same sequence of signs for all devices
+            x_input = np.ones((m_batch, in_size))
+            d_input = np.repeat(rng.choice([-1, 1], (m_batch, 1)), out_size, axis=1)
+        else:
+            x_input = rng.choice([-1, 0, 1], (m_batch, in_size))
+            d_input = rng.choice([-1, 0, 1], (m_batch, out_size))
+        x_input = (magnitude * x_input).astype(np.float32)
+        d_input = (magnitude * d_input).astype(np.float32)
+        analog_tile.tile.update(
+            from_numpy(x_input).to(device), from_numpy(d_input).to(device), False
+        )
+        model.update(x_input, d_input)
+    return get_params(), model
+
+
+def get_readout(setup: Setup, params: Dict[str, np.ndarray]) -> np.ndarray:
+    """Get what the algorithm has accumulated from the read-outs of A."""
+    if setup.algorithm == "agad":
+        return params["running_mean_weight"]
+    # the buffer is H += lr / (buffer_granularity * dw_min) * chopper * A
+    return params["buffered_FP_weight_0"] * 1e6 * DW_MIN
+
+
+def case_name(func: Any, _: Any, param: Any) -> str:
+    """Readable name of the test cases."""
+    return func.__name__ + "_" + "_".join(str(arg) for arg in param.args)
+
+
+DEVICES = [("agad", "cpu"), ("cttv2", "cpu"), ("agad", "cuda"), ("cttv2", "cuda")]
+
+
+class TransferUpdateKernelTest(TestCase):
+    """Compare the update of A with the numpy model."""
+
+    def assert_same(self, setup: Setup, params: Dict[str, np.ndarray], model: NumpyModel) -> None:
+        """All devices agree, and so do the values of A at the time of the read-outs."""
+        np.testing.assert_allclose(params["hidden_weights_0"], model.w_fast, atol=2e-5)
+        scale = 1.0 if setup.algorithm == "agad" else max(1.0, np.abs(model.readout).max())
+        np.testing.assert_allclose(
+            get_readout(setup, params) / scale, model.readout / scale, atol=2e-5
+        )
+
+    @parameterized.expand(
+        [
+            names + numbers
+            for names, numbers in product(
+                DEVICES,
+                # m_batch, transfer_every, n_pulses; including BL > 31 and transfers that are
+                # not aligned with the mini-batch
+                [(1, 1, 5), (1, 5, 5), (7, 5, 1), (32, 5, 5), (33, 7, 5), (70, 10, 31), (9, 5, 40)],
+            )
+        ],
+        name_func=case_name,
+    )
+    def test_exact(
+        self, algorithm: str, device: str, m_batch: int, transfer_every: int, n_pulses: int
+    ) -> None:
+        """Without any randomness, all devices have to follow the sequence of pulses."""
+        setup = Setup(algorithm, device == "cuda", n_pulses, transfer_every)
+        shape = (37, 11)  # not a multiple of 32, and several rounds of transfers
+        n_updates = int(np.ceil(5 * shape[1] * transfer_every / m_batch))
+        params, model = run_both(setup, shape, m_batch, n_updates)
+        self.assertGreaterEqual(model.n_transfers, 4 * shape[1])
+        self.assert_same(setup, params, model)
+
+    @parameterized.expand(DEVICES, name_func=case_name)
+    def test_exact_large(self, algorithm: str, device: str) -> None:
+        """Same for a larger matrix, which needs several blocks of threads."""
+        setup = Setup(algorithm, device == "cuda")
+        params, model = run_both(setup, (150, 290), 64, 3)
+        self.assert_same(setup, params, model)
+
+    @parameterized.expand([("cttv2", "cpu"), ("cttv2", "cuda")], name_func=case_name)
+    def test_no_chopper(self, algorithm: str, device: str) -> None:
+        """Same without chopper (TTv2), AGAD always needs one."""
+        setup = Setup(algorithm, device == "cuda", chopper=False)
+        params, model = run_both(setup, (37, 11), 32, 9)
+        self.assert_same(setup, params, model)
+
+    def test_model_depends_on_order(self) -> None:
+        """Any other order of the vectors gives a different result for the numpy model."""
+        setup = Setup("agad", False, chopper=False)
+        params, _ = run_both(setup, (8, 8), 1, 0)
+        rng = np.random.default_rng(1)
+        x_input, d_input = rng.choice([-1, 1], (20, 8)), rng.choice([-1, 1], (20, 8))
+        forward, backward = NumpyModel(setup, params), NumpyModel(setup, params)
+        forward.update(x_input, d_input)
+        backward.update(x_input[::-1], d_input[::-1])
+        self.assertGreater(np.median(np.abs(forward.w_fast - backward.w_fast)), 1e-2)
+
+    def assert_same_statistics(
+        self, result: np.ndarray, reference: np.ndarray, n_independent: Optional[int] = None
+    ) -> None:
+        """Mean and standard deviation agree within 5 standard errors."""
+        n_independent = n_independent or result.size
+        std = reference.std()
+        error = std * np.sqrt(2 / n_independent)
+        self.assertLess(abs(result.mean() - reference.mean()), 5 * error)
+        self.assertLess(abs(result.std() - std), 5 * error)
+
+    @parameterized.expand(DEVICES, name_func=case_name)
+    def test_pulse_noise(self, algorithm: str, device: str) -> None:
+        """Identical devices differ only by their pulse noise, which has to be independent."""
+        setup = Setup(algorithm, device == "cuda", chopper=False, noise=0.3, dtod=0.0)
+        params, model = run_both(setup, (128, 128), 32, 2, constant_sign=True)
+        result = params["hidden_weights_0"]
+        self.assert_same_statistics(result, model.w_fast)
+
+        centered = (result - result.mean()) / result.std()
+        for shift, axis in product([1, 2, 16, 32], [0, 1]):
+            correlation = np.mean(centered * np.roll(centered, shift, axis=axis))
+            self.assertLess(abs(correlation), 5 / np.sqrt(result.size))
+
+    @parameterized.expand(DEVICES, name_func=case_name)
+    def test_random_pulses(self, algorithm: str, device: str) -> None:
+        """Statistics for pulse trains that are only partly filled."""
+        setup = Setup(algorithm, device == "cuda", chopper=False, noise=0.3, dtod=0.0)
+        params, model = run_both(setup, (256, 256), 32, 2, magnitude=0.5, constant_sign=True)
+        # devices of one row / column share their pulse trains
+        self.assert_same_statistics(params["hidden_weights_0"], model.w_fast, 256)

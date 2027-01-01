@@ -21,6 +21,11 @@ The update of AGAD (``DynamicTransferCompound``) and Chopped-TTv2
 * ``digital``:  ``kernelDynamicTransfer`` / ``kernelChoppedTransfer``
 * ``write``:    pulse trains and pulsed update of the slow matrix C
 
+The synapse is by default the soft-bounds model with the parameters of the AGAD paper
+(Rasch et al., Nat. Commun. 15, 7133 (2024), Eqs. (4)-(6) and Fig. 3): bounds at +/-1,
+``dw_min = 2 / n_states``, all variations 0.3, no write noise, at most 5 pulses, and a
+transfer every 5 vectors. ``--synapse reram-sb`` uses the unchanged ``ReRamSB`` presets.
+
 Example::
 
     python benchmarks/bench_transfer_update.py --sizes 512 2048 --batch-sizes 32 512 \
@@ -49,6 +54,7 @@ import torch
 from torch.profiler import ProfilerActivity, profile, record_function
 
 import aihwkit
+from aihwkit.simulator.configs import SoftBoundsReferenceDevice
 from aihwkit.simulator.presets import (
     AGADReRamSBPreset,
     ChoppedTTv2ReRamSBPreset,
@@ -81,6 +87,14 @@ def parse_args() -> argparse.Namespace:
         "--sizes", nargs="+", default=["512"], help="N or OUTxIN, e.g. 512 256x1024"
     )
     parser.add_argument("--batch-sizes", nargs="+", type=int, default=[32, 512])
+    parser.add_argument(
+        "--synapse",
+        choices=["paper", "reram-sb"],
+        default="paper",
+        help="soft-bounds device as in the AGAD paper, or the ReRamSB presets",
+    )
+    parser.add_argument("--n-states", type=float, default=20, help="only for the paper synapse")
+    parser.add_argument("--desired-bl", type=int, help="override the maximal number of pulses")
     parser.add_argument("--transfer-every", type=float, help="override, in number of vectors")
     parser.add_argument("--in-chop-prob", type=float, help="override of the preset value")
     parser.add_argument("--dw-min-std", type=float, help="override the pulse noise of all devices")
@@ -126,9 +140,46 @@ def get_environment(device: torch.device, args: argparse.Namespace) -> Dict[str,
     }
 
 
+def create_paper_device(n_states: float) -> SoftBoundsReferenceDevice:
+    """Soft-bounds device of the AGAD paper, without reference offset (sigma_r = 0)."""
+    return SoftBoundsReferenceDevice(
+        w_max=1.0,
+        w_min=-1.0,
+        w_max_dtod=0.3,
+        w_min_dtod=0.3,
+        dw_min=2.0 / n_states,
+        dw_min_dtod=0.3,
+        dw_min_dtod_log_normal=True,
+        up_down_dtod=0.3,
+        dw_min_std=0.3,
+        mult_noise=False,
+        write_noise_std=0.0,
+        subtract_symmetry_point=True,
+    )
+
+
+def use_paper_settings(name: str, rpu_config: Any, n_states: float) -> None:
+    """Replace the devices and the hyper-parameters by those of the AGAD paper."""
+    rpu_config.update.desired_bl = 5
+    if name == "single":
+        rpu_config.device = create_paper_device(n_states)
+        return
+    compound = rpu_config.device
+    compound.unit_cell_devices = [create_paper_device(n_states) for _ in range(2)]
+    compound.transfer_every = 5
+    compound.fast_lr = 1.0
+    compound.auto_granularity = 200
+    if name in STAGED:
+        compound.in_chop_prob = 0.1
+
+
 def create_rpu_config(name: str, args: argparse.Namespace) -> Any:
     """Create the preset and apply the overrides."""
     rpu_config = CONFIGS[name]()
+    if args.synapse == "paper":
+        use_paper_settings(name, rpu_config, args.n_states)
+    if args.desired_bl is not None:
+        rpu_config.update.desired_bl = args.desired_bl
     if name != "single" and args.transfer_every is not None:
         rpu_config.device.transfer_every = args.transfer_every
     if name in STAGED and args.in_chop_prob is not None:
