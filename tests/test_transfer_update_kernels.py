@@ -297,12 +297,21 @@ class TransferUpdateKernelTest(TestCase):
         self.assert_same(setup, params, model)
 
     @parameterized.expand(
-        [names + (management,) for names, management in product(DEVICES, [False, True])],
+        [
+            names + numbers
+            for names, numbers in product(DEVICES, [(5, False), (5, True), (40, False)])
+        ],
         name_func=case_name,
     )
-    def test_exact_large(self, algorithm: str, device: str, management: bool) -> None:
-        """Same for a larger matrix, which needs several blocks of threads."""
-        setup = Setup(algorithm, device == "cuda", management=management)
+    def test_exact_large(
+        self, algorithm: str, device: str, n_pulses: int, management: bool
+    ) -> None:
+        """Same for a larger matrix, which needs several blocks of threads.
+
+        The GPU packs several vectors into one number with management, and never does so for more
+        than 31 pulses. Otherwise, it picks the faster one.
+        """
+        setup = Setup(algorithm, device == "cuda", n_pulses, management=management)
         params, model = run_both(setup, (150, 290), 64, 3)
         self.assert_same(setup, params, model)
 

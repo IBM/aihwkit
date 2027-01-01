@@ -81,9 +81,6 @@ pwukpvec_t<T> PulsedWeightUpdater<T>::getValidUpdateKernels(
         }
       }
     }
-    if (v.size() > 0 && (m_batch >= 1000)) {
-      break; // prefer bo64 for large batch if possible
-    }
   }
   return v;
 }
@@ -149,7 +146,8 @@ void PulsedWeightUpdater<T>::tuneUpdate(
   is_async_update_ = false;
 
   CUDA_TIMING_INIT;
-  int nrepeats = 3;
+  const int nrounds = 2;
+  const int nrepeats = 2;
 
   CudaArray<T> dev_tmp_weights(context_, x_size_ * d_size_);
 
@@ -161,27 +159,36 @@ void PulsedWeightUpdater<T>::tuneUpdate(
   dev_tmp_weights.assignFromDevice(dev_weights);
   context_->synchronizeDevice(); // maybe other streams exist.
 
-  T min_timing = std::numeric_limits<T>::max();
+  for (auto &kpars : v) {
+    kpars->timing = std::numeric_limits<T>::max();
+  }
+
+  // Take the fastest run of each kernel. All kernels are tried in turn, so that none of them has a
+  // disadvantage if the GPU is slower in the beginning (e.g. because of a low clock rate).
+  for (int i_round = 0; i_round < nrounds; i_round++) {
+    for (auto &kpars : v) {
+      // The first run is not used: a change of the kernel might need to (re-)allocate the pulse
+      // buffers, set up more random states, or load the code of the kernel.
+      for (int i = 0; i < nrepeats + 1; i++) {
+        CUDA_TIMING_START(context_);
+        this->executeUpdate(
+            kpars, x_in, d_in, dev_tmp_weights.getData(), tmp_device, up_tuning, lr, m_batch,
+            x_trans_in, d_trans_in);
+        CUDA_TIMING_STOP_NO_OUTPUT(context_);
+        if (i > 0) {
+          kpars->timing = MIN(kpars->timing, (T)milliseconds);
+        }
+      }
+    }
+  }
+
   int min_i = 0;
-
   for (int k = 0; k < v.size(); k++) {
-
-    CUDA_TIMING_START(context_);
-
-    for (int i = 0; i < nrepeats; i++) {
-      this->executeUpdate(
-          v[k], x_in, d_in, dev_tmp_weights.getData(), tmp_device, up_tuning, lr, m_batch,
-          x_trans_in, d_trans_in);
-    }
     if (verbose_ > 1) {
-      CUDA_TIMING_STOP(context_, v[k]->getName());
-    } else {
-      CUDA_TIMING_STOP_NO_OUTPUT(context_);
+      std::cout << "\t" << BOLD_ON << v[k]->getName() << ": " << v[k]->timing << " msec" << BOLD_OFF
+                << std::endl;
     }
-    v[k]->timing = milliseconds / nrepeats;
-
-    if (v[k]->timing < min_timing) {
-      min_timing = v[k]->timing;
+    if (v[k]->timing < v[min_i]->timing) {
       min_i = k;
     }
   }
