@@ -42,7 +42,9 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
     T wmax = par_4.z; // [2]
     T wmin = par_4.x; // [0]
 
-    T &w = uw_std > (T)0.0 ? persistent_weight : apparent_weight;
+    const bool use_persistent = uw_std > (T)0.0;
+    // needs to be a copy. With a reference, the weight could not be kept in a register
+    T w = use_persistent ? persistent_weight : apparent_weight;
     T ref = reference_2.x;
 
     // negative > 0 means going up here ...
@@ -51,8 +53,10 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
 
     w += ref;
 
-    // n is larger 0 in any case
-    if (n == 1) {
+    // n is larger 0 in any case. Uses a single loop (not unrolled, and no special case for n == 1),
+    // so that the threads of a warp do their pulses together even if their n differs
+#pragma unroll 1
+    for (int i_updates = 0; i_updates < n; i_updates++) {
       if (noise_std_dw > (T)0.0) {
         T stoch_value = fastNormal(&local_state);
         stoch_value *= noise_std_dw;
@@ -60,32 +64,19 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
       } else {
         w += lin_a * w + lin_dw;
       }
+      // better always check both bounds
       w = (w > wmax) ? wmax : w;
       w = (w < wmin) ? wmin : w;
-    } else {
-      if (noise_std_dw > (T)0.0) {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          T stoch_value = fastNormal(&local_state);
-          stoch_value *= noise_std_dw;
-          w += (lin_a * w + lin_dw) * ((T)1.0 + stoch_value);
-          // better always check both bounds
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      } else {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          w += lin_a * w + lin_dw;
-          // better always check both bounds
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      }
     }
+
     w -= ref;
 
-    if (uw_std > (T)0.0) {
+    if (use_persistent) {
+      persistent_weight = w;
       T stoch_value = fastNormal(&local_state);
       apparent_weight = w + uw_std * stoch_value;
+    } else {
+      apparent_weight = w;
     }
   }
 };
@@ -118,7 +109,9 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceAdd {
     UNUSED(global_params_count); // fixed
 
     T uw_std = *write_noise_std;
-    T &w = uw_std > (T)0.0 ? persistent_weight : apparent_weight;
+    const bool use_persistent = uw_std > (T)0.0;
+    // needs to be a copy. With a reference, the weight could not be kept in a register
+    T w = use_persistent ? persistent_weight : apparent_weight;
     T wmax = par_4.z; // [2]
     T wmin = par_4.x; // [0]
     T ref = reference_2.x;
@@ -129,8 +122,10 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceAdd {
 
     w += ref;
 
-    // n is larger 0 in any case
-    if (n == 1) {
+    // n is larger 0 in any case. Uses a single loop (not unrolled, and no special case for n == 1),
+    // so that the threads of a warp do their pulses together even if their n differs
+#pragma unroll 1
+    for (int i_updates = 0; i_updates < n; i_updates++) {
       if (noise_std_dw > (T)0.0) {
         T stoch_value = fastNormal(&local_state);
         stoch_value *= noise_std_dw;
@@ -138,31 +133,19 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceAdd {
       } else {
         w += lin_a * w + lin_dw;
       }
+      // better always check both bounds
       w = (w > wmax) ? wmax : w;
       w = (w < wmin) ? wmin : w;
-    } else {
-      if (noise_std_dw > (T)0.0) {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          T stoch_value = fastNormal(&local_state);
-          stoch_value *= noise_std_dw;
-          w += lin_a * w + lin_dw * ((T)1.0 + stoch_value);
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      } else {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          w += lin_a * w + lin_dw;
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      }
     }
 
     w -= ref;
 
-    if (uw_std > (T)0.0) {
+    if (use_persistent) {
+      persistent_weight = w;
       T stoch_value = fastNormal(&local_state);
       apparent_weight = w + uw_std * stoch_value;
+    } else {
+      apparent_weight = w;
     }
   }
 };

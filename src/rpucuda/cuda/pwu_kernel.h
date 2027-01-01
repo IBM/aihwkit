@@ -879,8 +879,8 @@ __global__ void kernelUpdateWBatchFunctor(
 
 #define RPU_UWBS_LOAD_COUNTS_N(COUNT_T, ENFORCE_MIXED)                                             \
                                                                                                    \
-  int d_shared_index = d_sub_idx + d_shared_offset;                                                \
-  int x_shared_index = x_sub_idx + x_shared_offset;                                                \
+  int d_shared_index = d_shared_offset;                                                            \
+  int x_shared_index = x_shared_offset;                                                            \
   d_shared_offset += load_d_offset;                                                                \
   x_shared_offset += load_x_offset;                                                                \
                                                                                                    \
@@ -950,8 +950,8 @@ __global__ void kernelUpdateWBatchSharedSum(
     if (within_range) {
 
       // loop over all batches in the batch_stride
-      int d_shared_offset = 0;
-      int x_shared_offset = x_memoffset;
+      int d_shared_offset = d_sub_idx;
+      int x_shared_offset = x_memoffset + x_sub_idx;
       uint32_t negative = 0;
       uint32_t sum_n = 0;
       uint32_t last_negative = 0;
@@ -1023,8 +1023,8 @@ __global__ void kernelUpdateWBatchSharedSumBoundCheck(
     if (within_range) {
 
       // loop over all batches in the batch_stride
-      int d_shared_offset = 0;
-      int x_shared_offset = x_memoffset;
+      int d_shared_offset = d_sub_idx;
+      int x_shared_offset = x_memoffset + x_sub_idx;
       uint32_t negative = 0;
       uint32_t sum_n = 0;
       uint32_t last_negative = 0;
@@ -1112,8 +1112,8 @@ __global__ void kernelUpdateWBatchSharedFunctor(
     if (within_range) {
 
       // loop over all batches in the batch_stride
-      int d_shared_offset = 0;
-      int x_shared_offset = x_memoffset;
+      int d_shared_offset = d_sub_idx;
+      int x_shared_offset = x_memoffset + x_sub_idx;
       uint32_t negative = 0;
 
       for (int i_batch = 0; (i_batch < batch_stride) && (i_batch + i_stride < m_batch); i_batch++) {
@@ -1475,8 +1475,8 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
     if (within_range) {
 
       // loop over all batches in the batch_stride
-      int d_shared_offset = 0;
-      int x_shared_offset = x_memoffset;
+      int d_shared_offset = d_sub_idx;
+      int x_shared_offset = x_memoffset + x_sub_idx;
       uint32_t negative = 0;
 
       for (int i_load_batch = 0;

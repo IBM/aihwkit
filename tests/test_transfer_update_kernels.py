@@ -53,6 +53,7 @@ class Setup(NamedTuple):
     noise: float = 0.0
     dtod: float = 0.3
     write_noise: float = 0.0
+    mult_noise: bool = False
 
 
 def create_rpu_config(setup: Setup) -> UnitCellRPUConfig:
@@ -70,6 +71,7 @@ def create_rpu_config(setup: Setup) -> UnitCellRPUConfig:
             up_down_dtod=setup.dtod,
             dw_min_std=setup.noise,
             write_noise_std=setup.write_noise,
+            mult_noise=setup.mult_noise,
             subtract_symmetry_point=True,
             construction_seed=123,
         )
@@ -124,8 +126,13 @@ class NumpyModel:
         par = self.params
         weight = self.w_fast + par["reference_0"]
         xi_noise = self.setup.noise * self.rng.standard_normal(weight.shape)
-        step_up = par["dwmin_up_0"] * (1 - weight / par["max_bound_0"] + xi_noise)
-        step_down = -par["dwmin_down_0"] * (1 - weight / par["min_bound_0"] + xi_noise)
+        step_up = par["dwmin_up_0"] * (1 - weight / par["max_bound_0"])
+        step_down = -par["dwmin_down_0"] * (1 - weight / par["min_bound_0"])
+        if self.setup.mult_noise:
+            step_up, step_down = step_up * (1 + xi_noise), step_down * (1 + xi_noise)
+        else:
+            step_up += par["dwmin_up_0"] * xi_noise
+            step_down -= par["dwmin_down_0"] * xi_noise
         new = weight + np.where(up_pulse, step_up, 0) + np.where(down_pulse, step_down, 0)
         new = np.clip(new, par["min_bound_0"], par["max_bound_0"])
         self.w_fast = np.where(up_pulse | down_pulse, new - par["reference_0"], self.w_fast)
@@ -319,6 +326,19 @@ class TransferUpdateKernelTest(TestCase):
         for shift, axis in product([1, 2, 16, 32], [0, 1]):
             correlation = np.mean(centered * np.roll(centered, shift, axis=axis))
             self.assertLess(abs(correlation), 5 / np.sqrt(result.size))
+
+    @parameterized.expand(DEVICES, name_func=case_name)
+    def test_mult_noise(self, algorithm: str, device: str) -> None:
+        """Same checks for noise that is proportional to the step size, which has its own code."""
+        setup = Setup(algorithm, device == "cuda", mult_noise=True)
+        params, model = run_both(setup, (150, 290), 64, 3)
+        self.assert_same(setup, params, model)
+
+        chopper = algorithm == "agad"
+        setup = setup._replace(chopper=chopper, noise=0.3, dtod=0.0)
+        params, model = run_both(setup, (128, 128), 32, 2, constant_sign=True)
+        result, reference = params["hidden_weights_0"], model.w_fast
+        self.assert_same_statistics(result, reference, result.size)
 
     @parameterized.expand(DEVICES, name_func=case_name)
     def test_noise_distribution(self, algorithm: str, device: str) -> None:
