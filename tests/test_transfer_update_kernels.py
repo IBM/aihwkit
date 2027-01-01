@@ -15,7 +15,7 @@ It thus has a different result as soon as the order of the pulses on a device is
 """
 
 from itertools import product
-from typing import Any, Dict, NamedTuple, Optional, Tuple
+from typing import Any, Dict, NamedTuple, Tuple
 from unittest import SkipTest, TestCase
 
 import numpy as np
@@ -48,6 +48,7 @@ class Setup(NamedTuple):
     chopper: bool = True
     noise: float = 0.0
     dtod: float = 0.3
+    write_noise: float = 0.0
 
 
 def create_rpu_config(setup: Setup) -> UnitCellRPUConfig:
@@ -64,7 +65,7 @@ def create_rpu_config(setup: Setup) -> UnitCellRPUConfig:
             dw_min_dtod_log_normal=True,
             up_down_dtod=setup.dtod,
             dw_min_std=setup.noise,
-            write_noise_std=0.0,
+            write_noise_std=setup.write_noise,
             subtract_symmetry_point=True,
             construction_seed=123,
         )
@@ -104,7 +105,9 @@ class NumpyModel:
 
     def __init__(self, setup: Setup, params: Dict[str, np.ndarray], seed: int = 1):
         self.setup = setup
-        self.w_fast = params["hidden_weights_0"].astype(np.float64)
+        # with write noise, the update is done on the persistent weight
+        name = "persistent_weights_0" if setup.write_noise > 0 else "hidden_weights_0"
+        self.w_fast = params[name].astype(np.float64)
         self.params = {key: value.astype(np.float64) for key, value in params.items()}
         self.chopper = np.ones(self.w_fast.shape[1])
         self.readout = np.zeros_like(self.w_fast)
@@ -272,24 +275,32 @@ class TransferUpdateKernelTest(TestCase):
         self.assertGreater(np.median(np.abs(forward.w_fast - backward.w_fast)), 1e-2)
 
     def assert_same_statistics(
-        self, result: np.ndarray, reference: np.ndarray, n_independent: Optional[int] = None
+        self, result: np.ndarray, reference: np.ndarray, n_independent: int
     ) -> None:
-        """Mean and standard deviation agree within 5 standard errors."""
-        n_independent = n_independent or result.size
-        std = reference.std()
+        """Mean and standard deviation agree within 5 standard errors.
+
+        The mean is removed for each column, as its chopper can give it another sequence of signs.
+        """
+        std = np.sqrt(np.mean(reference.var(axis=0)))
         error = std * np.sqrt(2 / n_independent)
         self.assertLess(abs(result.mean() - reference.mean()), 5 * error)
-        self.assertLess(abs(result.std() - std), 5 * error)
+        self.assertLess(abs(np.sqrt(np.mean(result.var(axis=0))) - std), 5 * error)
 
     @parameterized.expand(DEVICES, name_func=case_name)
     def test_pulse_noise(self, algorithm: str, device: str) -> None:
         """Identical devices differ only by their pulse noise, which has to be independent."""
-        setup = Setup(algorithm, device == "cuda", chopper=False, noise=0.3, dtod=0.0)
+        chopper = algorithm == "agad"  # AGAD always needs one
+        setup = Setup(algorithm, device == "cuda", chopper=chopper, noise=0.3, dtod=0.0)
         params, model = run_both(setup, (128, 128), 32, 2, constant_sign=True)
-        result = params["hidden_weights_0"]
-        self.assert_same_statistics(result, model.w_fast)
+        result, reference = params["hidden_weights_0"], model.w_fast
+        self.assert_same_statistics(result, reference, result.size)
 
-        centered = (result - result.mean()) / result.std()
+        # every single column agrees, also the ones with a switched chopper
+        column_error = reference.std(axis=0) * np.sqrt(2 / result.shape[0])
+        difference = np.abs(result.mean(axis=0) - reference.mean(axis=0))
+        self.assertLess((difference / column_error).max(), 5)
+
+        centered = (result - result.mean(axis=0)) / result.std(axis=0)
         for shift, axis in product([1, 2, 16, 32], [0, 1]):
             correlation = np.mean(centered * np.roll(centered, shift, axis=axis))
             self.assertLess(abs(correlation), 5 / np.sqrt(result.size))
@@ -297,7 +308,25 @@ class TransferUpdateKernelTest(TestCase):
     @parameterized.expand(DEVICES, name_func=case_name)
     def test_random_pulses(self, algorithm: str, device: str) -> None:
         """Statistics for pulse trains that are only partly filled."""
-        setup = Setup(algorithm, device == "cuda", chopper=False, noise=0.3, dtod=0.0)
+        chopper = algorithm == "agad"
+        setup = Setup(algorithm, device == "cuda", chopper=chopper, noise=0.3, dtod=0.0)
         params, model = run_both(setup, (256, 256), 32, 2, magnitude=0.5, constant_sign=True)
         # devices of one row / column share their pulse trains
         self.assert_same_statistics(params["hidden_weights_0"], model.w_fast, 256)
+
+    @parameterized.expand(DEVICES, name_func=case_name)
+    def test_write_noise(self, algorithm: str, device: str) -> None:
+        """Write noise only changes the apparent weight, and is independent for all devices."""
+        chopper = algorithm == "agad"
+        write_noise = 2.0
+        setup = Setup(algorithm, device == "cuda", chopper=chopper, write_noise=write_noise)
+        params, model = run_both(setup, (128, 128), 32, 2, constant_sign=True)
+        persistent = params["persistent_weights_0"]
+        np.testing.assert_allclose(persistent, model.w_fast, atol=2e-5)
+
+        noise = (params["hidden_weights_0"] - persistent) / (write_noise * DW_MIN)
+        self.assertLess(abs(noise.mean()), 5 / np.sqrt(noise.size))
+        self.assertLess(abs(noise.std() - 1), 5 / np.sqrt(2 * noise.size))
+        for shift, axis in product([1, 2, 16, 32], [0, 1]):
+            correlation = np.mean(noise * np.roll(noise, shift, axis=axis))
+            self.assertLess(abs(correlation), 5 / np.sqrt(noise.size))

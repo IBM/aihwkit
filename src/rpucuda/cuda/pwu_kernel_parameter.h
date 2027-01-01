@@ -476,8 +476,9 @@ DEFINE_PWU_KERNEL_PARAMETER(
 
     if (x_counts_chunk || d_counts_chunk) {
       RPU_FATAL("Chunking and weight output is not supported together.");
-    } T dw_min_std =
-        static_cast<const PulsedRPUDeviceMetaParameter<T> &>(rpucuda_device->getPar()).dw_min_std;
+    }
+    // larger than zero also if only write noise is used, as the random states are needed then
+    T dw_min_std = rpucuda_device->getWeightGranularityNoise();
 
     if (cwo) {
       const auto &cwo_par = cwo->getPar();
