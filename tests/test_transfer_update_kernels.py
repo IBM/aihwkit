@@ -59,29 +59,30 @@ class Setup(NamedTuple):
     up_down: float = 0.0
 
 
+def create_soft_bounds(setup: Setup) -> SoftBoundsReferenceDevice:
+    """Soft-bounds synapse as in the AGAD paper."""
+    return SoftBoundsReferenceDevice(
+        w_max=setup.w_max,
+        w_min=-1.0,
+        w_max_dtod=setup.dtod,
+        w_min_dtod=setup.dtod,
+        dw_min=DW_MIN,
+        dw_min_dtod=setup.dtod,
+        dw_min_dtod_log_normal=True,
+        up_down=setup.up_down,
+        up_down_dtod=setup.dtod,
+        dw_min_std=setup.noise,
+        write_noise_std=setup.write_noise,
+        mult_noise=setup.mult_noise,
+        subtract_symmetry_point=True,
+        construction_seed=123,
+    )
+
+
 def create_rpu_config(setup: Setup) -> UnitCellRPUConfig:
-    """Soft-bounds synapse as in the AGAD paper, with a fixed pulse probability."""
-
-    def soft_bounds() -> SoftBoundsReferenceDevice:
-        return SoftBoundsReferenceDevice(
-            w_max=setup.w_max,
-            w_min=-1.0,
-            w_max_dtod=setup.dtod,
-            w_min_dtod=setup.dtod,
-            dw_min=DW_MIN,
-            dw_min_dtod=setup.dtod,
-            dw_min_dtod_log_normal=True,
-            up_down=setup.up_down,
-            up_down_dtod=setup.dtod,
-            dw_min_std=setup.noise,
-            write_noise_std=setup.write_noise,
-            mult_noise=setup.mult_noise,
-            subtract_symmetry_point=True,
-            construction_seed=123,
-        )
-
+    """Transfer compound with two soft-bounds devices, with a fixed pulse probability."""
     kwargs: Dict[str, Any] = {
-        "unit_cell_devices": [soft_bounds(), soft_bounds()],
+        "unit_cell_devices": [create_soft_bounds(setup), create_soft_bounds(setup)],
         "transfer_every": setup.transfer_every,
         "units_in_mbatch": False,
         "transfer_columns": True,
@@ -446,6 +447,56 @@ class TransferUpdateKernelTest(TestCase):
         for shift, axis in product([1, 2, 16, 32], [0, 1]):
             correlation = np.mean(noise * np.roll(noise, shift, axis=axis))
             self.assertLess(abs(correlation), 5 / np.sqrt(noise.size))
+
+
+class SparseUpdateKernelTest(TestCase):
+    """Update of a single device where most weights do not get any pulse, as in a transfer."""
+
+    @parameterized.expand(
+        product(["cpu", "cuda"], [(37, 11), (200, 300)], [1, 7, 32], [5, 40]), name_func=case_name
+    )
+    def test_exact(self, device: str, shape: Tuple[int, int], m_batch: int, n_pulses: int) -> None:
+        """Weights follow the sequence of pulses, and do not change at all without any pulse."""
+        # pylint: disable=too-many-locals
+        if device == "cuda" and not cuda.is_compiled():
+            raise SkipTest("not compiled with CUDA support")
+        setup = Setup("single", device == "cuda", n_pulses, 10**9, chopper=False)
+        rpu_config = SingleRPUConfig(
+            device=create_soft_bounds(setup),
+            update=UpdateParameters(
+                desired_bl=n_pulses, update_bl_management=False, update_management=False
+            ),
+        )
+        manual_seed(4321)
+        rng = np.random.default_rng(4321)
+        analog_tile = AnalogTileWithoutPeriphery(*shape, rpu_config)
+        if setup.use_cuda:
+            analog_tile = analog_tile.cuda()
+        analog_tile.set_learning_rate(DW_MIN * n_pulses)  # pulse probability is |x * d|
+
+        def get_weights() -> np.ndarray:
+            return analog_tile.tile.get_weights().cpu().numpy().copy()
+
+        params = analog_tile.get_hidden_parameters()
+        params = {key + "_0": value.cpu().numpy() for key, value in params.items()}
+        params["hidden_weights_0"] = get_weights()
+        model = NumpyModel(setup, params)
+        no_pulse = np.ones(shape, dtype=bool)
+        for _ in range(4):
+            x_input = rng.choice([-1, 1], (m_batch, shape[1])) * (rng.random(shape[1]) < 0.1)
+            d_input = rng.choice([-1, 0, 1], (m_batch, shape[0]), p=[0.1, 0.8, 0.1])
+            x_input, d_input = (1.5 * x_input).astype("float32"), (1.5 * d_input).astype("float32")
+            analog_tile.tile.update(
+                from_numpy(x_input).to(device), from_numpy(d_input).to(device), False
+            )
+            model.update(x_input, d_input)
+            no_pulse &= np.abs(d_input.T) @ np.abs(x_input) == 0
+
+        weights = get_weights()
+        np.testing.assert_allclose(weights, model.w_fast, atol=2e-5)
+        np.testing.assert_array_equal(weights[no_pulse], params["hidden_weights_0"][no_pulse])
+        self.assertGreater(no_pulse.mean(), 0.3)
+        self.assertLess(no_pulse.mean(), 1)
 
 
 class ConstantStepUpdateKernelTest(TestCase):

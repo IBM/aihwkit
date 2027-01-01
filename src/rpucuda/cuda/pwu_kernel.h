@@ -277,6 +277,13 @@ __device__ __forceinline__ void prepareFunctor(UpdateFunctor &, const param4_t &
     prepareFunctor(up_fun, par_4, 0);                                                              \
   }
 
+// loads the random state if not yet done. Use "has_state" to decide whether it needs to be saved
+#define RPU_FUNCTOR_LOAD_STATE                                                                     \
+  if (noise_std_dw > (T)0.0 && !has_state) {                                                       \
+    local_state = random_states[tid];                                                              \
+    has_state = true;                                                                              \
+  }
+
 /*********************************************************************************/
 /* Fast normal random numbers for the noise of the pulses
 
@@ -403,9 +410,7 @@ __global__ void kernelUpdateWFunctor(
   uint32_t n;
   bool mixed = false;
 
-  if (dw_min_std > (T)0.0 && tid < sz) {
-    local_state = random_states[tid];
-  }
+  bool has_state = false;
 
   for (int i_stride = 0; i_stride < sz; i_stride += total_threads) {
 
@@ -416,12 +421,13 @@ __global__ void kernelUpdateWFunctor(
       int dIdx = idx % dsz; // first d
       int xIdx = idx / dsz;
 
-      RPU_FUNCTOR_LOAD_PARAMS;
-
       getNfromCount<one_sided, count_t>(
           n, negative, mixed, &x_counts[xIdx], &d_counts[dIdx], nK32, xsz, dsz);
 
+      // only load what is needed, as often most weights do not get any pulse
       if (n > 0) {
+        RPU_FUNCTOR_LOAD_PARAMS;
+        RPU_FUNCTOR_LOAD_STATE;
         up_fun(
             w, n, negative, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
             local_state);
@@ -432,7 +438,7 @@ __global__ void kernelUpdateWFunctor(
       }
     }
   }
-  if (dw_min_std > (T)0.0 && tid < sz) {
+  if (has_state) {
     random_states[tid] = local_state;
   }
 }
@@ -698,8 +704,7 @@ __global__ void kernelUpdateWBatchFunctor(
   const int total_threads = blockDim.x * gridDim.x;
   curandState local_state;
   const T noise_std_dw = dw_min_std;
-  if (noise_std_dw > (T)0.0)
-    local_state = random_states[tid];
+  bool has_state = false;
 
   const int xsz = x_size;
   const int dsz = d_size;
@@ -717,18 +722,33 @@ __global__ void kernelUpdateWBatchFunctor(
     int dIdx = idx % dsz; // first d
     int xIdx = idx / dsz;
 
-    // first load the parameters (same for each batch)
-    RPU_FUNCTOR_LOAD_PARAMS;
+    bool mixed = false;
+    uint32_t negative = 0;
+    uint32_t n = 0;
 
-    for (int i_batch = 0; i_batch < m_batch; i_batch++) {
+    // First find the first pulse. Often most weights do not get any, e.g. when only a few columns
+    // are written in a transfer. In this case, the weight and its parameters are not needed.
+    int i_batch = 0;
+    for (; i_batch < m_batch; i_batch++) {
+      xptr = &x_counts[getIdxToLoad<x_trans>(i_batch, xIdx, xsz, m_batch, x_count_offset)];
+      dptr = &d_counts[getIdxToLoad<d_trans>(i_batch, dIdx, dsz, m_batch, d_count_offset)];
+      getNfromCount<one_sided, count_t>(n, negative, mixed, xptr, dptr, nK32, xsz, dsz);
+      if (n > 0) {
+        break;
+      }
+    }
+    if (i_batch >= m_batch) {
+      continue;
+    }
+
+    // load the parameters (same for each batch)
+    RPU_FUNCTOR_LOAD_PARAMS;
+    RPU_FUNCTOR_LOAD_STATE;
+
+    for (; i_batch < m_batch; i_batch++) {
 
       xptr = &x_counts[getIdxToLoad<x_trans>(i_batch, xIdx, xsz, m_batch, x_count_offset)];
       dptr = &d_counts[getIdxToLoad<d_trans>(i_batch, dIdx, dsz, m_batch, d_count_offset)];
-
-      bool mixed = false;
-      uint32_t negative = 0;
-      uint32_t n = 0;
-
       getNfromCount<one_sided, count_t>(n, negative, mixed, xptr, dptr, nK32, xsz, dsz);
       if (mixed) {
         // now n/negative are bit strings
@@ -755,8 +775,9 @@ __global__ void kernelUpdateWBatchFunctor(
       params_1[idx] = par_1;
     }
   }
-  if (noise_std_dw > (T)0.0)
+  if (has_state) {
     random_states[tid] = local_state;
+  }
 }
 
 /*********************************************************************************/
@@ -1696,6 +1717,7 @@ __global__ void kernelPulseCounter(
 } // namespace RPU
 #undef RPU_SAVE_WEIGHT_OUTPUT
 #undef RPU_FUNCTOR_LOAD_PARAMS
+#undef RPU_FUNCTOR_LOAD_STATE
 #undef RPU_UPDATE_WITH_SUM_N_INNER
 #undef RPU_UPDATE_WITH_SUM_N_INNER_BOUND_CHECK
 #undef RPU_UWBS_DEF_AND_STRIDE_LOOP
