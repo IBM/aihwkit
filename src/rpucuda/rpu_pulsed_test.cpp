@@ -123,7 +123,7 @@ public:
 };
 
 // types
-INSTANTIATE_TEST_CASE_P(MVType, RPUTestNoiseFreeFixture, ::testing::Range(0, 2));
+INSTANTIATE_TEST_SUITE_P(MVType, RPUTestNoiseFreeFixture, ::testing::Range(0, 2));
 
 TEST_P(RPUTestNoiseFreeFixture, ConstructAndTestFP) {
 

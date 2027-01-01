@@ -98,6 +98,27 @@ namespace RPU {
         <<<NBLOCKS, NTHREADS, SHARED_MEM, S>>> ARGS;                                               \
   };
 
+#define RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(                                                      \
+    NUM_T, COUNT_T, TRANS, HAS_NOISE, S, NBLOCKS, NTHREADS, SHARED_MEM, KERNEL, FUNCTOR, GP_COUNT, \
+    ARGS)                                                                                          \
+  if (HAS_NOISE) {                                                                                 \
+    if (TRANS) {                                                                                   \
+      KERNEL<NUM_T, 0, COUNT_T, true, true, FUNCTOR, GP_COUNT, true>                               \
+          <<<NBLOCKS, NTHREADS, SHARED_MEM, S>>> ARGS;                                             \
+    } else {                                                                                       \
+      KERNEL<NUM_T, 0, COUNT_T, false, false, FUNCTOR, GP_COUNT, true>                             \
+          <<<NBLOCKS, NTHREADS, SHARED_MEM, S>>> ARGS;                                             \
+    }                                                                                              \
+  } else {                                                                                         \
+    if (TRANS) {                                                                                   \
+      KERNEL<NUM_T, 0, COUNT_T, true, true, FUNCTOR, GP_COUNT, false>                              \
+          <<<NBLOCKS, NTHREADS, SHARED_MEM, S>>> ARGS;                                             \
+    } else {                                                                                       \
+      KERNEL<NUM_T, 0, COUNT_T, false, false, FUNCTOR, GP_COUNT, false>                            \
+          <<<NBLOCKS, NTHREADS, SHARED_MEM, S>>> ARGS;                                             \
+    }                                                                                              \
+  }
+
 #define RPU_SWITCH_TRANS_TEMPLATE(                                                                 \
     NUM_T, ONE_SIDED, COUNT_T, X_TRANS, D_TRANS, S, NBLOCKS, NTHREADS, SHARED_MEM, KERNEL, ARGS)   \
   if (ONE_SIDED == -1) {                                                                           \
@@ -322,15 +343,24 @@ DEFINE_PWU_KERNEL_BASE(
 
     int nK32_shared = this->implicit_pulses ? 1 : nK32;
     int reserved_shared_mem = 128 * sizeof(T); // for global pars
-    int sz = (d_size + 31) / 32 * 32 * (x_size + 15) / 16 * 16;
-    this->nthreads = MIN(RPU_THREADS_PER_BLOCK_UPDATE, sz);
-    this->nthreads = (this->nthreads + 31) / 32 * 32;
-    this->nblocks =
-        MIN(this->max_block_count, construction_context->getNBlocks(sz, this->nthreads));
-    this->shared_mem_per_batch = (this->nthreads / 32 + 32) * this->sizeof_count * nK32_shared;
+    int num_d_blocks = (d_size + 31) / 32;
+    this->nthreads = RPU_THREADS_PER_BLOCK_UPDATE;
+    while (this->nthreads > 32) {
+      int x_bs = this->nthreads / 32;
+      int total_blocks = num_d_blocks * ((x_size + x_bs - 1) / x_bs);
+      if (total_blocks >= construction_context->getSMCount() * 2) {
+        break;
+      }
+      this->nthreads /= 2;
+    }
+    int x_bs = this->nthreads / 32;
+    int total_blocks = num_d_blocks * ((x_size + x_bs - 1) / x_bs);
+    this->nblocks = MIN(this->max_block_count, total_blocks);
+    int x_shared_bs = ((x_bs & 1) == 0) ? (x_bs + 1) : x_bs;
+    this->shared_mem_per_batch = (x_shared_bs + 33) * this->sizeof_count * nK32_shared;
     int max_shared_mem = (construction_context->getSharedMemPerBlock() - reserved_shared_mem) /
                          RPU_UPDATE_BLOCKS_PER_SM;
-    this->max_batch_load_stride = max_shared_mem / this->shared_mem_per_batch;
+    this->max_batch_load_stride = MAX(max_shared_mem / this->shared_mem_per_batch, 1);
     this->shared_mem = this->shared_mem_per_batch * this->max_batch_load_stride;
     this->nstates = this->nthreads * this->nblocks;);
 
@@ -340,7 +370,8 @@ DEFINE_PWU_KERNEL_BASE(
     RPU_FATAL("nK32 changed. This is not supported");                                              \
   };                                                                                               \
                                                                                                    \
-  int batch_load_stride = MIN(this->max_batch_load_stride, m_batch);                               \
+  int eff_m_batch = this->use_bo64 ? MAX(blm->getBo64Batch(m_batch), 1) : m_batch;                 \
+  int batch_load_stride = MIN(this->max_batch_load_stride, eff_m_batch);                           \
   int shared_mem = this->shared_mem_per_batch * batch_load_stride;
 
 /********************************************************************************
@@ -434,18 +465,29 @@ DEFINE_PWU_KERNEL_BASE(
     /*ctor*/
 
     int nK32_shared = this->implicit_pulses ? 1 : nK32;
-
-    int sz = ((d_size + 31) / 32 * 32) * ((x_size + 15) / 16 * 16);
-    this->nthreads = MIN(RPU_THREADS_PER_BLOCK_UPDATE, sz);
-    this->nthreads = (this->nthreads + 31) / 32 * 32;
+    int reserved_shared_mem = 128 * sizeof(T); // for global pars
+    int num_d_blocks = (d_size + 31) / 32;
+    this->nthreads = RPU_THREADS_PER_BLOCK_UPDATE;
+    while (this->nthreads > 32) {
+      int x_bs = this->nthreads / 32;
+      int total_blocks = num_d_blocks * ((x_size + x_bs - 1) / x_bs);
+      if (total_blocks >= construction_context->getSMCount() * 2) {
+        break;
+      }
+      this->nthreads /= 2;
+    }
+    int x_bs = this->nthreads / 32;
+    int total_blocks = num_d_blocks * ((x_size + x_bs - 1) / x_bs);
     this->use_cwo = true;
-    this->nblocks =
-        MIN(this->max_block_count, construction_context->getNBlocks(sz, this->nthreads));
-    this->shared_mem_per_batch = (this->nthreads / 32 + 32) * this->sizeof_count * nK32_shared;
+    this->nblocks = MIN(this->max_block_count, total_blocks);
+    int x_shared_bs = ((x_bs & 1) == 0) ? (x_bs + 1) : x_bs;
+    this->shared_mem_per_batch = (x_shared_bs + 33) * this->sizeof_count * nK32_shared;
     if (this->use_bo64 && up.update_bl_management) {
       this->shared_mem_per_batch += sizeof(uint32_t);
-    } int max_shared_mem = construction_context->getSharedMemPerBlock() / RPU_UPDATE_BLOCKS_PER_SM;
-    this->max_batch_load_stride = max_shared_mem / this->shared_mem_per_batch;
+    }
+    int max_shared_mem = (construction_context->getSharedMemPerBlock() - reserved_shared_mem) /
+                         RPU_UPDATE_BLOCKS_PER_SM;
+    this->max_batch_load_stride = MAX(max_shared_mem / this->shared_mem_per_batch, 1);
     this->shared_mem = this->shared_mem_per_batch * this->max_batch_load_stride;
     this->nstates = this->nthreads * this->nblocks;);
 
@@ -468,7 +510,7 @@ DEFINE_PWU_KERNEL_PARAMETER(
     BatchSharedWeightOutputBase,
     /*run*/
     RPU_PWU_START_BATCH_SHARED_INIT;
-    if (this->use_bo64 && up.update_bl_management && (m_batch / 2 * 2 != m_batch)) {
+    if (this->use_bo64 && up.update_bl_management && (batch_load_stride & 1)) {
       shared_mem += sizeof(uint32_t);
     }
 
@@ -479,13 +521,14 @@ DEFINE_PWU_KERNEL_PARAMETER(
     }
     // larger than zero also if only write noise is used, as the random states are needed then
     T dw_min_std = rpucuda_device->getWeightGranularityNoise();
+    const bool has_noise = dw_min_std > (T)0.0;
 
     if (cwo) {
       const auto &cwo_par = cwo->getPar();
 
       if (this->implicit_pulses) {
-        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_OS(
-            T, 0, T, this->out_trans, this->out_trans, s, this->nblocks, this->nthreads, shared_mem,
+        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(
+            T, T, this->out_trans, has_noise, s, this->nblocks, this->nthreads, shared_mem,
             kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
             (dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
              rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),
@@ -498,9 +541,9 @@ DEFINE_PWU_KERNEL_PARAMETER(
              cwo->getDChopperInData(), cwo->getXChopperOutData(), cwo->getDChopperOutData(),
              cwo->getXSwitchingProbData(), cwo->getDSwitchingProbData(), dev_states));
       } else if (this->use_bo64) {
-        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_OS(
-            T, 0, uint64_t, this->out_trans, this->out_trans, s, this->nblocks, this->nthreads,
-            shared_mem, kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
+        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(
+            T, uint64_t, this->out_trans, has_noise, s, this->nblocks, this->nthreads, shared_mem,
+            kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
             (dev_weights, blm->getXCountsBo64Data(), this->x_size, blm->getDCountsBo64Data(),
              this->d_size, rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),
              rpucuda_device->get1ParamsData(), rpucuda_device->getGlobalParamsData(),
@@ -514,9 +557,9 @@ DEFINE_PWU_KERNEL_PARAMETER(
              dev_states, cwo->getWeightOutputSignalsData(), m_batch,
              blm->getKnData(up.update_bl_management, m_batch)));
       } else {
-        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_OS(
-            T, 0, uint32_t, this->out_trans, this->out_trans, s, this->nblocks, this->nthreads,
-            shared_mem, kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
+        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(
+            T, uint32_t, this->out_trans, has_noise, s, this->nblocks, this->nthreads, shared_mem,
+            kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
             (dev_weights, blm->getXCountsData(), this->x_size, blm->getDCountsData(), this->d_size,
              rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),
              rpucuda_device->get1ParamsData(), rpucuda_device->getGlobalParamsData(),
@@ -532,8 +575,8 @@ DEFINE_PWU_KERNEL_PARAMETER(
       // no CWO given
     } else {
       if (this->implicit_pulses) {
-        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_OS(
-            T, 0, T, this->out_trans, this->out_trans, s, this->nblocks, this->nthreads, shared_mem,
+        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(
+            T, T, this->out_trans, has_noise, s, this->nblocks, this->nthreads, shared_mem,
             kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
             (dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
              rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),
@@ -541,9 +584,9 @@ DEFINE_PWU_KERNEL_PARAMETER(
              batch_load_stride, dw_min_std, nullptr, nullptr, nullptr, 0, 0, 0, false, 0, 0, false,
              (T)0, (T)0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, dev_states));
       } else if (this->use_bo64) {
-        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_OS(
-            T, 0, uint64_t, this->out_trans, this->out_trans, s, this->nblocks, this->nthreads,
-            shared_mem, kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
+        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(
+            T, uint64_t, this->out_trans, has_noise, s, this->nblocks, this->nthreads, shared_mem,
+            kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
             (dev_weights, blm->getXCountsBo64Data(), this->x_size, blm->getDCountsBo64Data(),
              this->d_size, rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),
              rpucuda_device->get1ParamsData(), rpucuda_device->getGlobalParamsData(),
@@ -552,9 +595,9 @@ DEFINE_PWU_KERNEL_PARAMETER(
              nullptr, nullptr, nullptr, nullptr, dev_states, nullptr, m_batch,
              blm->getKnData(up.update_bl_management, m_batch)));
       } else {
-        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_OS(
-            T, 0, uint32_t, this->out_trans, this->out_trans, s, this->nblocks, this->nthreads,
-            shared_mem, kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
+        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(
+            T, uint32_t, this->out_trans, has_noise, s, this->nblocks, this->nthreads, shared_mem,
+            kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
             (dev_weights, blm->getXCountsData(), this->x_size, blm->getDCountsData(), this->d_size,
              rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),
              rpucuda_device->get1ParamsData(), rpucuda_device->getGlobalParamsData(),
@@ -608,6 +651,7 @@ DEFINE_PWU_KERNEL_PARAMETER(
 #undef RPU_SWITCH_TRANS_TEMPLATE
 #undef RPU_SWITCH_TRANS_TEMPLATE_OS
 #undef RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR
+#undef RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO
 #undef RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_OS
 #undef RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_IMPLICIT
 

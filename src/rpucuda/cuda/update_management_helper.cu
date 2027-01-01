@@ -449,25 +449,78 @@ __device__ __forceinline__ void getScaleAndK(
 }
 
 template <typename T>
+__device__ __forceinline__ void getScaleAndKSprob(
+    T &scale,
+    int &K,
+    T &x_sprob,
+    T &d_sprob,
+    const T x_val,
+    const T d_amax,
+    const bool um,
+    const bool ublm,
+    const T weight_granularity,
+    const T abs_lr,
+    const int Kmax,
+    const T um_grad_scale,
+    const T x_scaleprob_in,
+    const T d_scaleprob_in) {
+
+  getScaleAndK<T>(
+      scale, K, x_val, d_amax, ublm, weight_granularity, abs_lr, Kmax, um_grad_scale);
+
+  const T lr_div_dwmin = abs_lr / weight_granularity;
+  T x_sp;
+  T d_sp;
+  if (ublm) {
+    T sp = (K > 0) ? (T)sqrt(lr_div_dwmin / (T)K) : (T)0.0;
+    x_sp = sp;
+    d_sp = sp;
+  } else {
+    T default_sp = (Kmax > 0) ? (T)sqrt(lr_div_dwmin / (T)Kmax) : (T)0.0;
+    x_sp = (x_scaleprob_in >= (T)0.0) ? x_scaleprob_in : default_sp;
+    d_sp = (d_scaleprob_in >= (T)0.0) ? d_scaleprob_in : default_sp;
+  }
+
+  if (um) {
+    d_sprob = d_sp * scale;
+    x_sprob = x_sp / scale;
+  } else {
+    d_sprob = d_sp;
+    x_sprob = x_sp;
+  }
+}
+
+template <typename T>
 __global__ void kernelUMGetScaleAndKValues(
     T *scale_values,
+    T *x_sprob_values,
+    T *d_sprob_values,
     int *K_values,
     const T *x_amax_values,
     const T *d_amax_values,
     const int m_batch,
+    const bool um,
     const bool ublm,
     const T weight_granularity,
     const T lr,
     const int Kmax,
-    const T um_grad_scale) {
+    const T um_grad_scale,
+    const T x_scaleprob_in,
+    const T d_scaleprob_in) {
   int tid = blockDim.x * blockIdx.x + threadIdx.x;
   T abs_lr = fabs(lr);
 
   if (tid < m_batch) {
     int K = Kmax;
-    getScaleAndK<T>(
-        scale_values[tid], K, x_amax_values[tid], d_amax_values[tid], ublm, weight_granularity,
-        abs_lr, Kmax, um_grad_scale);
+    T scale = (T)1.0;
+    T x_sp = (T)0.0;
+    T d_sp = (T)0.0;
+    getScaleAndKSprob<T>(
+        scale, K, x_sp, d_sp, x_amax_values[tid], d_amax_values[tid], um, ublm, weight_granularity,
+        abs_lr, Kmax, um_grad_scale, x_scaleprob_in, d_scaleprob_in);
+    scale_values[tid] = scale;
+    x_sprob_values[tid] = x_sp;
+    d_sprob_values[tid] = d_sp;
     if (ublm) { // note:  K values are not set in case of ~ublm
       K_values[tid] = K;
     }
@@ -480,17 +533,22 @@ __global__ void kernelUMGetScaleAndKValues(
 template <typename T, int thread_block_size>
 __global__ void kernelUMGetScaleAndKcValuesSingleBlock(
     T *scale_values,
+    T *x_sprob_values,
+    T *d_sprob_values,
     int *K_values,
     kagg_t *Kc_values, // size m_batch + 1, the first is always 0
     T *sum_abs_max,    // size 2: sum for x and sum for d
     const T *x_amax_values,
     const T *d_amax_values,
     const int m_batch,
+    const bool um,
     const bool ublm,
     const T weight_granularity,
     const T lr,
     const int Kmax,
-    const T um_grad_scale) {
+    const T um_grad_scale,
+    const T x_scaleprob_in,
+    const T d_scaleprob_in) {
 
   // half precision would not be enough for the sums
   using sum_t = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
@@ -517,9 +575,15 @@ __global__ void kernelUMGetScaleAndKcValuesSingleBlock(
       d_sum += (sum_t)d_val;
 
       int K = Kmax;
-      getScaleAndK<T>(
-          scale_values[idx], K, x_val, d_val, ublm, weight_granularity, abs_lr, Kmax,
-          um_grad_scale);
+      T scale = (T)1.0;
+      T x_sp = (T)0.0;
+      T d_sp = (T)0.0;
+      getScaleAndKSprob<T>(
+          scale, K, x_sp, d_sp, x_val, d_val, um, ublm, weight_granularity, abs_lr, Kmax,
+          um_grad_scale, x_scaleprob_in, d_scaleprob_in);
+      scale_values[idx] = scale;
+      x_sprob_values[idx] = x_sp;
+      d_sprob_values[idx] = d_sp;
       if (ublm) { // note:  K values are not set in case of ~ublm
         K_values[idx] = K;
       }
@@ -601,6 +665,8 @@ template <typename T> void UpdateManagementHelper<T>::initializeBuffers(int m_ba
   dev_Kc_values_ = RPU::make_unique<CudaArray<kagg_t>>(context_, m_batch + 1);
   dev_Kc_values_->setConst(0);
   dev_scale_values_ = RPU::make_unique<CudaArray<T>>(context_, m_batch);
+  dev_x_sprob_values_ = RPU::make_unique<CudaArray<T>>(context_, m_batch);
+  dev_d_sprob_values_ = RPU::make_unique<CudaArray<T>>(context_, m_batch);
 
   // for translate
   const int nthreads = RPU_UMH_B64_NTHREADS;
@@ -825,7 +891,9 @@ void UpdateManagementHelper<T>::computeKandScaleValues(
     const bool d_trans,
     const int Kmax,
     const T um_reg_scale,
-    const T um_grad_scale) {
+    const T um_grad_scale,
+    const T x_scaleprob,
+    const T d_scaleprob) {
 
   if ((!update_management) && (!update_bl_management)) {
     return;
@@ -845,17 +913,19 @@ void UpdateManagementHelper<T>::computeKandScaleValues(
       const int nthreads = RPU_UMH_SINGLE_BLOCK_NTHREADS;
       kernelUMGetScaleAndKcValuesSingleBlock<T, nthreads>
           <<<1, nthreads, 0, context_->getStream()>>>(
-              dev_scale_values_->getData(), dev_K_values_->getData(), dev_Kc_values_->getData(),
+              dev_scale_values_->getData(), dev_x_sprob_values_->getData(),
+              dev_d_sprob_values_->getData(), dev_K_values_->getData(), dev_Kc_values_->getData(),
               dev_sumabsmax_value_->getData(), x_maximizer_->getMaxValues(),
-              d_maximizer_->getMaxValues(), m_batch, update_bl_management, weight_granularity, lr,
-              Kmax, um_grad_scale);
+              d_maximizer_->getMaxValues(), m_batch, update_management, update_bl_management,
+              weight_granularity, lr, Kmax, um_grad_scale, x_scaleprob, d_scaleprob);
       single_block_m_batch_ = m_batch;
     } else {
       int nblocks = context_->getNBlocks(m_batch, nthreads_);
       kernelUMGetScaleAndKValues<<<nblocks, nthreads_, 0, context_->getStream()>>>(
-          dev_scale_values_->getData(), dev_K_values_->getData(), x_maximizer_->getMaxValues(),
-          d_maximizer_->getMaxValues(), m_batch, update_bl_management, weight_granularity, lr, Kmax,
-          um_grad_scale);
+          dev_scale_values_->getData(), dev_x_sprob_values_->getData(),
+          dev_d_sprob_values_->getData(), dev_K_values_->getData(), x_maximizer_->getMaxValues(),
+          d_maximizer_->getMaxValues(), m_batch, update_management, update_bl_management,
+          weight_granularity, lr, Kmax, um_grad_scale, x_scaleprob, d_scaleprob);
       single_block_m_batch_ = 0;
     }
   }
@@ -864,7 +934,7 @@ void UpdateManagementHelper<T>::computeKandScaleValues(
 #define RPU_UMH_ITER_TEMPLATE(NUM_T, XITERT, DITERT)                                               \
   template void UpdateManagementHelper<NUM_T>::computeKandScaleValues(                             \
       XITERT, DITERT, const NUM_T, const NUM_T, const bool, const bool, const int, const bool,     \
-      const bool, const int, const NUM_T, const NUM_T);
+      const bool, const int, const NUM_T, const NUM_T, const NUM_T, const NUM_T);
 
 #define TRANSFLOAT(TRANS) TRANS, float
 

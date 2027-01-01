@@ -13,6 +13,7 @@ if(BUILD_TEST)
     CMAKE_ARGS        "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
                       "-DCMAKE_CXX_FLAGS=${TORCH_CXX_FLAGS}"
                       "-DCMAKE_BUILD_TYPE=Release"
+                      "-DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>"
     INSTALL_COMMAND   ""
     DOWNLOAD_EXTRACT_TIMESTAMP true
   )

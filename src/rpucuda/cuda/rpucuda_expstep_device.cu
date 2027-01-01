@@ -29,6 +29,34 @@ template <typename T> struct UpdateFunctorExpStep {
     slope_down = -global_pars[2] * z_slope;
   }
 
+  __device__ __forceinline__ bool
+  canUseFastOne(const param4_t &par_4, const T *global_pars) const {
+    return !(global_pars[6] > (T)0.0) && ((T)par_4.z > (T)par_4.x);
+  }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &,
+      const T *,
+      T noise_std_dw,
+      T stoch_z) const {
+    T dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
+    T factor = (negative > 0) ? factor_up : factor_down;
+    T slope = (negative > 0) ? slope_up : slope_down;
+    T y = (T)1.0 - factor * (T)__expf(slope * w);
+    if (y > (T)0.0) {
+      if (has_noise) {
+        w += y * ((T)1.0 + noise_std_dw * stoch_z) * dw;
+      } else {
+        w += y * dw;
+      }
+      w = clampBound(w, (T)par_4.x, (T)par_4.z);
+    }
+  }
+
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
       uint32_t n,
@@ -39,7 +67,7 @@ template <typename T> struct UpdateFunctorExpStep {
       const T *global_pars,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state)
+      PulseRng &local_state)
 
   {
     UNUSED(par_2);               // no used here
@@ -110,6 +138,37 @@ template <typename T> struct UpdateFunctorExpStepComplexNoise {
     slope_down = -global_pars[2] * z_slope;
   }
 
+  __device__ __forceinline__ bool
+  canUseFastOne(const param4_t &par_4, const T *global_pars) const {
+    return !(global_pars[6] > (T)0.0) && ((T)par_4.z > (T)par_4.x);
+  }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &,
+      const T *global_pars,
+      T noise_std_dw,
+      T stoch_z) const {
+    T dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
+    T factor = (negative > 0) ? factor_up : factor_down;
+    T slope = (negative > 0) ? slope_up : slope_down;
+    T y = (T)1.0 - factor * (T)__expf(slope * w);
+    if (y > (T)0.0) {
+      T dw_act = y * dw;
+      if (has_noise) {
+        T dw_std_add = global_pars[7];
+        T dw_std_slope = global_pars[8];
+        w += dw_act + stoch_z * noise_std_dw * (fabs(dw_act) + dw_std_add + dw_std_slope * fabs(w));
+      } else {
+        w += dw_act;
+      }
+      w = clampBound(w, (T)par_4.x, (T)par_4.z);
+    }
+  }
+
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
       uint32_t n,
@@ -120,7 +179,7 @@ template <typename T> struct UpdateFunctorExpStepComplexNoise {
       const T *global_pars,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state)
+      PulseRng &local_state)
 
   {
     UNUSED(par_2);               // no used here

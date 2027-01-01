@@ -156,6 +156,20 @@ public:
   int offset_;
 };
 
+template <typename T, typename IterT> struct EyeIterHelper {
+  static inline bool isFastEye(const IterT &, int, bool) { return false; }
+  static inline int getStartOffset(const IterT &) { return 0; }
+};
+
+template <typename T> struct EyeIterHelper<T, EyeInputIterator<T>> {
+  static inline bool isFastEye(const EyeInputIterator<T> &iter, int sz, bool trans) {
+    return !trans && iter.n_ == sz && iter.n_ > 0 && (iter.offset_ % iter.n_) == 0;
+  }
+  static inline int getStartOffset(const EyeInputIterator<T> &iter) {
+    return ((iter.offset_ / iter.n_) % iter.n_ + iter.n_) % iter.n_;
+  }
+};
+
 // Iterators
 template <typename T> class IndexReaderInputIterator {
 

@@ -126,7 +126,7 @@ private:
 
 class DynamicTransferCudaTestFixture : public ::testing::TestWithParam<TestSetting> {};
 
-INSTANTIATE_TEST_CASE_P(
+INSTANTIATE_TEST_SUITE_P(
     Settings,
     DynamicTransferCudaTestFixture,
     ::testing::Values(
@@ -261,6 +261,239 @@ TEST_P(DynamicTransferCudaTestFixture, UpdateAndTransfer) {
     sum += std::fabs(value);
   }
   ASSERT_GT(sum, dw_min);
+}
+
+// Verify fused direct diagonal read (kernelDirectDiagRead) against CPU DynamicTransferRPUDevice
+// for perfect IO, non-perfect IO (inp/out bounds, quantization, asymmetry, out_scale), IR-drop
+// fallback, both transfer_columns orientations, and multi-wrap skinny shapes (LeNet5 Conv1-like).
+TEST(DynamicTransferDirectDiagReadTest, NonPerfectIOAndWrapping) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+
+  const int x_size = 26;
+  const int d_size = 16;
+  const num_t dw_min = 0.05;
+
+  struct IOCase {
+    bool transfer_columns;
+    bool is_perfect;
+    num_t ir_drop;
+    bool flexible_in_size;
+  };
+  const std::vector<IOCase> cases = {
+      {true, true, (num_t)0.0, true},
+      {false, true, (num_t)0.0, true},
+      {true, false, (num_t)0.0, true},   // direct diag read with full non-perfect IO
+      {false, false, (num_t)0.0, false}, // row-wise direct diag read with non-perfect IO
+      {true, false, (num_t)0.1, true},   // IR-drop fallback to ForwardBackwardPassIOManaged
+  };
+
+  for (const auto &tc : cases) {
+    ConstantStepRPUDeviceMetaParameter<num_t> dp_cs;
+    dp_cs.dw_min = dw_min;
+    dp_cs.dw_min_dtod = 0.0;
+    dp_cs.dw_min_std = 0.0;
+    dp_cs.up_down_dtod = 0.0;
+    dp_cs.w_max = 10.0;
+    dp_cs.w_min = -10.0;
+    dp_cs.w_max_dtod = 0.0;
+    dp_cs.w_min_dtod = 0.0;
+
+    DynamicTransferRPUDeviceMetaParameter<num_t> dp(dp_cs, 2);
+    dp.gamma = 0.0;
+    dp.transfer_columns = tc.transfer_columns;
+    dp.transfer_every = 1;
+    dp.units_in_mbatch = false;
+    dp.in_chop_prob = 0.5;
+    dp.in_chop_random = false;
+    dp.out_chop_prob = 0.0;
+    dp.tail_weightening = 1.0;
+    dp.forget_buffer = false;
+    dp.momentum = 0.25;
+    dp.buffer_cap = 4.0;
+    dp.buffer_granularity = 2.0;
+    dp.transfer_flexible_insize = tc.flexible_in_size;
+    dp.transfer_lr = 1.0;
+    dp.scale_transfer_lr = false;
+    dp.step = 1.0;
+    dp.transfer_up.pulse_type = PulseType::None;
+    dp.transfer_up.desired_BL = 1;
+
+    dp.transfer_io.is_perfect = tc.is_perfect;
+    dp.transfer_io.out_noise = 0.0;
+    dp.transfer_io.inp_noise = 0.0;
+    dp.transfer_io.inp_sto_round = false;
+    dp.transfer_io.out_sto_round = false;
+    dp.transfer_io.ir_drop = tc.ir_drop;
+    dp.transfer_io.noise_management = NoiseManagementType::None;
+    dp.transfer_io.bound_management = BoundManagementType::None;
+    if (!tc.is_perfect) {
+      dp.transfer_io.inp_bound = 0.8;
+      dp.transfer_io.inp_res = 1.0 / 127.0;
+      dp.transfer_io.inp_asymmetry = 0.05;
+      dp.transfer_io.out_bound = 0.9;
+      dp.transfer_io.out_res = 1.0 / 127.0;
+      dp.transfer_io.out_asymmetry = -0.04;
+      dp.transfer_io.out_scale = 0.75;
+    }
+
+    PulsedMetaParameter<num_t> p;
+    p.up.pulse_type = PulseType::DeterministicImplicit;
+    p.up.x_res_implicit = 1.0 / 101.0;
+    p.up.d_res_implicit = 1.0 / 101.0;
+    p.up.desired_BL = 20;
+    p.up.update_management = true;
+    p.up.update_bl_management = true;
+
+    RPUPulsed<num_t> rpu(x_size, d_size);
+    rpu.populateParameter(&p, &dp);
+    std::vector<num_t> w_init(x_size * d_size, (num_t)0.0);
+    rpu.setWeights(w_init.data());
+    rpu.setLearningRate(0.5);
+
+    RPUCudaPulsed<num_t> rpucuda(context, rpu);
+    rpucuda.setLearningRate(0.5);
+    context->synchronize();
+
+    std::default_random_engine generator{31415};
+    std::uniform_real_distribution<float> udist(-0.9f, 0.9f);
+
+    // Batches include 105 > 4 * max(x_size, d_size) to test multi-wrap direct diag read & transfer
+    for (int m_batch : {1, 19, 105, 37}) {
+      std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+      for (auto &v : x) {
+        v = (num_t)udist(generator);
+      }
+      for (auto &v : d) {
+        v = (num_t)udist(generator);
+      }
+      CudaArray<num_t> dev_x(context, x);
+      CudaArray<num_t> dev_d(context, d);
+      context->synchronize();
+
+      rpu.update(x.data(), d.data(), false, m_batch);
+      rpucuda.update(dev_x.getData(), dev_d.getData(), false, m_batch);
+      context->synchronize();
+    }
+
+    std::vector<num_t> w_cpu(x_size * d_size), w_gpu(x_size * d_size);
+    rpu.getWeights(w_cpu.data());
+    rpucuda.getWeights(w_gpu.data());
+    context->synchronize();
+
+    const auto &cpu_dev =
+        dynamic_cast<const DynamicTransferRPUDevice<num_t> &>(rpu.getRPUDevice());
+    const auto &gpu_dev =
+        dynamic_cast<const DynamicTransferRPUDeviceCuda<num_t> &>(rpucuda.getRPUDeviceCuda());
+    const auto hidden_cpu = cpu_dev.getHiddenWeights();
+    const auto hidden_gpu = gpu_dev.getHiddenWeights();
+    ASSERT_EQ(hidden_cpu.size(), hidden_gpu.size());
+
+    int n_c_diff = 0;
+    double c_sum = 0.0;
+    for (int i = 0; i < x_size * d_size; i++) {
+      c_sum += std::fabs((double)w_gpu[i]);
+      if (std::fabs((double)w_cpu[i] - (double)w_gpu[i]) > 1e-3) {
+        n_c_diff++;
+      }
+    }
+    // Quantization boundaries can differ by at most 1 LSB on rare midpoint ties
+    ASSERT_LE(n_c_diff, tc.is_perfect ? 0 : 4)
+        << "transfer_columns=" << tc.transfer_columns << " is_perfect=" << tc.is_perfect
+        << " ir_drop=" << tc.ir_drop;
+    ASSERT_GT(c_sum, 0.0);
+
+    int n_hidden_diff = 0;
+    for (size_t i = 0; i < hidden_cpu.size(); i++) {
+      if (std::fabs((double)hidden_cpu[i] - (double)hidden_gpu[i]) > 5e-3) {
+        n_hidden_diff++;
+      }
+    }
+    ASSERT_LE(n_hidden_diff, tc.is_perfect ? 0 : 12)
+        << "transfer_columns=" << tc.transfer_columns << " is_perfect=" << tc.is_perfect
+        << " ir_drop=" << tc.ir_drop;
+  }
+}
+
+// End-to-end stress test with stochastic pulses, UM/UBLM, EyeInputIterator write path, random
+// in-chopper with out_chop_prob == 0 and > 0, and varying batch sizes.
+TEST(DynamicTransferDirectDiagReadTest, RandomInAndOutChoppersWithUM) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+
+  const int x_size = 26;
+  const int d_size = 16;
+
+  for (bool transfer_columns : {true, false}) {
+    for (num_t out_chop_prob : {(num_t)0.0, (num_t)0.4}) {
+      ConstantStepRPUDeviceMetaParameter<num_t> dp_cs;
+      dp_cs.dw_min = 0.02;
+      dp_cs.dw_min_std = 0.2;
+      dp_cs.w_max = 2.0;
+      dp_cs.w_min = -2.0;
+
+      DynamicTransferRPUDeviceMetaParameter<num_t> dp(dp_cs, 2);
+      dp.gamma = 0.0;
+      dp.transfer_columns = transfer_columns;
+      dp.transfer_every = 1;
+      dp.in_chop_prob = 0.25;
+      dp.in_chop_random = true;
+      dp.out_chop_prob = out_chop_prob;
+      dp.transfer_flexible_insize = true;
+      dp.transfer_io.is_perfect = false;
+      dp.transfer_io.inp_res = 1.0 / 127.0;
+      dp.transfer_io.out_res = 1.0 / 127.0;
+      dp.transfer_io.out_noise = 0.01;
+      dp.transfer_up.pulse_type = PulseType::StochasticCompressed;
+      dp.transfer_up.update_management = true;
+      dp.transfer_up.update_bl_management = true;
+      dp.transfer_up.desired_BL = 5;
+
+      PulsedMetaParameter<num_t> p;
+      p.up.pulse_type = PulseType::StochasticCompressed;
+      p.up.update_management = true;
+      p.up.update_bl_management = true;
+      p.up.desired_BL = 10;
+
+      RPUPulsed<num_t> rpu(x_size, d_size);
+      rpu.populateParameter(&p, &dp);
+      std::vector<num_t> w_init(x_size * d_size, (num_t)0.0);
+      rpu.setWeights(w_init.data());
+      rpu.setLearningRate(0.1);
+
+      RPUCudaPulsed<num_t> rpucuda(context, rpu);
+      rpucuda.setLearningRate(0.1);
+
+      std::default_random_engine generator{2027};
+      std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+
+      for (int step = 0; step < 15; step++) {
+        const int m_batch = std::vector<int>{1, 7, 64, 130, 19}[step % 5];
+        std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+        for (auto &v : x) {
+          v = (num_t)udist(generator);
+        }
+        for (auto &v : d) {
+          v = (num_t)udist(generator);
+        }
+        CudaArray<num_t> dev_x(context, x);
+        CudaArray<num_t> dev_d(context, d);
+        context->synchronize();
+        rpucuda.update(dev_x.getData(), dev_d.getData(), false, m_batch);
+        context->synchronize();
+      }
+
+      std::vector<num_t> w_gpu(x_size * d_size);
+      rpucuda.getWeights(w_gpu.data());
+      double abs_sum = 0.0;
+      for (auto v : w_gpu) {
+        ASSERT_TRUE(std::isfinite((double)v));
+        abs_sum += std::fabs((double)v);
+      }
+      ASSERT_GT(abs_sum, 0.0)
+          << "transfer_columns=" << transfer_columns << " out_chop_prob=" << out_chop_prob;
+    }
+  }
 }
 
 } // namespace

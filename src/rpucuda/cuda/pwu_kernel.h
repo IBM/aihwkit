@@ -69,9 +69,37 @@ __device__ __forceinline__ void getNfromCount(
 template <>
 __device__ __forceinline__ int
 getIdxToLoad<true>(int batch_index, int count_index, int sz, int m_batch, int count_offset) {
-  // batch first order
+  // batch first order: when nK32 == 1 (count_offset == sz), skip integer div/mod
   int batch_idx_aligned = batch_index + count_index * m_batch;
+  if (count_offset == sz) {
+    return batch_idx_aligned;
+  }
   return (batch_idx_aligned / sz) * count_offset + (batch_idx_aligned % sz);
+}
+
+template <typename count_t>
+__device__ __forceinline__ bool isCountZero(const count_t *ptr, int nK32) {
+  UNUSED(nK32);
+  return (*ptr) == (count_t)0;
+}
+
+template <> __device__ __forceinline__ bool isCountZero<uint32_t>(const uint32_t *ptr, int nK32) {
+  return (nK32 == 1) && (((*ptr) >> 1) == 0u);
+}
+
+template <> __device__ __forceinline__ bool isCountZero<uint64_t>(const uint64_t *ptr, int nK32) {
+  UNUSED(nK32);
+  return ((uint32_t)(*ptr)) == 0u;
+}
+
+template <typename T> __device__ __forceinline__ T clampBound(T w, T wmin, T wmax) {
+  w = (w > wmax) ? wmax : w;
+  w = (w < wmin) ? wmin : w;
+  return w;
+}
+
+template <> __device__ __forceinline__ float clampBound<float>(float w, float wmin, float wmax) {
+  return fminf(fmaxf(w, wmin), wmax);
 }
 
 template <>
@@ -237,9 +265,14 @@ DEFINE_GETNFROMCOUNT64(1, data &= neg; neg = ~0;);
 #undef DEFINE_GETNFROMCOUNT64
 #undef COMMA
 
-// Functors can implement "prepare(par_4, global_par)" to pre-compute values for the current weight,
-// which are then used for all its pulses. It is called once after the parameters of the weight are
-// loaded.
+// Optional functor hooks (discovered via SFINAE):
+// - prepare(par_4, global_par): pre-compute per-weight values once after parameters are loaded.
+// - canUseFastOne(par_4, global_par): whether applyOne() can be used for single pulses (e.g. no
+//   persistent write noise).
+// - enterWeight(w, par_4, par_2, par_1) / getApparentWeight(w, par_2, par_1): hoist per-weight
+//   reference add/sub out of the inner pulse loop.
+// - applyOne<has_noise>(w, negative, par_4, par_2, global_par, noise_std_dw, stoch_z): fast
+//   single-pulse update taking a pre-generated standard normal sample stoch_z.
 template <typename T, typename UpdateFunctor>
 __device__ __forceinline__ auto
 prepareFunctor(UpdateFunctor &up_fun, const param4_t &par_4, const T *global_par, int)
@@ -249,6 +282,71 @@ prepareFunctor(UpdateFunctor &up_fun, const param4_t &par_4, const T *global_par
 template <typename T, typename UpdateFunctor>
 __device__ __forceinline__ void prepareFunctor(UpdateFunctor &, const param4_t &, const T *, long) {
 }
+
+template <typename T, typename UpdateFunctor>
+__device__ __forceinline__ auto
+canUseFastOne(const UpdateFunctor &up_fun, const param4_t &par_4, const T *global_par, int)
+    -> decltype(up_fun.canUseFastOne(par_4, global_par)) {
+  return up_fun.canUseFastOne(par_4, global_par);
+}
+template <typename T, typename UpdateFunctor>
+__device__ __forceinline__ bool
+canUseFastOne(const UpdateFunctor &, const param4_t &, const T *, long) {
+  return false;
+}
+
+template <typename T, typename UpdateFunctor>
+__device__ __forceinline__ auto enterWeightFunctor(
+    const UpdateFunctor &up_fun,
+    T &w,
+    const param4_t &par_4,
+    const param2_t &par_2,
+    const T &par_1,
+    int) -> decltype(up_fun.enterWeight(w, par_4, par_2, par_1)) {
+  up_fun.enterWeight(w, par_4, par_2, par_1);
+}
+template <typename T, typename UpdateFunctor>
+__device__ __forceinline__ void enterWeightFunctor(
+    const UpdateFunctor &, T &, const param4_t &, const param2_t &, const T &, long) {}
+
+template <typename T, typename UpdateFunctor>
+__device__ __forceinline__ auto getApparentWeightFunctor(
+    const UpdateFunctor &up_fun, T w, const param2_t &par_2, const T &par_1, int)
+    -> decltype(up_fun.getApparentWeight(w, par_2, par_1)) {
+  return up_fun.getApparentWeight(w, par_2, par_1);
+}
+template <typename T, typename UpdateFunctor>
+__device__ __forceinline__ T
+getApparentWeightFunctor(const UpdateFunctor &, T w, const param2_t &, const T &, long) {
+  return w;
+}
+
+template <bool has_noise, typename T, typename UpdateFunctor>
+__device__ __forceinline__ auto applyOneFunctor(
+    const UpdateFunctor &up_fun,
+    T &w,
+    uint32_t negative,
+    const param4_t &par_4,
+    const param2_t &par_2,
+    const T *global_par,
+    T noise_std_dw,
+    T stoch_z,
+    int)
+    -> decltype(up_fun.template applyOne<has_noise>(
+        w, negative, par_4, par_2, global_par, noise_std_dw, stoch_z)) {
+  up_fun.template applyOne<has_noise>(w, negative, par_4, par_2, global_par, noise_std_dw, stoch_z);
+}
+template <bool has_noise, typename T, typename UpdateFunctor>
+__device__ __forceinline__ void applyOneFunctor(
+    const UpdateFunctor &,
+    T &,
+    uint32_t,
+    const param4_t &,
+    const param2_t &,
+    const T *,
+    T,
+    T,
+    long) {}
 
 #define RPU_FUNCTOR_INIT_VARS                                                                      \
   T w = 0;                                                                                         \
@@ -283,39 +381,104 @@ __device__ __forceinline__ void prepareFunctor(UpdateFunctor &, const param4_t &
 // loads the random state if not yet done. Use "has_state" to decide whether it needs to be saved
 #define RPU_FUNCTOR_LOAD_STATE                                                                     \
   if (noise_std_dw > (T)0.0 && !has_state) {                                                       \
-    local_state = random_states[tid];                                                              \
+    local_state.load(random_states, tid);                                                          \
     has_state = true;                                                                              \
   }
 
 /*********************************************************************************/
-/* Fast normal random numbers for the noise of the pulses
+/* Compact per-thread PRNG & fast normal random numbers for the noise of the pulses
 
-   Same as curand_normal (Box-Muller, which gives two numbers at once, the second is kept in
-   the state for the next call), but with reduced precision. Computing accurate normal
-   numbers would otherwise dominate the time of the update:
+   In default fast mode (without RPU_USE_EXACT_PULSE_NOISE):
+   -- Uses a 64-bit PCG32 state (2 registers instead of 12 for curandStateXORWOW), seeded from
+      and written back to random_states[tid] at kernel entry/exit.
+   -- Uses PTX .ftz approximations for log2 and rsqrt (u >= 0.5/65536 is never subnormal,
+      eliminating software subnormal guards).
+   -- Provides lockstep fastNormalPair() so BO64 pulse loops generate two normals per Box-Muller
+      without per-thread boxmuller_flag warp divergence.
 
-   -- The radius and the angle use 16 bits each, so that only one random integer is needed.
-      The largest possible absolute value is 4.85.
-   -- Uses the fast hardware approximations of log, sqrt, sin, and cos.
+   Compile with RPU_USE_EXACT_PULSE_NOISE to use curandState + curand_normal instead. */
+struct PulseRng {
+#ifdef RPU_USE_EXACT_PULSE_NOISE
+  curandState state;
 
-   Compile with RPU_USE_EXACT_PULSE_NOISE to use curand_normal instead. */
+  __device__ __forceinline__ void load(curandState *states, uint32_t tid) { state = states[tid]; }
+  __device__ __forceinline__ void save(curandState *states, uint32_t tid) const {
+    states[tid] = state;
+  }
+#else
+  uint64_t state;
+
+  __device__ __forceinline__ void load(curandState *states, uint32_t tid) {
+    const uint64_t lo = (uint64_t)states[tid].v[0];
+    const uint64_t hi = (uint64_t)states[tid].v[1];
+    state = (hi << 32) | lo;
+  }
+  __device__ __forceinline__ void save(curandState *states, uint32_t tid) const {
+    states[tid].v[0] = (uint32_t)state;
+    states[tid].v[1] = (uint32_t)(state >> 32);
+    states[tid].d += 362437u;
+  }
+  __device__ __forceinline__ uint32_t next32() {
+    uint64_t oldstate = state;
+    state = oldstate * 6364136223846793005ULL + 1442695040888963407ULL;
+    uint32_t xorshifted = (uint32_t)(((oldstate >> 18u) ^ oldstate) >> 27u);
+    uint32_t rot = (uint32_t)(oldstate >> 59u);
+    return (xorshifted >> rot) | (xorshifted << ((-rot) & 31u));
+  }
+#endif
+};
+
+#ifndef RPU_USE_EXACT_PULSE_NOISE
+__device__ __forceinline__ float fastLg2Ftz(float x) {
+  float out;
+  asm("lg2.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
+  return out;
+}
+
+__device__ __forceinline__ float fastRsqrtFtz(float x) {
+  float out;
+  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
+  return out;
+}
+#endif
+
+__device__ __forceinline__ void
+fastNormalPair(PulseRng &rng, float &z0, float &z1, bool need_second) {
+#ifdef RPU_USE_EXACT_PULSE_NOISE
+  z0 = curand_normal(&rng.state);
+  if (need_second) {
+    z1 = curand_normal(&rng.state);
+  }
+#else
+  const uint32_t bits = rng.next32();
+  // use the center of the bins, so that u is never 0, 1, or subnormal (max |z| ~ 4.85)
+  const float u = ((float)(bits >> 16) + 0.5f) * (1.0f / 65536.0f);
+  const float angle = ((float)(bits & 0xffffu) + 0.5f) * (6.2831853f / 65536.0f);
+  // -2 * ln(u) = (-2 * ln(2)) * log2(u)
+  const float radius_sq = -1.38629436f * fastLg2Ftz(u);
+  const float radius = radius_sq * fastRsqrtFtz(radius_sq);
+  z0 = radius * __sinf(angle);
+  if (need_second) {
+    z1 = radius * __cosf(angle);
+  }
+#endif
+}
+
+__device__ __forceinline__ float fastNormal(PulseRng *rng) {
+  float z0, z1;
+  fastNormalPair(*rng, z0, z1, false);
+  return z0;
+}
+
 __device__ __forceinline__ float fastNormal(curandState *state) {
 #ifdef RPU_USE_EXACT_PULSE_NOISE
   return curand_normal(state);
 #else
-  if (state->boxmuller_flag == EXTRA_FLAG_NORMAL) {
-    state->boxmuller_flag = 0;
-    return state->boxmuller_extra;
-  }
   const uint32_t bits = curand(state);
-  // use the center of the bins, so that u is never 0 or 1
   const float u = ((float)(bits >> 16) + 0.5f) * (1.0f / 65536.0f);
-  const float angle = ((float)(bits & 0xffff) + 0.5f) * (6.2831853f / 65536.0f);
-  const float radius_sq = -2.0f * __logf(u);
-  const float radius = radius_sq * rsqrtf(radius_sq);
-
-  state->boxmuller_extra = radius * __cosf(angle);
-  state->boxmuller_flag = EXTRA_FLAG_NORMAL;
+  const float angle = ((float)(bits & 0xffffu) + 0.5f) * (6.2831853f / 65536.0f);
+  const float radius_sq = -1.38629436f * fastLg2Ftz(u);
+  const float radius = radius_sq * fastRsqrtFtz(radius_sq);
   return radius * __sinf(angle);
 #endif
 }
@@ -324,6 +487,26 @@ __device__ __forceinline__ float fastNormal(curandState *state) {
 /*********************************************************************************/
 /* UPDATE Functor  */
 template <typename T> struct UpdateFunctorConstantStep {
+
+  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *) const { return true; }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &,
+      const T *,
+      T noise_std_dw,
+      T stoch_z) const {
+    T dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
+    if (has_noise) {
+      w += dw * ((T)1.0 + noise_std_dw * stoch_z);
+    } else {
+      w += dw;
+    }
+    w = clampBound(w, (T)par_4.x, (T)par_4.z);
+  }
 
   __device__ __forceinline__ void operator()(
       T &w,
@@ -335,7 +518,7 @@ template <typename T> struct UpdateFunctorConstantStep {
       const T *global_par,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     // note that only w and par_1 will be written back when used. Thus it can be a "hidden_weights"
     // type note that we here assume that stoch_value is < 1, or if larger, then it did not hit the
@@ -369,8 +552,7 @@ template <typename T> struct UpdateFunctorConstantStep {
     }
 
     // better always check both bounds
-    w = (w > wmax) ? wmax : w;
-    w = (w < wmin) ? wmin : w;
+    w = clampBound(w, wmin, wmax);
   }
 };
 
@@ -414,7 +596,7 @@ __global__ void kernelUpdateWFunctor(
   RPU_FUNCTOR_INIT_VARS;
 
   const T noise_std_dw = dw_min_std;
-  curandState local_state;
+  PulseRng local_state;
   uint32_t negative = 0;
   uint32_t n;
   bool mixed = false;
@@ -448,7 +630,7 @@ __global__ void kernelUpdateWFunctor(
     }
   }
   if (has_state) {
-    random_states[tid] = local_state;
+    local_state.save(random_states, tid);
   }
 }
 
@@ -537,10 +719,10 @@ __global__ void kernelUpdateWBatchSum(
 
   volatile unsigned int tid = blockDim.x * blockIdx.x + threadIdx.x;
   const int total_threads = blockDim.x * gridDim.x;
-  curandState local_state;
+  PulseRng local_state;
   const T noise_std_dw = dw_min_std;
   if (noise_std_dw > (T)0.0)
-    local_state = random_states[tid];
+    local_state.load(random_states, tid);
 
   const int xsz = x_size;
   const int dsz = d_size;
@@ -595,7 +777,7 @@ __global__ void kernelUpdateWBatchSum(
     }
   }
   if (noise_std_dw > (T)0.0)
-    random_states[tid] = local_state;
+    local_state.save(random_states, tid);
 }
 
 template <typename T, int one_sided, typename count_t, bool x_trans, bool d_trans>
@@ -618,10 +800,10 @@ __global__ void kernelUpdateWBatchSumBoundCheck(
 
   volatile unsigned int tid = blockDim.x * blockIdx.x + threadIdx.x;
   const int total_threads = blockDim.x * gridDim.x;
-  curandState local_state;
+  PulseRng local_state;
   const T noise_std_dw = dw_min_std;
   if (noise_std_dw > (T)0.0)
-    local_state = random_states[tid];
+    local_state.load(random_states, tid);
 
   const int xsz = x_size;
   const int dsz = d_size;
@@ -676,7 +858,7 @@ __global__ void kernelUpdateWBatchSumBoundCheck(
     }
   }
   if (noise_std_dw > (T)0.0)
-    random_states[tid] = local_state;
+    local_state.save(random_states, tid);
 }
 
 template <
@@ -711,7 +893,7 @@ __global__ void kernelUpdateWBatchFunctor(
 
   volatile unsigned int tid = blockDim.x * blockIdx.x + threadIdx.x;
   const int total_threads = blockDim.x * gridDim.x;
-  curandState local_state;
+  PulseRng local_state;
   const T noise_std_dw = dw_min_std;
   bool has_state = false;
 
@@ -740,6 +922,9 @@ __global__ void kernelUpdateWBatchFunctor(
     int i_batch = 0;
     for (; i_batch < m_batch; i_batch++) {
       xptr = &x_counts[getIdxToLoad<x_trans>(i_batch, xIdx, xsz, m_batch, x_count_offset)];
+      if (isCountZero<count_t>(xptr, nK32)) {
+        continue;
+      }
       dptr = &d_counts[getIdxToLoad<d_trans>(i_batch, dIdx, dsz, m_batch, d_count_offset)];
       getNfromCount<one_sided, count_t>(n, negative, mixed, xptr, dptr, nK32, xsz, dsz);
       if (n > 0) {
@@ -754,38 +939,95 @@ __global__ void kernelUpdateWBatchFunctor(
     RPU_FUNCTOR_LOAD_PARAMS;
     RPU_FUNCTOR_LOAD_STATE;
 
-    for (; i_batch < m_batch; i_batch++) {
+    const bool fast_one = canUseFastOne(up_fun, par_4, global_par, 0);
+    const bool with_noise = noise_std_dw > (T)0.0;
+    bool entered = false;
 
-      xptr = &x_counts[getIdxToLoad<x_trans>(i_batch, xIdx, xsz, m_batch, x_count_offset)];
-      dptr = &d_counts[getIdxToLoad<d_trans>(i_batch, dIdx, dsz, m_batch, d_count_offset)];
-      getNfromCount<one_sided, count_t>(n, negative, mixed, xptr, dptr, nK32, xsz, dsz);
+    while (true) {
       if (mixed) {
-        // now n/negative are bit strings
-        for (int i_bit = 0; i_bit < 32; i_bit++) {
-          uint32_t bit_n = testBit(n, i_bit) ? 1 : 0;
-          if (bit_n != 0) {
-            uint32_t bit_neg = testBit(negative, i_bit) ? 1 : 0;
+        // now n/negative are bit strings; jump directly to each set bit
+        if (fast_one) {
+          if (!entered) {
+            enterWeightFunctor(up_fun, w, par_4, par_2, par_1, 0);
+            entered = true;
+          }
+          uint32_t bits = n;
+#pragma unroll 1
+          while (bits != 0) {
+            const int i_bit0 = __ffs(bits) - 1;
+            bits &= bits - 1;
+            const bool has_second = (bits != 0);
+            if (with_noise) {
+              float z0, z1;
+              const bool any_second = __any_sync(__activemask(), has_second);
+              fastNormalPair(local_state, z0, z1, any_second);
+              applyOneFunctor<true>(
+                  up_fun, w, (negative >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
+                  (T)z0, 0);
+              if (has_second) {
+                const int i_bit1 = __ffs(bits) - 1;
+                bits &= bits - 1;
+                applyOneFunctor<true>(
+                    up_fun, w, (negative >> i_bit1) & 1u, par_4, par_2, global_par, noise_std_dw,
+                    (T)z1, 0);
+              }
+            } else {
+              applyOneFunctor<false>(
+                  up_fun, w, (negative >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
+                  (T)0.0, 0);
+              if (has_second) {
+                const int i_bit1 = __ffs(bits) - 1;
+                bits &= bits - 1;
+                applyOneFunctor<false>(
+                    up_fun, w, (negative >> i_bit1) & 1u, par_4, par_2, global_par, noise_std_dw,
+                    (T)0.0, 0);
+              }
+            }
+          }
+        } else {
+#pragma unroll 1
+          for (uint32_t bits = n; bits != 0; bits &= bits - 1) {
+            const int i_bit = __ffs(bits) - 1;
+            uint32_t bit_neg = (negative >> i_bit) & 1u;
             up_fun(
                 w, 1, bit_neg, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
                 local_state);
           }
         }
-      } else {
-        // now n is count
+      } else if (n > 0) {
+        if (entered) {
+          w = getApparentWeightFunctor(up_fun, w, par_2, par_1, 0);
+          entered = false;
+        }
+        up_fun(
+            w, n, negative, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
+            local_state);
+      }
+
+      i_batch++;
+      n = 0;
+      for (; i_batch < m_batch; i_batch++) {
+        xptr = &x_counts[getIdxToLoad<x_trans>(i_batch, xIdx, xsz, m_batch, x_count_offset)];
+        if (isCountZero<count_t>(xptr, nK32)) {
+          continue;
+        }
+        dptr = &d_counts[getIdxToLoad<d_trans>(i_batch, dIdx, dsz, m_batch, d_count_offset)];
+        getNfromCount<one_sided, count_t>(n, negative, mixed, xptr, dptr, nK32, xsz, dsz);
         if (n > 0) {
-          up_fun(
-              w, n, negative, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
-              local_state);
+          break;
         }
       }
+      if (i_batch >= m_batch) {
+        break;
+      }
     }
-    weights[idx] = w;
-    if (use_par_1) {
+    weights[idx] = entered ? getApparentWeightFunctor(up_fun, w, par_2, par_1, 0) : w;
+    if (use_par_1 && !fast_one) {
       params_1[idx] = par_1;
     }
   }
   if (has_state) {
-    random_states[tid] = local_state;
+    local_state.save(random_states, tid);
   }
 }
 
@@ -801,7 +1043,11 @@ __global__ void kernelUpdateWBatchFunctor(
   const int dsz = d_size;                                                                          \
   const int nK32 = nK32_in;                                                                        \
   const int x_block_size = (blockDim.x >> D_BLOCK_SIZE_BITS);                                      \
-  const int load_d_offset = (nK32 << D_BLOCK_SIZE_BITS);                                           \
+  const int d_shared_stride = (d_trans && nK32 == 1) ? (D_BLOCK_SIZE + 1) : D_BLOCK_SIZE;          \
+  const int x_shared_stride =                                                                      \
+      (x_trans && nK32 == 1 && ((x_block_size & 1) == 0)) ? (x_block_size + 1) : x_block_size;     \
+  const int load_d_offset = nK32 * d_shared_stride;                                                \
+  const int load_x_offset = nK32 * x_shared_stride;                                                \
                                                                                                    \
   const int x_memoffset = load_d_offset * batch_stride;                                            \
   const int x_count_offset = xsz * nK32;                                                           \
@@ -813,14 +1059,13 @@ __global__ void kernelUpdateWBatchFunctor(
   const int d_load_batch_idx = (threadIdx.x >> D_BLOCK_SIZE_BITS);                                 \
   const int x_load_batch_idx = (threadIdx.x / x_block_size);                                       \
                                                                                                    \
-  curandState local_state;                                                                         \
+  PulseRng local_state;                                                                            \
   const T noise_std_dw = dw_min_std;                                                               \
-  bool noiseif = NOISEIF;                                                                          \
+  const bool noiseif = NOISEIF;                                                                    \
   const int tid = blockDim.x * blockIdx.x + threadIdx.x;                                           \
   if (noiseif) {                                                                                   \
-    local_state = random_states[tid];                                                              \
+    local_state.load(random_states, tid);                                                          \
   }                                                                                                \
-  const int load_x_offset = nK32 * x_block_size;                                                   \
   const int n_block_threads = blockDim.x * gridDim.x;                                              \
                                                                                                    \
   const int num_d_blocks = (dsz + D_BLOCK_SIZE - 1) >> D_BLOCK_SIZE_BITS;                          \
@@ -830,6 +1075,7 @@ __global__ void kernelUpdateWBatchFunctor(
                                                                                                    \
   for (int i_tid_stride = 0; i_tid_stride < total_tid; i_tid_stride += n_block_threads) {          \
                                                                                                    \
+    int d_block_start = 0;                                                                         \
     int d_index = 0;                                                                               \
     int x_index = 0;                                                                               \
     int x_block_start = 0;                                                                         \
@@ -839,13 +1085,14 @@ __global__ void kernelUpdateWBatchFunctor(
       const int d_block_idx = bid % num_d_blocks;                                                  \
       const int x_block_idx = bid / num_d_blocks;                                                  \
                                                                                                    \
-      d_index = (d_block_idx << D_BLOCK_SIZE_BITS) + d_sub_idx;                                    \
+      d_block_start = (d_block_idx << D_BLOCK_SIZE_BITS);                                          \
+      d_index = d_block_start + d_sub_idx;                                                         \
       x_block_start = x_block_size * x_block_idx;                                                  \
       x_index = x_block_start + x_sub_idx;                                                         \
                                                                                                    \
       if (x_block_start >= xsz) {                                                                  \
         if ((i_tid_stride > 0) && noiseif)                                                         \
-          random_states[tid] = local_state;                                                        \
+          local_state.save(random_states, tid);                                                    \
         return;                                                                                    \
       }                                                                                            \
     }                                                                                              \
@@ -854,53 +1101,66 @@ __global__ void kernelUpdateWBatchFunctor(
 
 #define RPU_UWBS_READ_INTO_SHARED                                                                  \
   {                                                                                                \
-                                                                                                   \
-    int n_load_batch = blockDim.x / D_BLOCK_SIZE;                                                  \
-    for (int i_load_stride = 0; i_load_stride < batch_stride; i_load_stride += n_load_batch) {     \
-                                                                                                   \
-      if (d_index < dsz) {                                                                         \
-                                                                                                   \
-        const int i_batch = d_load_batch_idx + i_load_stride;                                      \
-                                                                                                   \
-        if ((i_batch + i_stride < m_batch) && (i_batch < batch_stride)) {                          \
-                                                                                                   \
-          int d_index_load_batch =                                                                 \
-              getIdxToLoad<d_trans>(i_batch + i_stride, d_index, dsz, m_batch, d_count_offset);    \
-                                                                                                   \
-          const int d_shared_load_index = load_d_offset * i_batch + d_sub_idx;                     \
-                                                                                                   \
-          int offset = 0;                                                                          \
-          int org_offset = 0;                                                                      \
-          for (int j = 0; j < nK32; j++) {                                                         \
-            shared_d_and_x_counts[d_shared_load_index + offset] =                                  \
-                d_counts[d_index_load_batch + org_offset];                                         \
-            offset += D_BLOCK_SIZE;                                                                \
-            org_offset += dsz;                                                                     \
+    const int cur_batch = MIN(batch_stride, m_batch - i_stride);                                   \
+    if (d_trans && nK32 == 1) {                                                                    \
+      for (int d_s = x_sub_idx; d_s < D_BLOCK_SIZE; d_s += x_block_size) {                         \
+        const int d_idx_l = d_block_start + d_s;                                                   \
+        if (d_idx_l < dsz) {                                                                       \
+          const count_t *src = d_counts + (size_t)d_idx_l * m_batch + i_stride;                    \
+          for (int b = d_sub_idx; b < cur_batch; b += D_BLOCK_SIZE) {                              \
+            shared_d_and_x_counts[b * d_shared_stride + d_s] = src[b];                             \
+          }                                                                                        \
+        }                                                                                          \
+      }                                                                                            \
+    } else {                                                                                       \
+      int n_load_batch = blockDim.x / D_BLOCK_SIZE;                                                \
+      for (int i_load_stride = 0; i_load_stride < cur_batch; i_load_stride += n_load_batch) {      \
+        if (d_index < dsz) {                                                                       \
+          const int i_batch = d_load_batch_idx + i_load_stride;                                    \
+          if (i_batch < cur_batch) {                                                               \
+            int d_index_load_batch =                                                               \
+                getIdxToLoad<d_trans>(i_batch + i_stride, d_index, dsz, m_batch, d_count_offset);  \
+            const int d_shared_load_index = load_d_offset * i_batch + d_sub_idx;                   \
+            int offset = 0;                                                                        \
+            int org_offset = 0;                                                                    \
+            for (int j = 0; j < nK32; j++) {                                                       \
+              shared_d_and_x_counts[d_shared_load_index + offset] =                                \
+                  d_counts[d_index_load_batch + org_offset];                                       \
+              offset += D_BLOCK_SIZE;                                                              \
+              org_offset += dsz;                                                                   \
+            }                                                                                      \
           }                                                                                        \
         }                                                                                          \
       }                                                                                            \
     }                                                                                              \
                                                                                                    \
-    n_load_batch = blockDim.x / x_block_size;                                                      \
-                                                                                                   \
-    const int x_index_load = x_block_start + (x_sub_idx_load);                                     \
-    for (int i_load_stride = 0; i_load_stride < batch_stride; i_load_stride += n_load_batch) {     \
-                                                                                                   \
-      if (x_index_load < xsz) {                                                                    \
-        const int i_batch = x_load_batch_idx + i_load_stride;                                      \
-                                                                                                   \
-        if ((i_batch + i_stride < m_batch) && (i_batch < batch_stride)) {                          \
-                                                                                                   \
-          int x_index_load_batch = getIdxToLoad<x_trans>(                                          \
-              i_batch + i_stride, x_index_load, xsz, m_batch, x_count_offset);                     \
-          const int x_shared_load_index = x_memoffset + load_x_offset * i_batch + x_sub_idx_load;  \
-          int offset = 0;                                                                          \
-          int org_offset = 0;                                                                      \
-          for (int j = 0; j < nK32; j++) {                                                         \
-            shared_d_and_x_counts[x_shared_load_index + offset] =                                  \
-                x_counts[x_index_load_batch + org_offset];                                         \
-            offset += x_block_size;                                                                \
-            org_offset += xsz;                                                                     \
+    if (x_trans && nK32 == 1) {                                                                    \
+      const int x_idx_l = x_block_start + x_sub_idx;                                               \
+      if (x_idx_l < xsz) {                                                                         \
+        const count_t *src = x_counts + (size_t)x_idx_l * m_batch + i_stride;                      \
+        for (int b = d_sub_idx; b < cur_batch; b += D_BLOCK_SIZE) {                                \
+          shared_d_and_x_counts[x_memoffset + b * x_shared_stride + x_sub_idx] = src[b];           \
+        }                                                                                          \
+      }                                                                                            \
+    } else {                                                                                       \
+      int n_load_batch = blockDim.x / x_block_size;                                                \
+      const int x_index_load = x_block_start + (x_sub_idx_load);                                   \
+      for (int i_load_stride = 0; i_load_stride < cur_batch; i_load_stride += n_load_batch) {      \
+        if (x_index_load < xsz) {                                                                  \
+          const int i_batch = x_load_batch_idx + i_load_stride;                                    \
+          if (i_batch < cur_batch) {                                                               \
+            int x_index_load_batch = getIdxToLoad<x_trans>(                                        \
+                i_batch + i_stride, x_index_load, xsz, m_batch, x_count_offset);                   \
+            const int x_shared_load_index =                                                        \
+                x_memoffset + load_x_offset * i_batch + x_sub_idx_load;                            \
+            int offset = 0;                                                                        \
+            int org_offset = 0;                                                                    \
+            for (int j = 0; j < nK32; j++) {                                                       \
+              shared_d_and_x_counts[x_shared_load_index + offset] =                                \
+                  x_counts[x_index_load_batch + org_offset];                                       \
+              offset += x_block_size;                                                              \
+              org_offset += xsz;                                                                   \
+            }                                                                                      \
           }                                                                                        \
         }                                                                                          \
       }                                                                                            \
@@ -918,13 +1178,14 @@ __global__ void kernelUpdateWBatchFunctor(
   bool mixed = false;                                                                              \
   getNfromCount<one_sided, COUNT_T>(                                                               \
       n, negative, mixed, shared_d_and_x_counts + x_shared_index,                                  \
-      shared_d_and_x_counts + d_shared_index, nK32, x_block_size, D_BLOCK_SIZE, ENFORCE_MIXED);
+      shared_d_and_x_counts + d_shared_index, nK32, x_shared_stride, d_shared_stride,              \
+      ENFORCE_MIXED);
 
 #define RPU_UWBS_CLOSE_STRIDE_LOOP                                                                 \
   }                                                                                                \
                                                                                                    \
   if (noiseif) {                                                                                   \
-    random_states[tid] = local_state;                                                              \
+    local_state.save(random_states, tid);                                                          \
   }
 
 /*********************************************************************************/
@@ -1129,8 +1390,13 @@ __global__ void kernelUpdateWBatchSharedFunctor(
 
   RPU_UWBS_DEF_AND_STRIDE_LOOP(noise_std_dw > (T)0.0);
 
+  bool fast_one = false;
+  bool entered = false;
+  bool modified = false;
+  const bool with_noise = noise_std_dw > (T)0.0;
   if (within_range) {
     RPU_FUNCTOR_LOAD_PARAMS;
+    fast_one = canUseFastOne(up_fun, par_4, global_par, 0);
   }
 
   for (int i_stride = 0; i_stride < m_batch; i_stride += batch_stride) { // for batch loading
@@ -1151,20 +1417,66 @@ __global__ void kernelUpdateWBatchSharedFunctor(
         RPU_UWBS_LOAD_COUNTS_N(count_t, false);
 
         if (mixed) {
-
-          for (int i_bit = 0; i_bit < 32; i_bit++) {
-            uint32_t bit_n = testBit(n, i_bit) ? 1 : 0;
-            if (bit_n != 0) {
-              uint32_t bit_neg = testBit(negative, i_bit) ? 1 : 0;
-              up_fun(
-                  w, 1, bit_neg, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
-                  local_state);
+          if (n != 0) {
+            modified = true;
+            if (fast_one) {
+              if (!entered) {
+                enterWeightFunctor(up_fun, w, par_4, par_2, par_1, 0);
+                entered = true;
+              }
+              uint32_t bits = n;
+#pragma unroll 1
+              while (bits != 0) {
+                const int i_bit0 = __ffs(bits) - 1;
+                bits &= bits - 1;
+                const bool has_second = (bits != 0);
+                if (with_noise) {
+                  float z0, z1;
+                  const bool any_second = __any_sync(__activemask(), has_second);
+                  fastNormalPair(local_state, z0, z1, any_second);
+                  applyOneFunctor<true>(
+                      up_fun, w, (negative >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
+                      (T)z0, 0);
+                  if (has_second) {
+                    const int i_bit1 = __ffs(bits) - 1;
+                    bits &= bits - 1;
+                    applyOneFunctor<true>(
+                        up_fun, w, (negative >> i_bit1) & 1u, par_4, par_2, global_par,
+                        noise_std_dw, (T)z1, 0);
+                  }
+                } else {
+                  applyOneFunctor<false>(
+                      up_fun, w, (negative >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
+                      (T)0.0, 0);
+                  if (has_second) {
+                    const int i_bit1 = __ffs(bits) - 1;
+                    bits &= bits - 1;
+                    applyOneFunctor<false>(
+                        up_fun, w, (negative >> i_bit1) & 1u, par_4, par_2, global_par,
+                        noise_std_dw, (T)0.0, 0);
+                  }
+                }
+              }
+            } else {
+#pragma unroll 1
+              for (uint32_t bits = n; bits != 0; bits &= bits - 1) {
+                const int i_bit = __ffs(bits) - 1;
+                uint32_t bit_neg = (negative >> i_bit) & 1u;
+                up_fun(
+                    w, 1, bit_neg, par_4, par_2, par_1, global_par, global_params_count,
+                    noise_std_dw, local_state);
+              }
             }
           }
         } else { // not mixed
           // now n is already the number n
 
           if (n > 0) {
+            modified = true;
+            if (entered) {
+              w = getApparentWeightFunctor(up_fun, w, par_2, par_1, 0);
+              entered = false;
+            }
             up_fun(
                 w, n, negative, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
                 local_state);
@@ -1175,9 +1487,9 @@ __global__ void kernelUpdateWBatchSharedFunctor(
     } // within range
   } // batch strides
 
-  if (within_range) {
-    weights[idx] = w;
-    if (use_par_1) {
+  if (within_range && modified) {
+    weights[idx] = entered ? getApparentWeightFunctor(up_fun, w, par_2, par_1, 0) : w;
+    if (use_par_1 && !fast_one) {
       params_1[idx] = par_1;
     }
   }
@@ -1315,8 +1627,7 @@ __device__ __forceinline__ void updateChopper(
         x_chop =
             (((nwo_counter_start + i_weight_output) / x_size) % i_every == 0) ? -x_chop : x_chop;
       } else {
-        x_chop = (T)x_switching_probs[i_weight_output * x_size + x_index] < in_chop_prob ? -x_chop
-                                                                                         : x_chop;
+        x_chop = (T)x_switching_probs[i_weight_output] < in_chop_prob ? -x_chop : x_chop;
       }
     }
     // out chopper
@@ -1333,8 +1644,7 @@ __device__ __forceinline__ void updateChopper(
         d_chop =
             (((nwo_counter_start + i_weight_output) / d_size) % i_every == 0) ? -d_chop : d_chop;
       } else {
-        d_chop = (T)d_switching_probs[i_weight_output * d_size + d_index] < in_chop_prob ? -d_chop
-                                                                                         : d_chop;
+        d_chop = (T)d_switching_probs[i_weight_output] < in_chop_prob ? -d_chop : d_chop;
       }
     }
     // out chopper
@@ -1351,7 +1661,7 @@ __device__ __forceinline__ void updateChopper(
     int wo_idx = getWeightOutputIdx(                                                               \
         x_index, d_index, i_weight_output, wo_column, xsz, dsz, n_wo, wo_val_start,                \
         wo_flexible_in_size);                                                                      \
-    weight_output[wo_idx] = w;                                                                     \
+    weight_output[wo_idx] = entered ? getApparentWeightFunctor(up_fun, w, par_2, par_1, 0) : w;    \
     int out_index = (wo_column ? d_index : x_index);                                               \
     int out_size = (wo_column ? dsz : xsz);                                                        \
     weight_output_out_chopper[out_index + i_weight_output * out_size] =                            \
@@ -1378,6 +1688,7 @@ template <
     bool d_trans,
     typename UpdateFunctor,
     int global_params_count = 1,
+    bool has_noise = true,
     typename std::enable_if<(global_params_count > 0 && one_sided == 0), int>::type = 0>
 __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
     T *weights,
@@ -1450,7 +1761,7 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
 
   RPU_FUNCTOR_INIT_VARS;
 
-  RPU_UWBS_DEF_AND_STRIDE_LOOP(noise_std_dw > (T)0.0);
+  RPU_UWBS_DEF_AND_STRIDE_LOOP(has_noise && (noise_std_dw > (T)0.0));
 
   // in this loop the x_index / d_index change
 
@@ -1472,8 +1783,12 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
   // number of batches until the next weight output. Zero means never
   int wo_countdown = (n_wo > 0 && wo_every > 0) ? wo_every - wo_batch_start % wo_every : 0;
 
+  bool fast_one = false;
+  bool entered = false;
+  bool modified = false;
   if (within_range) {
     RPU_FUNCTOR_LOAD_PARAMS;
+    fast_one = canUseFastOne(up_fun, par_4, global_par, 0);
     if (x_chopper_in) {
       x_chop = x_chopper_in[x_index];
     }
@@ -1556,13 +1871,46 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
           while (true) {
             // all bits up to (and including) the bit of the next weight output
             const uint32_t until_output = weight_output_signal ^ (weight_output_signal - 1);
+            uint32_t bits = n & until_output;
+            if (bits != 0) {
+              modified = true;
+              const uint32_t neg_mask = current_chop_neg ? ~negative : negative;
+              if (fast_one) {
+                if (!entered) {
+                  enterWeightFunctor(up_fun, w, par_4, par_2, par_1, 0);
+                  entered = true;
+                }
 #pragma unroll 1
-            for (uint32_t bits = n & until_output; bits != 0; bits &= bits - 1) {
-              const int i_bit = __ffs(bits) - 1;
-              uint32_t bit_neg = (testBit(negative, i_bit) != current_chop_neg) ? 1 : 0;
-              up_fun(
-                  w, 1, bit_neg, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
-                  local_state);
+                while (bits != 0) {
+                  const int i_bit0 = __ffs(bits) - 1;
+                  bits &= bits - 1;
+                  const bool has_second = (bits != 0);
+                  float z0 = 0.0f, z1 = 0.0f;
+                  if (has_noise) {
+                    const bool any_second = __any_sync(__activemask(), has_second);
+                    fastNormalPair(local_state, z0, z1, any_second);
+                  }
+                  applyOneFunctor<has_noise>(
+                      up_fun, w, (neg_mask >> i_bit0) & 1u, par_4, par_2, global_par, noise_std_dw,
+                      (T)z0, 0);
+                  if (has_second) {
+                    const int i_bit1 = __ffs(bits) - 1;
+                    bits &= bits - 1;
+                    applyOneFunctor<has_noise>(
+                        up_fun, w, (neg_mask >> i_bit1) & 1u, par_4, par_2, global_par,
+                        noise_std_dw, (T)z1, 0);
+                  }
+                }
+              } else {
+#pragma unroll 1
+                for (; bits != 0; bits &= bits - 1) {
+                  const int i_bit = __ffs(bits) - 1;
+                  uint32_t bit_neg = (neg_mask >> i_bit) & 1u;
+                  up_fun(
+                      w, 1, bit_neg, par_4, par_2, par_1, global_par, global_params_count,
+                      noise_std_dw, local_state);
+                }
+              }
             }
             if (weight_output_signal == 0) {
               break;
@@ -1576,20 +1924,17 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
           // now n is already the number n
 
           if (n > 0) {
+            modified = true;
+            if (entered) {
+              w = getApparentWeightFunctor(up_fun, w, par_2, par_1, 0);
+              entered = false;
+            }
             negative = ((negative > 0) != current_chop_neg) ? 1 : 0;
             up_fun(
                 w, n, negative, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
                 local_state);
           }
-          // if (current_chop_neg) {
-          //   printf("X %d, D %d, B %d:  [-]  %d\n", x_index, d_index, current_batch, negative? -
-          //   (int) n: int (n));
-          // } else {
-          //   printf("X %d, D %d, B %d:  [+]  %d\n", x_index, d_index, current_batch, negative? -
-          //   (int) n: int (n));
-          // }
 
-          // TODO: add some proportional noise when either x or d are on?
           if (weight_output_signal) {
 
             RPU_SAVE_WEIGHT_OUTPUT;
@@ -1601,9 +1946,11 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
   } // batch strides
 
   if (within_range) {
-    weights[idx] = w;
-    if (use_par_1) {
-      params_1[idx] = par_1;
+    if (modified) {
+      weights[idx] = entered ? getApparentWeightFunctor(up_fun, w, par_2, par_1, 0) : w;
+      if (use_par_1 && !fast_one) {
+        params_1[idx] = par_1;
+      }
     }
     if (d_index == 0 && x_chopper_out) {
       x_chopper_out[x_index] = x_chop;

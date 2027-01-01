@@ -112,7 +112,7 @@ public:
 
 typedef ::testing::Types<num_t> num_types;
 
-TYPED_TEST_CASE(IteratorTestFixture, num_types);
+TYPED_TEST_SUITE(IteratorTestFixture, num_types);
 
 TYPED_TEST(IteratorTestFixture, copyWithIteratorNoIterator) {
   CUDA_TIMING_INIT;

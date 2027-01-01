@@ -7,6 +7,7 @@
 #include "cuda.h"
 #include "cuda_util.h"
 #include "io_manager.h"
+#include "noise_manager.h"
 #include "rng.h"
 #include "rpucuda_pulsed.h"
 #include "utility_functions.h"
@@ -172,7 +173,7 @@ public:
   num_t *rx_res, *rd_res, *W;
 };
 
-INSTANTIATE_TEST_CASE_P(NoiseManagement, IOManagerTestFixture, ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(NoiseManagement, IOManagerTestFixture, ::testing::Bool());
 
 TEST_P(IOManagerTestFixture, InputManagement) {
 
@@ -598,6 +599,59 @@ TEST_P(IOManagerTestFixture, InputOutputBoundManagementBatch) {
   transpose(rd_trans, rd_res, d_size, m_batch);
   for (int i = 0; i < d_size * m_batch; i++) {
     ASSERT_NEAR(rd_trans[i], rd[i], 1e-3);
+  }
+}
+
+TEST(NoiseManagerEdgeCasesTest, AbsMaxNPSumTrans2DVariableBatch) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr c = &context_container;
+
+  std::default_random_engine generator{7777};
+  std::uniform_real_distribution<float> udist(-1.5f, 1.5f);
+
+  IOMetaParameter<num_t> io;
+  io.noise_management = NoiseManagementType::AbsMaxNPSum;
+  io.inp_bound = 1.0;
+  io.out_bound = 10.0;
+  io.inp_res = 1.0 / 255.0;
+  io.nm_assumed_wmax = 0.6;
+  io.max_bm_res = 0.25;
+
+  // Test small size (grid_y == 1) and large size (grid_y > 1) with shrinking/growing m_batch
+  for (int size : {9, 401}) {
+    NoiseManager<num_t> nm_trans(c, size);
+    NoiseManager<num_t> nm_ref(c, size);
+
+    for (int m_b : {64, 13, 128, 5, 64, 1}) {
+      std::vector<num_t> x(size * m_b);
+      std::vector<num_t> x_trans(size * m_b);
+      for (int i = 0; i < size * m_b; i++) {
+        x[i] = (num_t)udist(generator);
+      }
+      transpose(x_trans.data(), x.data(), size, m_b);
+
+      CudaArray<num_t> dev_x(c, x);
+      CudaArray<num_t> dev_x_trans(c, x_trans);
+      c->synchronize();
+
+      nm_ref.compute(dev_x.getDataConst(), NoiseManagementType::AbsMaxNPSum, io, m_b, false);
+      nm_trans.compute(
+          dev_x_trans.getDataConst(), NoiseManagementType::AbsMaxNPSum, io, m_b, true);
+      c->synchronize();
+
+      std::vector<num_t> ref_scales(m_b), got_scales(m_b);
+      CudaArray<num_t> tmp_ref(c, m_b), tmp_got(c, m_b);
+      tmp_ref.assignFromDevice(nm_ref.getScaleValues());
+      tmp_got.assignFromDevice(nm_trans.getScaleValues());
+      tmp_ref.copyTo(ref_scales);
+      tmp_got.copyTo(got_scales);
+      c->synchronize();
+
+      for (int b = 0; b < m_b; b++) {
+        ASSERT_NEAR(ref_scales[b], got_scales[b], 1e-4)
+            << "size=" << size << " m_b=" << m_b << " b=" << b;
+      }
+    }
   }
 }
 

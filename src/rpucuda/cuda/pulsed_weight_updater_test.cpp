@@ -329,7 +329,7 @@ public:
 };
 
 // define the tests
-INSTANTIATE_TEST_CASE_P(kernelCase, UpdateKernelWTestFixture, ::testing::Range(0, 4));
+INSTANTIATE_TEST_SUITE_P(kernelCase, UpdateKernelWTestFixture, ::testing::Range(0, 4));
 
 TEST_F(UpdateKernelWTestFixture, KernelUpdateW) {
 
@@ -730,6 +730,64 @@ TEST_P(UpdateKernelWTestFixture, KernelUpdateWeightOutputLargeBatch) {
       cwo.use_columns = use_columns;
 
       DebugUpdateKernels(x_size, d_size, BL, m_batch, trans, dw_min, use_b064, up, cwo);
+      if (HasFatalFailure()) {
+        return;
+      }
+    }
+  }
+}
+
+// Targeted edge-case coverage for adaptive nthreads (LeNet5-like skinny shapes), shrunk CWO
+// switching probability buffers (out_chop_prob == 0 vs > 0, in_chop_random == true vs false),
+// and odd batch_load_stride shared-memory alignment with UBLM + BO64.
+TEST_P(UpdateKernelWTestFixture, KernelUpdateWeightOutputEdgeCases) {
+  int use_bo64 = GetParam() % 2;
+  bool ublm = (GetParam() / 2) != 0;
+  PulsedUpdateMetaParameter<num_t> up;
+  up.update_bl_management = ublm;
+  up.update_management = ublm;
+  int BL = 15;
+  num_t dw_min = 0.0078125;
+  bool trans = true;
+
+  struct ShapeCase {
+    int x_size;
+    int d_size;
+    int m_batch;
+  };
+  const std::vector<ShapeCase> shapes = {
+      {26, 16, 65},  // LeNet5 Conv1-like: triggers adaptive nthreads + odd batch_load_stride
+      {16, 26, 33},  // transposed skinny shape
+      {10, 129, 37}, // non-multiple-of-32 dimensions
+  };
+
+  struct CwoCase {
+    bool in_chop_random;
+    num_t in_chop_prob;
+    num_t out_chop_prob;
+    bool use_columns;
+    bool flexible_in_size;
+  };
+  const std::vector<CwoCase> cwo_cases = {
+      {true, (num_t)0.5, (num_t)0.0, true, true},   // AGAD default: shrunk in-probs, null out-probs
+      {true, (num_t)0.5, (num_t)0.0, false, false}, // row-wise with null out-probs
+      {true, (num_t)0.5, (num_t)0.5, true, true},   // both in and out switching probs active
+      {false, (num_t)0.5, (num_t)0.0, true, false}, // deterministic in-chopper, zero sw_size
+      {false, (num_t)0.5, (num_t)0.5, false, true}, // deterministic in-chopper, active out-probs
+  };
+
+  for (const auto &sh : shapes) {
+    for (const auto &cc : cwo_cases) {
+      ChoppedWeightOutputParameter<num_t> cwo;
+      cwo.every = 3;
+      cwo.in_chop_random = cc.in_chop_random;
+      cwo.in_chop_prob = cc.in_chop_prob;
+      cwo.out_chop_prob = cc.out_chop_prob;
+      cwo.use_columns = cc.use_columns;
+
+      DebugUpdateKernels(
+          sh.x_size, sh.d_size, BL, sh.m_batch, trans, dw_min, use_bo64, up, cwo, 3.0,
+          cc.flexible_in_size, false);
       if (HasFatalFailure()) {
         return;
       }

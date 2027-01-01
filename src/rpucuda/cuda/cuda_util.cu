@@ -249,8 +249,10 @@ CublasEnvironment::CublasEnvironment(int gpu_id) {
   // DEBUG_OUT("handle : " <<handle_);
   if (stat != CUBLAS_STATUS_SUCCESS) {
     RPU_FATAL("CUBLAS initialization failed");
-  } else
+  } else {
+    CUBLAS_CALL(cublasGetPointerMode(handle_, &cached_pointer_mode_));
     DEBUG_ALL_OUT("CUBLAS Host initialized.");
+  }
 
 #ifdef RPU_WITH_CUBLAS_DEVICE
   device_handle_created_ = false;
@@ -664,7 +666,7 @@ cudaStream_t CudaContext::getStream(int idx) {
   if ((idx >= 0) && (idx < streams_.size())) {
     if (stream_id_ != idx) {
       stream_id_ = idx;
-      CUBLAS_CALL(cublasSetStream(this->getBlasHandle(), streams_[idx]));
+      this->setBlasStream(streams_[idx]);
     }
     return streams_[idx];
   } else if (streams_.size() == idx) {
@@ -678,7 +680,7 @@ cudaStream_t CudaContext::getStream(int idx) {
     streams_.push_back(s);
 
     stream_id_ = idx;
-    CUBLAS_CALL(cublasSetStream(this->getBlasHandle(), streams_[idx]));
+    this->setBlasStream(streams_[idx]);
 
     DEBUG_ALL_OUT("Created stream id " << idx << " at : " << streams_[idx] << " ( s: " << s << ")");
     return streams_[idx];
@@ -701,7 +703,7 @@ void CudaContext::setExternalStream(cudaStream_t s) {
       } else {
         this->synchronizeStream();
       }
-      CUBLAS_CALL(cublasSetStream(this->getBlasHandle(), s));
+      this->setBlasStream(s);
     }
     streams_[0] = s;
     stream_id_ = 0;

@@ -5,8 +5,10 @@
  */
 
 #include "bit_line_maker.h"
+#include "chopped_weight_output.h"
 #include "cuda.h"
 #include "cuda_util.h"
+#include "io_iterator.h"
 #include "rng.h"
 #include "rpucuda_pulsed.h"
 #include "utility_functions.h"
@@ -388,11 +390,11 @@ public:
   uint32_t *x_counts, *d_counts, *x_counts_trans, *d_counts_trans;
 };
 
-INSTANTIATE_TEST_CASE_P(UM, BitLineMakerParTestFixture, ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(UM, BitLineMakerParTestFixture, ::testing::Bool());
 
 typedef ::testing::Types<num_t> num_types;
 
-TYPED_TEST_CASE(BitLineMakerTestFixture, num_types);
+TYPED_TEST_SUITE(BitLineMakerTestFixture, num_types);
 
 TYPED_TEST(BitLineMakerTestFixture, KernelUpdateGetCountsCorr_Linear1) {
   this->testUpdateFunCorr(RPU::test_helper::debugKernelUpdateGetCounts_Linear<TypeParam, 1>);
@@ -747,6 +749,157 @@ TEST_P(BitLineMakerParTestFixture, PulseTrainsBatch) {
         }
       }
     }
+  }
+}
+
+// Verify EyeInputIterator fast path produces exact same deterministic pulse trains as dense
+// materialized Eye matrices for both X=Eye and D=Eye, wrapping offsets, multi-word BL, and BO64.
+TEST(BitLineMakerEdgeCasesTest, EyeInputIteratorMatchesDense) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+
+  const int x_size = 16;
+  const int d_size = 26;
+  const num_t dw_min = 0.01;
+  const num_t lr = 1.0;
+
+  std::default_random_engine generator{1357};
+  std::uniform_int_distribution<int> sdist(-1, 1);
+
+  for (bool x_is_eye : {true, false}) {
+    const int eye_size = x_is_eye ? x_size : d_size;
+    const int dense_size = x_is_eye ? d_size : x_size;
+
+    for (int start : {0, 5}) {
+      for (int m_batch : {17, 65}) { // 65 wraps multiple times around eye_size
+        for (int BL : {1, 7, 35}) {
+          for (int use_bo64 : {0, 1}) {
+            if (use_bo64 > 0 && BL > 31) {
+              continue;
+            }
+            for (bool um_ublm : {false, true}) {
+              const bool out_trans = (use_bo64 > 0) ? true : (m_batch == 65);
+              BitLineMaker<num_t> blm_eye(context, x_size, d_size);
+              BitLineMaker<num_t> blm_dense(context, x_size, d_size);
+
+              PulsedUpdateMetaParameter<num_t> up;
+              up.pulse_type = PulseType::StochasticCompressed;
+              up.desired_BL = BL;
+              up.fixed_BL = true;
+              up.update_management = um_ublm;
+              up.update_bl_management = um_ublm;
+
+              // Dense side has values in {-2, 0, +2} so non-zero pulse probabilities saturate >= 1
+              // (making pulse trains completely deterministic when !um_ublm, and checking
+              // saturation / zero-skipping / wrapping in both paths).
+              std::vector<num_t> dense_vec(dense_size * m_batch);
+              for (auto &v : dense_vec) {
+                v = (num_t)(2.0 * sdist(generator));
+              }
+              // Ensure at least one non-zero per batch for deterministic UM/UBLM saturation
+              for (int b = 0; b < m_batch; b++) {
+                dense_vec[b * dense_size + (b % dense_size)] = (num_t)2.0;
+              }
+
+              EyeInputIterator<num_t> eye_iter(eye_size, start * eye_size);
+              std::vector<num_t> eye_dense(eye_size * m_batch, (num_t)0.0);
+              for (int b = 0; b < m_batch; b++) {
+                for (int i = 0; i < eye_size; i++) {
+                  eye_dense[b * eye_size + i] = eye_iter[b * eye_size + i];
+                }
+              }
+
+              CudaArray<num_t> dev_dense(context, dense_vec);
+              CudaArray<num_t> dev_eye_dense(context, eye_dense);
+              context->synchronize();
+
+              if (x_is_eye) {
+                blm_eye.makeCounts(
+                    eye_iter, dev_dense.getDataConst(), up, dw_min, lr, m_batch, false, false,
+                    out_trans, use_bo64, false);
+                blm_dense.makeCounts(
+                    dev_eye_dense.getDataConst(), dev_dense.getDataConst(), up, dw_min, lr, m_batch,
+                    false, false, out_trans, use_bo64, false);
+              } else {
+                blm_eye.makeCounts(
+                    dev_dense.getDataConst(), eye_iter, up, dw_min, lr, m_batch, false, false,
+                    out_trans, use_bo64, false);
+                blm_dense.makeCounts(
+                    dev_dense.getDataConst(), dev_eye_dense.getDataConst(), up, dw_min, lr, m_batch,
+                    false, false, out_trans, use_bo64, false);
+              }
+              context->synchronize();
+
+              std::vector<num_t> w_eye, wo_eye, wb_eye;
+              std::vector<num_t> w_dense, wo_dense, wb_dense;
+              blm_eye.getAccCountsDebug(
+                  nullptr, w_eye, wo_eye, wb_eye, up, dw_min, false, false);
+              blm_dense.getAccCountsDebug(
+                  nullptr, w_dense, wo_dense, wb_dense, up, dw_min, false, false);
+
+              ASSERT_EQ(w_eye.size(), w_dense.size());
+              int n_diff = 0;
+              for (size_t i = 0; i < w_eye.size(); i++) {
+                if (fabsf((float)(w_eye[i] - w_dense[i])) > 1e-4f) {
+                  n_diff++;
+                }
+              }
+              // Without UM, every non-zero prob >= 1.0 so counts are 100% deterministic.
+              // With UM, non-max entries are also deterministic because values are +/-2 or 0.
+              ASSERT_LE(n_diff, um_ublm ? 2 : 0)
+                  << "x_is_eye=" << x_is_eye << " start=" << start << " m_batch=" << m_batch
+                  << " BL=" << BL << " use_bo64=" << use_bo64 << " um_ublm=" << um_ublm;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Verify BO64 atomicOr guard preserves negative sign bits even when all K stochastic draws are 0.
+TEST(BitLineMakerEdgeCasesTest, BO64NegativeZeroPulseSignConsistency) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+
+  const int x_size = 16;
+  const int d_size = 16;
+  const int m_batch = 45;
+  const num_t dw_min = 0.01;
+  const num_t lr = 0.01;
+
+  for (bool ublm : {false, true}) {
+    BitLineMaker<num_t> blm(context, x_size, d_size);
+    PulsedUpdateMetaParameter<num_t> up;
+    up.pulse_type = PulseType::StochasticCompressed;
+    up.desired_BL = 13; // crosses 32-bit word boundaries frequently
+    up.fixed_BL = true;
+    up.update_management = ublm;
+    up.update_bl_management = ublm;
+
+    // Tiny negative entries produce ballot == 0 with ~100% probability while negative == true.
+    std::vector<num_t> x(x_size * m_batch, (num_t)-1e-5);
+    std::vector<num_t> d(d_size * m_batch, (num_t)-1e-5);
+    // Include one large positive entry per batch so UBLM picks K > 1 while other entries stay tiny
+    for (int b = 0; b < m_batch; b++) {
+      x[b * x_size] = (num_t)1.0;
+      d[b * d_size] = (num_t)1.0;
+    }
+
+    CudaArray<num_t> dev_x(context, x);
+    CudaArray<num_t> dev_d(context, d);
+    context->synchronize();
+
+    blm.makeCounts(
+        dev_x.getDataConst(), dev_d.getDataConst(), up, dw_min, lr, m_batch, false, false, true, 1,
+        false);
+    context->synchronize();
+
+    // getAccCountsDebug validates sign_2 == sign for every bit in every BO64 word and throws
+    // "B064 format is corrupted!" if any negative sign word was dropped.
+    std::vector<num_t> weights, weights_output, weights_batch;
+    EXPECT_NO_THROW(blm.getAccCountsDebug(
+        nullptr, weights, weights_output, weights_batch, up, dw_min, false, false));
   }
 }
 

@@ -247,6 +247,21 @@ public:
   ~CublasEnvironment();
 
   inline cublasHandle_t getHandle() { return handle_; };
+  inline void setStream(cudaStream_t s) {
+    if (!cached_stream_valid_ || cached_stream_ != s) {
+      CUBLAS_CALL(cublasSetStream(handle_, s));
+      cached_stream_ = s;
+      cached_stream_valid_ = true;
+    }
+  }
+  inline cublasPointerMode_t setPointerMode(cublasPointerMode_t mode) {
+    cublasPointerMode_t prev = cached_pointer_mode_;
+    if (cached_pointer_mode_ != mode) {
+      CUBLAS_CALL(cublasSetPointerMode(handle_, mode));
+      cached_pointer_mode_ = mode;
+    }
+    return prev;
+  }
   int runTest();
 
   void init();
@@ -254,6 +269,9 @@ public:
 
 private:
   cublasHandle_t handle_;
+  cudaStream_t cached_stream_ = nullptr;
+  bool cached_stream_valid_ = false;
+  cublasPointerMode_t cached_pointer_mode_ = CUBLAS_POINTER_MODE_HOST;
 
 #ifdef RPU_WITH_CUBLAS_DEVICE
 public:
@@ -359,6 +377,10 @@ public:
   void releaseExternalStream();           // to be called to release the set external stream
 
   inline cublasHandle_t getBlasHandle() const { return env_->getHandle(); }
+  inline void setBlasStream(cudaStream_t s) const { env_->setStream(s); }
+  inline cublasPointerMode_t setBlasPointerMode(cublasPointerMode_t mode) const {
+    return env_->setPointerMode(mode);
+  }
 #ifdef RPU_WITH_CUBLAS_DEVICE
   inline cublasHandle_t *getBlasDeviceHandle() const { return env_->getDeviceHandle(); }
 #endif

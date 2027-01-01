@@ -44,7 +44,7 @@ template <typename T> struct UpdateFunctorHiddenStep {
       const T *global_pars,
       const T global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     UNUSED(global_params_count);
 

@@ -274,24 +274,24 @@ __global__ void kernelDynamicTransfer(
     const T max_accumulation_correction_in,
     T *feedback_ptr) {
 
-  int w_size = out_size * in_size;
-  int t_size = out_size * m_batch;
-  T max_steps = (T)max_steps_in;
+  const int w_size = out_size * in_size;
+  const int t_size = out_size * m_batch;
+  const T max_steps = (T)max_steps_in;
   const T sample_momentum = MIN((T)sample_momentum_in, (T)1.0);
+  const T one_minus_sample_momentum = (T)1.0 - sample_momentum;
   const T max_accumulation_correction = max_accumulation_correction_in;
   const T lr_scale = lr_scale_in;
-
-  // CAUTION: n_vec might have mulitple wraps around in_size, we need
-  // to thus make sure that the same threads are working on the same
-  // repeat.
-  int n_repeats = (m_batch + in_size - 1) / in_size;
+  const int start_idx = start_read_idx % in_size;
 
   // if less than one wrap, all other elements are not part of the transfer
   const int n_elements = MIN(w_size, t_size);
 
   // the output values are in another array, thus need to keep the values that do not change
   RPU_CUDA_1D_KERNEL_LOOP(idx, in_size) {
-    int in_idx = (idx + start_read_idx) % in_size;
+    int in_idx = (int)idx + start_idx;
+    if (in_idx >= in_size) {
+      in_idx -= in_size;
+    }
     if ((int)idx >= m_batch) {
       transfers_since_in_chop_out[in_idx] = transfers_since_in_chop_in[in_idx];
       previous_in_choppers_out[in_idx] = previous_in_choppers_in[in_idx];
@@ -299,42 +299,28 @@ __global__ void kernelDynamicTransfer(
   }
 
   RPU_CUDA_1D_KERNEL_LOOP(idx, n_elements) {
+    // Every idx < n_elements = MIN(w_size, t_size) has at least one valid iteration (inp_idx = idx).
+    int i_wo = (int)idx / out_size;
+    const int out_idx_shifted = (int)idx - i_wo * out_size;
+    int in_idx = i_wo + start_idx;
+    if (in_idx >= in_size) {
+      in_idx -= in_size;
+    }
+    const int buffer_idx = in_idx * out_size + out_idx_shifted;
 
-    T omega, mean_w, past_mean_w;
-    int buffer_idx, in_idx, out_idx_shifted, current_sample;
-    chop_t previous_in_chop;
-    bool used_thread_for_read = false;
-    bool used_thread_for_write = false;
+    T omega = buffer_weight[buffer_idx];
+    T mean_w = running_mean_weight[buffer_idx];
+    T past_mean_w = past_mean_weight[buffer_idx];
+    int current_sample = transfers_since_in_chop_in[in_idx];
+    chop_t previous_in_chop = previous_in_choppers_in[in_idx];
 
-    for (int i_rep = 0; i_rep < n_repeats; i_rep++) {
-
-      int inp_idx = idx + i_rep * w_size;
-
-      if (inp_idx >= t_size) {
-        break;
-      }
-
-      if (i_rep == 0) {
-        // initialize and load
-        used_thread_for_read = true;
-        buffer_idx = (idx + start_read_idx * out_size) % w_size; // this is unique for each thread
-        omega = buffer_weight[buffer_idx];
-        mean_w = running_mean_weight[buffer_idx];
-        past_mean_w = past_mean_weight[buffer_idx];
-        in_idx = buffer_idx / out_size;
-        out_idx_shifted = idx % out_size;
-        current_sample = transfers_since_in_chop_in[in_idx];
-        previous_in_chop = previous_in_choppers_in[in_idx];
-      }
-
-      int i_wo = inp_idx / out_size; // in_chop always non-trans
+    for (int inp_idx = (int)idx; inp_idx < t_size; inp_idx += w_size, i_wo += in_size) {
       chop_t in_chop = in_chopper[i_wo];
       chop_t out_chop = out_chopper[inp_idx];
-      T val = (T)in_chop * transfer_in[inp_idx]; // remove the applied in_chopper
+      T raw_val = transfer_in[inp_idx];
+      T val = (in_chop < 0) ? -raw_val : raw_val; // remove the applied in_chopper (+/-1)
       bool in_chop_switch = previous_in_chop != in_chop;
-      T n_steps = 0.0;
-
-      used_thread_for_write = true;
+      T n_steps = (T)0.0;
 
       // do the write calculation etc here the switch has already
       // happend on the current sample. So when not always writing
@@ -350,7 +336,6 @@ __global__ void kernelDynamicTransfer(
         }
         previous_in_chop = in_chop;
         past_mean_w = mean_w;
-        // mean_w = (T)0.0;
       }
 
       T dw = (val - past_mean_w);
@@ -381,24 +366,16 @@ __global__ void kernelDynamicTransfer(
 
       // update the current sample
       current_sample++;
-      // T sample_momentum = MIN((T)tail_weightening / (T)current_sample, (T)1.0);
 
-      mean_w = mean_w * ((T)1.0 - sample_momentum) + val * sample_momentum;
+      mean_w = mean_w * one_minus_sample_momentum + val * sample_momentum;
     }
 
-    if (used_thread_for_read) {
-      running_mean_weight[buffer_idx] = mean_w;
-
-      if (out_idx_shifted == 0) {
-        transfers_since_in_chop_out[in_idx] = current_sample;
-      }
-    }
-    if (used_thread_for_write) {
-      buffer_weight[buffer_idx] = omega;
-      past_mean_weight[buffer_idx] = past_mean_w;
-      if (out_idx_shifted == 0) {
-        previous_in_choppers_out[in_idx] = previous_in_chop;
-      }
+    running_mean_weight[buffer_idx] = mean_w;
+    buffer_weight[buffer_idx] = omega;
+    past_mean_weight[buffer_idx] = past_mean_w;
+    if (out_idx_shifted == 0) {
+      transfers_since_in_chop_out[in_idx] = current_sample;
+      previous_in_choppers_out[in_idx] = previous_in_chop;
     }
   }
 }

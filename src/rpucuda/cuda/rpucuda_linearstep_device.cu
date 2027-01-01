@@ -13,6 +13,29 @@ namespace RPU {
 
 template <typename T> struct UpdateFunctorLinearStepMult {
 
+  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *write_noise_std) const {
+    return !(*write_noise_std > (T)0.0);
+  }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &lin_slope,
+      const T *,
+      T noise_std_dw,
+      T stoch_z) const {
+    T lin_dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
+    T lin_a = (negative > 0) ? ((T)lin_slope.y) : (-(T)lin_slope.x);
+    if (has_noise) {
+      w += (lin_a * w + lin_dw) * ((T)1.0 + noise_std_dw * stoch_z);
+    } else {
+      w += lin_a * w + lin_dw;
+    }
+    w = clampBound(w, (T)par_4.x, (T)par_4.z);
+  }
+
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
       uint32_t n,
@@ -23,7 +46,7 @@ template <typename T> struct UpdateFunctorLinearStepMult {
       const T *write_noise_std,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     UNUSED(global_params_count); // fixed
     // negative > 0 means going up here ...
@@ -66,6 +89,29 @@ template <typename T> struct UpdateFunctorLinearStepMult {
 
 template <typename T> struct UpdateFunctorLinearStepAdd {
 
+  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *write_noise_std) const {
+    return !(*write_noise_std > (T)0.0);
+  }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &lin_slope,
+      const T *,
+      T noise_std_dw,
+      T stoch_z) const {
+    T lin_dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
+    T lin_a = (negative > 0) ? ((T)lin_slope.y) : (-(T)lin_slope.x);
+    if (has_noise) {
+      w += lin_a * w + lin_dw * ((T)1.0 + noise_std_dw * stoch_z);
+    } else {
+      w += lin_a * w + lin_dw;
+    }
+    w = clampBound(w, (T)par_4.x, (T)par_4.z);
+  }
+
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
       uint32_t n,
@@ -76,7 +122,7 @@ template <typename T> struct UpdateFunctorLinearStepAdd {
       const T *write_noise_std,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     UNUSED(global_params_count); // fixed
 

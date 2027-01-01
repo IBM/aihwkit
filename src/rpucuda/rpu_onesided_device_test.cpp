@@ -92,7 +92,7 @@ public:
 };
 
 // define the tests
-INSTANTIATE_TEST_CASE_P(NumOfUpdates, RPUDeviceTestFixture, ::testing::Range(5, 6));
+INSTANTIATE_TEST_SUITE_P(NumOfUpdates, RPUDeviceTestFixture, ::testing::Range(5, 6));
 
 TEST_P(RPUDeviceTestFixture, Empty) {}
 

@@ -21,6 +21,43 @@ template <typename T> struct UpdateFunctorPowStepReference {
     inv_range = (range != (T)0.0) ? (T)1.0 / range : (T)0.0;
   }
 
+  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *) const {
+    return inv_range != (T)0.0;
+  }
+
+  __device__ __forceinline__ void
+  enterWeight(T &w, const param4_t &par_4, const param2_t &, const T &ref) const {
+    w = clampBound(w + ref, (T)par_4.x, (T)par_4.z);
+  }
+
+  __device__ __forceinline__ T getApparentWeight(T w, const param2_t &, const T &ref) const {
+    return w - ref;
+  }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &gamma_down_up,
+      const T *,
+      T noise_std_dw,
+      T stoch_z) const {
+    T wmin = (T)par_4.x;
+    T wmax = (T)par_4.z;
+    T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
+    T gamma = (negative > 0) ? ((T)gamma_down_up.y) : ((T)gamma_down_up.x);
+    T bound = (negative > 0) ? wmax : wmin;
+    T inv_signed_range = (negative > 0) ? inv_range : -inv_range;
+    T dw = scale * (T)__powf((bound - w) * inv_signed_range, gamma);
+    if (has_noise) {
+      w += dw * ((T)1.0 + noise_std_dw * stoch_z);
+    } else {
+      w += dw;
+    }
+    w = clampBound(w, wmin, wmax);
+  }
+
   __device__ __forceinline__ void operator()(
       T &weight,
       uint32_t n,
@@ -31,7 +68,7 @@ template <typename T> struct UpdateFunctorPowStepReference {
       const T *global_par,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     UNUSED(global_params_count); // fixed
     UNUSED(global_par);          // fixed

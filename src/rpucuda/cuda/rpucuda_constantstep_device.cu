@@ -12,6 +12,26 @@ namespace RPU {
 
 template <typename T> struct UpdateFunctorConstantStepLargeNoise {
 
+  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *) const { return true; }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &,
+      const T *,
+      T noise_std_dw,
+      T stoch_z) const {
+    float dw = (negative > 0) ? (float)(par_4.w) : -(float)(par_4.y);
+    if (has_noise) {
+      w += (T)(dw * (1.0f + (float)noise_std_dw * (float)stoch_z));
+    } else {
+      w += (T)dw;
+    }
+    w = clampBound(w, (T)par_4.x, (T)par_4.z);
+  }
+
   __device__ __forceinline__ void operator()(
       T &w,
       uint32_t n,
@@ -22,7 +42,7 @@ template <typename T> struct UpdateFunctorConstantStepLargeNoise {
       const T *global_par,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     UNUSED(global_params_count);
     UNUSED(global_par);

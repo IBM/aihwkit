@@ -111,7 +111,7 @@ public:
 };
 
 // define the tests
-INSTANTIATE_TEST_CASE_P(RefreshEvery, RPUDeviceCudaTestFixture, ::testing::Values(0, 1, 2));
+INSTANTIATE_TEST_SUITE_P(RefreshEvery, RPUDeviceCudaTestFixture, ::testing::Values(0, 1, 2));
 
 TEST_P(RPUDeviceCudaTestFixture, createDevice) {
 

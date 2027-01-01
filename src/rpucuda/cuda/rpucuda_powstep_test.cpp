@@ -145,7 +145,7 @@ public:
 };
 
 // types
-INSTANTIATE_TEST_CASE_P(GammaTest, RPUCudaPowStepTestFixture, ::testing::Values(1.2, 1.0));
+INSTANTIATE_TEST_SUITE_P(GammaTest, RPUCudaPowStepTestFixture, ::testing::Values(1.2, 1.0));
 
 #define RPU_TEST_UPDATE(CUFUN, FUN, NLOOP)                                                         \
   this->context->synchronizeDevice();                                                              \

@@ -125,7 +125,7 @@ public:
 };
 
 // define the tests
-INSTANTIATE_TEST_CASE_P(GammaWeightening, RPUDeviceCudaTestFixture, ::testing::Values(0.0, 0.5));
+INSTANTIATE_TEST_SUITE_P(GammaWeightening, RPUDeviceCudaTestFixture, ::testing::Values(0.0, 0.5));
 
 TEST_P(RPUDeviceCudaTestFixture, createDevice) {
 

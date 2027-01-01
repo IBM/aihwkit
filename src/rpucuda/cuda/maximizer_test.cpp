@@ -6,6 +6,7 @@
 
 #include "cuda.h"
 #include "cuda_util.h"
+#include "io_iterator.h"
 #include "maximizer.h"
 #include "rng.h"
 #include "rpucuda_pulsed.h"
@@ -71,7 +72,7 @@ public:
   num_t *x1, *rx;
 };
 
-INSTANTIATE_TEST_CASE_P(Transpose, MaximizerTestFixture, ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(Transpose, MaximizerTestFixture, ::testing::Bool());
 
 // BATCH
 TEST_P(MaximizerTestFixture, kernelMaxBatch) {
@@ -236,6 +237,94 @@ TEST_P(MaximizerTestFixture, MaximizerBatch) {
   }
 
   CUDA_TIMING_DESTROY;
+}
+
+TEST(MaximizerEdgeCasesTest, Trans2DShapesAllNegativeAndVariableBatch) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr c = &context_container;
+
+  std::default_random_engine generator{2026};
+  std::uniform_real_distribution<float> neg_dist(-5.0f, -0.05f);
+  std::uniform_real_distribution<float> mix_dist(-2.5f, 2.5f);
+
+  // Test both small size (grid_y == 1 direct store) and large size (grid_y > 1 atomicMax)
+  for (int size : {7, 401}) {
+    for (bool abs_if : {true, false}) {
+      Maximizer<num_t> mxm(c, size, abs_if);
+
+      // Varying m_batch shrinking and growing on the SAME Maximizer instance catches any stale
+      // values left in dev_max_values0_ when m_batch shrinks below buffer_m_batch_.
+      const std::vector<int> batches = {64, 7, 1, 128, 17, 513, 33, 64};
+      for (size_t step = 0; step < batches.size(); step++) {
+        int m_b = batches[step];
+        std::vector<num_t> x(size * m_b);
+        std::vector<num_t> x_trans(size * m_b);
+        for (int i = 0; i < size * m_b; i++) {
+          // Use all-negative values on even steps when !abs_if to stress signed float atomicMax
+          float val = (!abs_if && (step % 2 == 0)) ? neg_dist(generator) : mix_dist(generator);
+          x[i] = (num_t)val;
+        }
+        transpose(x_trans.data(), x.data(), size, m_b);
+
+        CudaArray<num_t> dev_x(c, x_trans);
+        c->synchronize();
+
+        mxm.compute(dev_x.getDataConst(), m_b, true);
+        c->synchronize();
+
+        std::vector<num_t> got(m_b);
+        CudaArray<num_t> tmp(c, m_b);
+        tmp.assignFromDevice(mxm.getMaxValues());
+        tmp.copyTo(got);
+        c->synchronize();
+
+        for (int b = 0; b < m_b; b++) {
+          num_t expected = abs_if ? Find_Absolute_Max<num_t>(x.data() + b * size, size)
+                                  : Find_Max<num_t>(x.data() + b * size, size);
+          ASSERT_FLOAT_EQ(expected, got[b])
+              << "size=" << size << " abs_if=" << abs_if << " step=" << step << " m_b=" << m_b
+              << " b=" << b;
+        }
+      }
+    }
+  }
+}
+
+TEST(MaximizerEdgeCasesTest, EyeInputIteratorFastPath) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr c = &context_container;
+
+  const int size = 26;
+  for (bool abs_if : {true, false}) {
+    Maximizer<num_t> mxm(c, size, abs_if);
+    for (int m_b : {1, 13, 65}) {
+      for (int offset : {0, 3 * size, 5}) {
+        EyeInputIterator<num_t> eye_iter(size, offset);
+        mxm.compute(eye_iter, m_b, false);
+        c->synchronize();
+
+        std::vector<num_t> got(m_b);
+        CudaArray<num_t> tmp(c, m_b);
+        tmp.assignFromDevice(mxm.getMaxValues());
+        tmp.copyTo(got);
+        c->synchronize();
+
+        for (int b = 0; b < m_b; b++) {
+          // Materialize column b of EyeInputIterator(size, offset)
+          num_t expected = abs_if ? (num_t)0.0 : (num_t)-1e30;
+          for (int i = 0; i < size; i++) {
+            num_t v = eye_iter[b * size + i];
+            num_t cmp = abs_if ? (num_t)fabsf((float)v) : v;
+            if (cmp > expected) {
+              expected = cmp;
+            }
+          }
+          ASSERT_FLOAT_EQ(expected, got[b])
+              << "abs_if=" << abs_if << " m_b=" << m_b << " offset=" << offset << " b=" << b;
+        }
+      }
+    }
+  }
 }
 
 } // namespace

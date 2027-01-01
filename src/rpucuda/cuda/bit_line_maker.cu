@@ -72,7 +72,7 @@ namespace RPU {
         X_TRANS, D_TRANS, OUT_TRANS, KERNEL, ARGS, COMMA false COMMA false);                       \
   } else {                                                                                         \
     RPU_BLM_SWITCH_TRANS_TEMPLATE(                                                                 \
-        X_TRANS, D_TRANS, OUT_TRANS, KERNEL, ARGS, COMMA true COMMA false);                        \
+        X_TRANS, D_TRANS, OUT_TRANS, KERNEL, ARGS, COMMA false COMMA true);                        \
   }
 
 #define RPU_BLM_DEBUG_DEFINE_K_NO_STOROUND                                                         \
@@ -220,6 +220,22 @@ __device__ __forceinline__ void getCountsSimpleLoop(
 #define DISCRETIZE_VALUE_STOCH(STATEVAR)                                                           \
   if (sr)                                                                                          \
     stoch_value = curand_uniform(&STATEVAR);                                                       \
+                                                                                                   \
+  if (res > (T)0.0) {                                                                              \
+    value /= res;                                                                                  \
+    if (sr)                                                                                        \
+      value += stoch_value - (T)0.5;                                                               \
+    value = res * RPU_ROUNDFUN(value);                                                             \
+  }
+
+#define DISCRETIZE_VALUE_STOCH_LAZY                                                                \
+  if (sr) {                                                                                        \
+    if (!has_state) {                                                                              \
+      local_state = random_states[tid];                                                            \
+      has_state = true;                                                                            \
+    }                                                                                              \
+    stoch_value = curand_uniform(&local_state);                                                    \
+  }                                                                                                \
                                                                                                    \
   if (res > (T)0.0) {                                                                              \
     value /= res;                                                                                  \
@@ -897,6 +913,18 @@ getScaleProb<half_t, false>(const half_t scaleprob, const int K, const half_t lr
 
 #endif
 
+template <bool use_precomputed, typename T> struct SprobGetter {
+  static __device__ __forceinline__ T get(const T *sprob_values, int batch_idx, const T fallback) {
+    return fallback;
+  }
+};
+
+template <typename T> struct SprobGetter<true, T> {
+  static __device__ __forceinline__ T get(const T *sprob_values, int batch_idx, const T fallback) {
+    return sprob_values[batch_idx];
+  }
+};
+
 template <>
 __device__ __forceinline__ void getCountsSimpleLoop<uint32_t>(
     float value,
@@ -909,9 +937,29 @@ __device__ __forceinline__ void getCountsSimpleLoop<uint32_t>(
     int sz,
     kagg_t Kc) {
 
-  uint32_t ballot = (negative) ? 1 : 0;
+  uint32_t ballot = (negative) ? 1u : 0u;
   int nK32m1_local = MIN(K >> 5, nK32m1);
   int nn = (nK32m1_local > 0) ? 31 : K;
+  if (value >= 1.0f) {
+    // All K pulses fire deterministically; avoid K RNG draws.
+    ballot |= (0xfffffffeu >> (31 - nn));
+    *c = ballot;
+    if (nK32 > 1) {
+      int offset = 0;
+      PRAGMA(unroll)
+      for (int i = 1; i < nK32; i++) {
+        offset += sz;
+        if (i > nK32m1_local) {
+          *(c + offset) = 0;
+        } else {
+          nn = (i == nK32m1_local) ? (K & 0x1f) : 31;
+          *(c + offset) = (0xffffffffu >> (31 - nn));
+        }
+      }
+    }
+    return;
+  }
+
   PRAGMA(unroll)
   for (int j = 1; j <= nn; j++) {
     float stoch_value = curand_uniform(&local_state);
@@ -957,62 +1005,103 @@ __device__ __forceinline__ void getCountsSimpleLoop<uint64_t>(
   // needs OUTTRANS!!
   int bit_pos_start = Kc & 0x1f;
 
+  uint32_t full_mask = 0xffffffffu >> (32 - K);
+  uint32_t neg_word = (negative) ? full_mask : 0u;
   uint32_t ballot = 0;
-  uint32_t neg_word = (negative) ? (0xffffffff >> (32 - K)) : 0;
 
-  PRAGMA(unroll)
-  for (int j = 0; j < K; j++) { // start from zero (no negative bit)
-    float stoch_value = curand_uniform(&local_state);
-    ballot |= (stoch_value < value) ? (((uint32_t)1) << j) : (uint32_t)0;
+  if (value >= 1.0f) {
+    ballot = full_mask;
+  } else {
+    PRAGMA(unroll)
+    for (int j = 0; j < K; j++) { // start from zero (no negative bit)
+      float stoch_value = curand_uniform(&local_state);
+      ballot |= (stoch_value < value) ? (((uint32_t)1) << j) : (uint32_t)0;
+    }
   }
 
   uint64_t ballot64 = (uint64_t)(ballot << bit_pos_start); // may overflow upper bits
   ballot64 |= (((uint64_t)(neg_word << bit_pos_start)) << 32);
-  atomicOr((unsigned long long int *)c, (unsigned long long int)ballot64); // save
+  if (ballot64 != 0) {
+    atomicOr((unsigned long long int *)c, (unsigned long long int)ballot64); // save
+  }
 
   if (bit_pos_start + K > 32) {
     // in case of overflow
-    ballot64 = (ballot >> (32 - bit_pos_start));
+    ballot64 = (uint64_t)(ballot >> (32 - bit_pos_start));
     ballot64 |= (((uint64_t)(neg_word >> (32 - bit_pos_start))) << 32);
-
-    atomicOr((unsigned long long int *)(c + 1), (unsigned long long int)ballot64); // save
+    if (ballot64 != 0) {
+      atomicOr((unsigned long long int *)(c + 1), (unsigned long long int)ballot64); // save
+    }
   }
 }
 
 #define GET_COUNTS_SIMPLE_LOOP_BATCH(                                                              \
-    PROB, SIZE, COUNTS, SCALEPROB, TRANS, OUTTRANS, SPROPOP, TIDSTART, TIDEND, TIDN)               \
+    PROB, SIZE, COUNTS, SCALEPROB, SPROB_VALUES, EYE_START, TRANS, OUTTRANS, TIDSTART, TIDEND,     \
+    TIDN)                                                                                          \
   {                                                                                                \
     if ((tid >= TIDSTART) && (tid < TIDEND)) {                                                     \
       int sz = SIZE;                                                                               \
       int counts_offset = nK32 * sz;                                                               \
-      int n = m_batch * sz;                                                                        \
-                                                                                                   \
-      for (int i_stride = 0; i_stride < n; i_stride += TIDN) {                                     \
-                                                                                                   \
-        int idx = (tid - TIDSTART + i_stride);                                                     \
-        if (idx < n) {                                                                             \
-          T value = PROB[idx];                                                                     \
-          int batch_idx = getBatchIdx<TRANS>(idx, sz, m_batch);                                    \
-          int K = getK<update_bl_management>(K_values, batch_idx, Kplus1);                         \
-          if ((K == 0) || (value == (T)0.0)) {                                                     \
+      if (EYE_START >= 0) {                                                                        \
+        for (int i_stride = 0; i_stride < m_batch; i_stride += TIDN) {                             \
+          int batch_idx = (tid - TIDSTART + i_stride);                                             \
+          if (batch_idx < m_batch) {                                                               \
+            int K = getK<update_bl_management>(K_values, batch_idx, Kplus1);                       \
+            if (K == 0) {                                                                          \
+              continue;                                                                            \
+            }                                                                                      \
+            T sprob = SprobGetter<update_management || update_bl_management, T>::get(              \
+                SPROB_VALUES, batch_idx, SCALEPROB);                                               \
+            T value = sprob;                                                                       \
+            DISCRETIZE_VALUE_STOCH_LAZY;                                                           \
+            if (value == (T)0.0) {                                                                 \
+              continue;                                                                            \
+            }                                                                                      \
+            int i_xd = (batch_idx + EYE_START) % sz;                                               \
+            int idx = batch_idx * sz + i_xd;                                                       \
+            kagg_t Kc = getKc<update_bl_management, count_t>(Kc_values, batch_idx, Kplus1);        \
+            count_t *c = &COUNTS[getCountsIdx<false, OUTTRANS, count_t>(                           \
+                idx, sz, m_batch, counts_offset, K, Kc, nB)];                                      \
+            float fval = (float)value;                                                             \
+            if (fval < 1.0f && !has_state) {                                                       \
+              local_state = random_states[tid];                                                    \
+              has_state = true;                                                                    \
+            }                                                                                      \
+            getCountsSimpleLoop<count_t>(fval, false, c, nK32m1, K, local_state, nK32, sz, Kc);    \
+          }                                                                                        \
+        }                                                                                          \
+      } else {                                                                                     \
+        int n = m_batch * sz;                                                                      \
+        for (int i_stride = 0; i_stride < n; i_stride += TIDN) {                                   \
+          int idx = (tid - TIDSTART + i_stride);                                                   \
+          if (idx < n) {                                                                           \
+            T value = PROB[idx];                                                                   \
+            int batch_idx = getBatchIdx<TRANS>(idx, sz, m_batch);                                  \
+            int K = getK<update_bl_management>(K_values, batch_idx, Kplus1);                       \
+            if ((K == 0) || (value == (T)0.0)) {                                                   \
+              NUMBER_OF_ZEROS_COMPUTE;                                                             \
+              continue;                                                                            \
+            }                                                                                      \
+            T sprob = SprobGetter<update_management || update_bl_management, T>::get(              \
+                SPROB_VALUES, batch_idx, SCALEPROB);                                               \
+            bool negative = value < (T)0.0;                                                        \
+            value = (negative) ? -value : value;                                                   \
+            value *= sprob;                                                                        \
+            DISCRETIZE_VALUE_STOCH_LAZY;                                                           \
             NUMBER_OF_ZEROS_COMPUTE;                                                               \
-            continue;                                                                              \
+            if (value == (T)0.0) {                                                                 \
+              continue;                                                                            \
+            }                                                                                      \
+            kagg_t Kc = getKc<update_bl_management, count_t>(Kc_values, batch_idx, Kplus1);        \
+            count_t *c = &COUNTS[getCountsIdx<TRANS, OUTTRANS, count_t>(                           \
+                idx, sz, m_batch, counts_offset, K, Kc, nB)];                                      \
+            float fval = (float)value;                                                             \
+            if (fval < 1.0f && !has_state) {                                                       \
+              local_state = random_states[tid];                                                    \
+              has_state = true;                                                                    \
+            }                                                                                      \
+            getCountsSimpleLoop<count_t>(fval, negative, c, nK32m1, K, local_state, nK32, sz, Kc); \
           }                                                                                        \
-          T scaleprob = getScaleProb<T, update_bl_management>(SCALEPROB, K, lr_div_dwmin);         \
-          T scale = getScale<T, update_management>(scale_values, batch_idx);                       \
-          T sprob = scaleprob SPROPOP scale;                                                       \
-          bool negative = value < (T)0.0;                                                          \
-          value = (negative) ? -value : value;                                                     \
-          value *= sprob;                                                                          \
-          DISCRETIZE_VALUE_STOCH(local_state);                                                     \
-          NUMBER_OF_ZEROS_COMPUTE;                                                                 \
-          if (value == (T)0.0) {                                                                   \
-            continue;                                                                              \
-          }                                                                                        \
-          kagg_t Kc = getKc<update_bl_management, count_t>(Kc_values, batch_idx, Kplus1);          \
-          count_t *c = &COUNTS[getCountsIdx<TRANS, OUTTRANS, count_t>(                             \
-              idx, sz, m_batch, counts_offset, K, Kc, nB)];                                        \
-          getCountsSimpleLoop<count_t>(value, negative, c, nK32m1, K, local_state, nK32, sz, Kc);  \
         }                                                                                          \
       }                                                                                            \
     }                                                                                              \
@@ -1043,18 +1132,19 @@ __global__ void kernelUpdateGetCountsBatch_SimpleLoop2(
     curandState *random_states,
     T resolution,
     bool sto_round,
-    const T *scale_values = nullptr,
+    const T *x_sprob_values = nullptr,
+    const T *d_sprob_values = nullptr,
     const int *K_values = nullptr,
-    const T lr_div_dwmin_in = 1.0,
     const kagg_t *Kc_values = nullptr,
-    const kagg_t *Kn = nullptr)
+    const kagg_t *Kn = nullptr,
+    const int x_eye_start = -1,
+    const int d_eye_start = -1)
 
 {
   // -- each thread computes all the  K values
   // -- no limit for number of threads. However, occupy all stream processors once should reduce
   // overhead
-  // -- for UM: scale values should be sqrt(amax_x/amax_d) for D
-  // -- for UM: scale values has to be strictly POSITIVE (NON-zero)!!
+  // -- for UM/UBLM: x_sprob_values / d_sprob_values hold precomputed per-batch scale probabilities
   // -- ASSUMES: NGRID>1 !! (nblocks>1)
   // -- RANDOMSTATES need to have 1 for each tid.
   // -- CAUTION: counts should be set to zero!!!
@@ -1077,39 +1167,48 @@ __global__ void kernelUpdateGetCountsBatch_SimpleLoop2(
   const T x_scaleprob = x_scaleprob_in;
   const T d_scaleprob = d_scaleprob_in;
 
-  int nx_blocks = (int)ceilf(gridDim.x * ((float)x_size / (float)(x_size + d_size)));
+  const int x_work = (x_eye_start >= 0) ? m_batch : (x_size * m_batch);
+  const int d_work = (d_eye_start >= 0) ? m_batch : (d_size * m_batch);
+  const int total_work = x_work + d_work;
+  int nx_blocks =
+      (total_work > 0) ? (int)ceilf(gridDim.x * ((float)x_work / (float)total_work)) : 1;
   int nd_blocks = gridDim.x - nx_blocks;
   if ((nd_blocks <= 0) && (d_size > 0)) {
     nx_blocks = gridDim.x - 1; // ASSUMES gridDim.x>1 !~
     nd_blocks = 1;
+  }
+  if ((nx_blocks <= 0) && (x_size > 0)) {
+    nx_blocks = 1;
+    nd_blocks = gridDim.x - 1;
   }
   const int tid_nx = nx_blocks * blockDim.x;
   const int tid_nd = nd_blocks * blockDim.x;
 
   NUMBER_OF_ZEROS_INIT(d_noz);
 
-  if (((tid < tid_nx) && (tid < x_size * m_batch)) ||
-      ((tid >= tid_nx) && (tid - tid_nx < d_size * m_batch))) {
+  if (((tid < tid_nx) && (tid < x_work)) || ((tid >= tid_nx) && (tid - tid_nx < d_work))) {
 
-    const T lr_div_dwmin = lr_div_dwmin_in;
-
-    curandState local_state = random_states[tid];
+    curandState local_state;
+    bool has_state = false;
     RPU_BLM_DEFINE_NK32;
 
     DISCRETIZE_VALUE_STOCH_DEFINITIONS;
 
     // d input
     GET_COUNTS_SIMPLE_LOOP_BATCH(
-        d_prob, d_size, d_counts, d_scaleprob, d_trans, out_trans, *, tid_nx, tid_nx + tid_nd,
-        tid_nd);
+        d_prob, d_size, d_counts, d_scaleprob, d_sprob_values, d_eye_start, d_trans, out_trans,
+        tid_nx, tid_nx + tid_nd, tid_nd);
 
     // x input
     compute_noz_if = false;
     GET_COUNTS_SIMPLE_LOOP_BATCH(
-        x_prob, x_size, x_counts, x_scaleprob, x_trans, out_trans, /, 0, tid_nx, tid_nx);
+        x_prob, x_size, x_counts, x_scaleprob, x_sprob_values, x_eye_start, x_trans, out_trans, 0,
+        tid_nx, tid_nx);
 
-    // save new random states
-    random_states[tid] = local_state;
+    // save new random states only if RNG was used
+    if (has_state) {
+      random_states[tid] = local_state;
+    }
   }
 
   NUMBER_OF_ZEROS_FINALIZE(d_noz, threadIdx.x == 0 && tid >= tid_nx);
@@ -1275,7 +1374,8 @@ template int debugKernelUpdateGetCounts_Loop2<half_t>(
 // *********************************************************************************
 // kernelUpdateGetImplicitPulses
 #define GET_COUNTS_SIMPLE_LOOP_BATCH_IMPLICIT(                                                     \
-    PROB, SIZE, COUNTS, SCALEPROB, RES, TRANS, OUTTRANS, SPROPOP, TIMESK, TIDSTART, TIDEND, TIDN)  \
+    PROB, SIZE, COUNTS, SCALEPROB, SPROB_VALUES, RES, TRANS, OUTTRANS, TIMESK, TIDSTART, TIDEND,   \
+    TIDN)                                                                                          \
   {                                                                                                \
     if ((tid >= TIDSTART) && (tid < TIDEND)) {                                                     \
       int sz = SIZE;                                                                               \
@@ -1288,10 +1388,9 @@ template int debugKernelUpdateGetCounts_Loop2<half_t>(
           T value = PROB[idx];                                                                     \
           int batch_idx = getBatchIdx<TRANS>(idx, sz, m_batch);                                    \
           int K = getK<update_bl_management>(K_values, batch_idx, Kplus1);                         \
-          T scaleprob = getScaleProb<T, update_bl_management>(SCALEPROB, K, lr_div_dwmin);         \
-          T scale = getScale<T, update_management>(scale_values, batch_idx);                       \
           T *c = &COUNTS[getCountsIdx<TRANS, OUTTRANS, uint32_t>(idx, sz, m_batch, sz, K, 0, 1)];  \
-          T sprob = scaleprob SPROPOP scale;                                                       \
+          T sprob = SprobGetter<update_management || update_bl_management, T>::get(                \
+              SPROB_VALUES, batch_idx, SCALEPROB);                                                 \
           value *= sprob;                                                                          \
           value = MIN(MAX(value, -(T)1.0), (T)1.0);                                                \
           DISCRETIZE_VALUE(RES);                                                                   \
@@ -1325,9 +1424,9 @@ __global__ void kernelUpdateGetCountsBatchImplicit(
     uint32_t *d_noz,
     int Kplus1_in,
     int m_batch_in,
-    const T *scale_values = nullptr,
-    const int *K_values = nullptr,
-    const T lr_div_dwmin_in = 1.0)
+    const T *x_sprob_values = nullptr,
+    const T *d_sprob_values = nullptr,
+    const int *K_values = nullptr)
 
 {
   // same as SimpleLoop2 but implicit pulses (that is no pulses, just discretization)
@@ -1356,18 +1455,16 @@ __global__ void kernelUpdateGetCountsBatchImplicit(
   if (((tid < tid_nx) && (tid < x_size * m_batch)) ||
       ((tid >= tid_nx) && (tid - tid_nx < d_size * m_batch))) {
 
-    const T lr_div_dwmin = lr_div_dwmin_in;
-
     // d input
     GET_COUNTS_SIMPLE_LOOP_BATCH_IMPLICIT(
-        d_prob, d_size, d_counts, d_scaleprob, d_res, d_trans, out_trans, *, , tid_nx,
+        d_prob, d_size, d_counts, d_scaleprob, d_sprob_values, d_res, d_trans, out_trans, , tid_nx,
         tid_nx + tid_nd, tid_nd);
 
     // x input // gets the K mult
     compute_noz_if = false;
     GET_COUNTS_SIMPLE_LOOP_BATCH_IMPLICIT(
-        x_prob, x_size, x_counts, x_scaleprob, x_res, x_trans, out_trans, /, *(T)K, 0, tid_nx,
-        tid_nx);
+        x_prob, x_size, x_counts, x_scaleprob, x_sprob_values, x_res, x_trans, out_trans, *(T)K, 0,
+        tid_nx, tid_nx);
   }
 
   NUMBER_OF_ZEROS_FINALIZE(d_noz, tid >= tid_nx && threadIdx.x == 0);
@@ -1590,9 +1687,16 @@ void BitLineMaker<T>::initializeBLBuffers(int m_batch, int BL, int use_bo64, boo
           wo_idx = i_d + d_size_ * (val_wo + i_wo / x_size_ * x_size_);                            \
         }                                                                                          \
         weights_output[wo_idx] = weights[i_d + d_size_ * i_x];                                     \
-        x_chop = (T)x_probs[i_x + i_wo * x_size_] < cwo_par.in_chop_prob ? -x_chop : x_chop;       \
+        if (cwo_par.in_chop_prob > (T)0.0) {                                                       \
+          if (!cwo_par.in_chop_random) {                                                           \
+            int i_every = (int)ceilf((float)((T)1.0 / cwo_par.in_chop_prob));                      \
+            x_chop = (((nwo_counter_start + i_wo) / x_size_) % i_every == 0) ? -x_chop : x_chop;   \
+          } else {                                                                                 \
+            x_chop = (T)x_probs[i_wo] < cwo_par.in_chop_prob ? -x_chop : x_chop;                   \
+          }                                                                                        \
+        }                                                                                          \
       }                                                                                            \
-      if (wo_val == x_size_ - 1) {                                                                 \
+      if (wo_val == x_size_ - 1 && cwo_par.out_chop_prob > (T)0.0) {                               \
         d_chop = (T)d_probs[i_d + i_wo * d_size_] < cwo_par.out_chop_prob ? -d_chop : d_chop;      \
       }                                                                                            \
     } else {                                                                                       \
@@ -1608,9 +1712,16 @@ void BitLineMaker<T>::initializeBLBuffers(int m_batch, int BL, int use_bo64, boo
           wo_idx = val_wo + d_size_ * i_x + i_wo / d_size_ * d_size_ * x_size_;                    \
         }                                                                                          \
         weights_output[wo_idx] = weights[i_d + d_size_ * i_x];                                     \
-        d_chop = (T)d_probs[i_d + i_wo * d_size_] < cwo_par.in_chop_prob ? -d_chop : d_chop;       \
+        if (cwo_par.in_chop_prob > (T)0.0) {                                                       \
+          if (!cwo_par.in_chop_random) {                                                           \
+            int i_every = (int)ceilf((float)((T)1.0 / cwo_par.in_chop_prob));                      \
+            d_chop = (((nwo_counter_start + i_wo) / d_size_) % i_every == 0) ? -d_chop : d_chop;   \
+          } else {                                                                                 \
+            d_chop = (T)d_probs[i_wo] < cwo_par.in_chop_prob ? -d_chop : d_chop;                   \
+          }                                                                                        \
+        }                                                                                          \
       }                                                                                            \
-      if (wo_val == d_size_ - 1) {                                                                 \
+      if (wo_val == d_size_ - 1 && cwo_par.out_chop_prob > (T)0.0) {                               \
         x_chop = (T)x_probs[i_x + i_wo * x_size_] < cwo_par.out_chop_prob ? -x_chop : x_chop;      \
       }                                                                                            \
     }                                                                                              \
@@ -1640,6 +1751,7 @@ void BitLineMaker<T>::getAccCountsDebug(
   int batch_start = 0;
   int val_start = 0;
   int n_wo = 0;
+  uint64_t nwo_counter_start = 0;
   std::vector<chop_t> x_chopper(x_size_, 1);
   std::vector<chop_t> d_chopper(d_size_, 1);
 
@@ -1651,19 +1763,40 @@ void BitLineMaker<T>::getAccCountsDebug(
     batch_start = cwo->getBatchStart();
     val_start = cwo->getValStart();
     n_wo = cwo->getNumWeightOutputs();
+    nwo_counter_start = cwo->getNWOCounter() - n_wo;
 
     cwo_par = cwo->getPar();
     cwo->setFlexibleInSize(flexible_in_size);
 
-    CudaArray<float> tmp_x(context_, x_size_ * n_wo);
-    tmp_x.assignFromDevice(cwo->getXSwitchingProbData());
-    tmp_x.synchronize();
-    tmp_x.copyTo(x_probs);
-
-    CudaArray<float> tmp_d(context_, d_size_ * n_wo);
-    tmp_d.assignFromDevice(cwo->getDSwitchingProbData());
-    tmp_d.synchronize();
-    tmp_d.copyTo(d_probs);
+    if (n_wo > 0) {
+      if (cwo_par.use_columns) {
+        if (cwo->getXSwitchingProbData() != nullptr) {
+          CudaArray<float> tmp_x(context_, n_wo);
+          tmp_x.assignFromDevice(cwo->getXSwitchingProbData());
+          tmp_x.synchronize();
+          tmp_x.copyTo(x_probs);
+        }
+        if (cwo->getDSwitchingProbData() != nullptr) {
+          CudaArray<float> tmp_d(context_, d_size_ * n_wo);
+          tmp_d.assignFromDevice(cwo->getDSwitchingProbData());
+          tmp_d.synchronize();
+          tmp_d.copyTo(d_probs);
+        }
+      } else {
+        if (cwo->getXSwitchingProbData() != nullptr) {
+          CudaArray<float> tmp_x(context_, x_size_ * n_wo);
+          tmp_x.assignFromDevice(cwo->getXSwitchingProbData());
+          tmp_x.synchronize();
+          tmp_x.copyTo(x_probs);
+        }
+        if (cwo->getDSwitchingProbData() != nullptr) {
+          CudaArray<float> tmp_d(context_, n_wo);
+          tmp_d.assignFromDevice(cwo->getDSwitchingProbData());
+          tmp_d.synchronize();
+          tmp_d.copyTo(d_probs);
+        }
+      }
+    }
 
     CudaArray<chop_t> tmp_c(context_, x_size_);
     tmp_c.assignFromDevice(cwo->getXChopperInData());
@@ -2069,7 +2202,8 @@ void BitLineMaker<T>::makeCounts(
   if ((use_bo64 > 0) && !out_trans) {
     RPU_FATAL("out_trans=false not supported for BO64");
   }
-  T *scale_values = nullptr;
+  T *x_sprob_values = nullptr;
+  T *d_sprob_values = nullptr;
   int *K_values = nullptr;
 
   if (use_umh) {
@@ -2079,9 +2213,10 @@ void BitLineMaker<T>::makeCounts(
     if (um_if) {
       umh_->computeKandScaleValues(
           x_in, d_in, weight_granularity, lr, current_um_, current_ublm_, m_batch, x_trans, d_trans,
-          current_BL_, up.um_reg_scale, up.um_grad_scale);
+          current_BL_, up.um_reg_scale, up.um_grad_scale, B, A);
 
-      scale_values = umh_->getScaleValueData();
+      x_sprob_values = umh_->getXSprobData();
+      d_sprob_values = umh_->getDSprobData();
       K_values = umh_->getKValueData();
 
       // always compute in this case (expected by CWO)
@@ -2122,8 +2257,8 @@ void BitLineMaker<T>::makeCounts(
     RPU_BLM_SWITCH_TRANS_TEMPLATE_UM(
         x_trans, d_trans, out_trans, current_um_, current_ublm_, kernelUpdateGetCountsBatchImplicit,
         (x_in, x_size_, B, up.x_res_implicit, dev_x_->getData(), d_in, d_size_, A,
-         up.d_res_implicit, dev_d_->getData(), dev_d_noz, current_BL_ + 1, m_batch, scale_values,
-         K_values, lr / weight_granularity));
+         up.d_res_implicit, dev_d_->getData(), dev_d_noz, current_BL_ + 1, m_batch, x_sprob_values,
+         d_sprob_values, K_values));
 
   } break;
 
@@ -2141,7 +2276,17 @@ void BitLineMaker<T>::makeCounts(
 
     // always use the simple loop: fastest in any case, and the only kernel that
     // supports update management and direct bo64
-    int m = (d_size_ + x_size_) * m_batch;
+    const int x_eye_start = EyeIterHelper<T, XInputIteratorT>::isFastEye(x_in, x_size_, x_trans)
+                                ? EyeIterHelper<T, XInputIteratorT>::getStartOffset(x_in)
+                                : -1;
+    const int d_eye_start =
+        (dev_d_noz == nullptr &&
+         EyeIterHelper<T, DInputIteratorT>::isFastEye(d_in, d_size_, d_trans))
+            ? EyeIterHelper<T, DInputIteratorT>::getStartOffset(d_in)
+            : -1;
+    const int x_work = (x_eye_start >= 0) ? m_batch : (x_size_ * m_batch);
+    const int d_work = (d_eye_start >= 0) ? m_batch : (d_size_ * m_batch);
+    int m = x_work + d_work;
     int nblocks = context_->getNBlocks(m, nthreads_);
     nblocks = MAX(MIN(max_block_count_, nblocks), 2);
 
@@ -2161,8 +2306,8 @@ void BitLineMaker<T>::makeCounts(
           x_trans, d_trans, out_trans, current_um_, current_ublm_,
           kernelUpdateGetCountsBatch_SimpleLoop2,
           (x_in, x_size_, B, getXCountsBo64Data(), d_in, d_size_, A, getDCountsBo64Data(),
-           dev_d_noz, current_BL_ + 1, m_batch, random_states, res, sr, scale_values, K_values,
-           lr / weight_granularity, Kc_values, Kn));
+           dev_d_noz, current_BL_ + 1, m_batch, random_states, res, sr, x_sprob_values,
+           d_sprob_values, K_values, Kc_values, Kn, x_eye_start, d_eye_start));
     } else {
 
       // need to set buffers to zero for zero short-cut
@@ -2173,7 +2318,7 @@ void BitLineMaker<T>::makeCounts(
           kernelUpdateGetCountsBatch_SimpleLoop2,
           (x_in, x_size_, B, getXCountsData(), d_in, d_size_, A, getDCountsData(), dev_d_noz,
            current_BL_ + 1, m_batch, context_->getRandomStates(nthreads_ * nblocks), res, sr,
-           scale_values, K_values, lr / weight_granularity));
+           x_sprob_values, d_sprob_values, K_values, nullptr, nullptr, x_eye_start, d_eye_start));
     }
 
     // translate to BO64 if necessary
@@ -2285,6 +2430,7 @@ RPU_BLM_INSTANTIATE_PART(half_t)
 #undef RPU_BLM_DEBUG_BATCH_FINISH
 #undef DISCRETIZE_VALUE_STOCH_DEFINITIONS
 #undef DISCRETIZE_VALUE_STOCH
+#undef DISCRETIZE_VALUE_STOCH_LAZY
 #undef DISCRETIZE_VALUE
 #undef GET_COUNTS_INNER_LOOP
 #undef GET_COUNTS_LOOP

@@ -53,6 +53,57 @@ __global__ void kernelAbsMaxNPSum(
 }
 
 template <typename InputIteratorT, typename T>
+__global__ void kernelNPSumBatchTrans2D(
+    InputIteratorT input,
+    const int size,
+    const int m_batch,
+    const int buffer_m_batch,
+    T *psum_values,
+    T *nsum_values,
+    T *psum_values0,
+    T *nsum_values0) {
+
+  const int midx = blockDim.x * blockIdx.x + threadIdx.x;
+
+  if (gridDim.y > 1 && blockIdx.y == 0) {
+    const int stride_x = blockDim.x * gridDim.x;
+    for (int i = midx; i < buffer_m_batch; i += stride_x) {
+      psum_values0[i] = (T)0.0;
+      nsum_values0[i] = (T)0.0;
+    }
+  }
+
+  if (midx < m_batch) {
+    T local_psum = (T)0.0;
+    T local_nsum = (T)0.0;
+    const int step = gridDim.y * m_batch;
+    int idx = midx + blockIdx.y * m_batch;
+    const int total_size = size * m_batch;
+
+    for (; idx < total_size; idx += step) {
+      T value = input[idx];
+      if (value >= (T)0.0) {
+        local_psum += value;
+      } else {
+        local_nsum += value;
+      }
+    }
+
+    if (gridDim.y == 1) {
+      psum_values[midx] = local_psum;
+      nsum_values[midx] = local_nsum;
+    } else {
+      if (local_psum != (T)0.0) {
+        atomicAdd(&psum_values[midx], local_psum);
+      }
+      if (local_nsum != (T)0.0) {
+        atomicAdd(&nsum_values[midx], local_nsum);
+      }
+    }
+  }
+}
+
+template <typename InputIteratorT, typename T>
 __global__ void kernelNPSumBatchTrans(
     InputIteratorT input,
     const int total_size_in,
@@ -310,27 +361,22 @@ void NoiseManager<T>::computeNPSum(InputIteratorT dev_input, int m_batch, bool t
 
     if (trans) {
 
-      std::swap(dev_psum_values_, dev_psum_values0_);
-      std::swap(dev_nsum_values_, dev_nsum_values0_);
-
-      int nthreads = context_->getNThreads();
-      int n = size_ * m_batch;
-      int nblocks = context_->getNBlocks(n, nthreads);
-      if (m_batch <= nthreads) {
-        int shared_mem = 2 * nthreads * sizeof(T);
-
-        LAUNCH_NPSUM_KERNEL(
-            kernelNPSumBatchTrans, shared_mem,
-            (dev_input, n, m_batch, dev_psum_values_->getData(), dev_nsum_values_->getData(),
-             dev_psum_values0_->getData(), dev_nsum_values0_->getData()));
-
-      } else {
-        // simple atomic global memory version
-        LAUNCH_NPSUM_KERNEL(
-            kernelNPSumBatchTrans_LargeBatch, 0,
-            (dev_input, n, m_batch, dev_psum_values_->getData(), dev_nsum_values_->getData(),
-             dev_psum_values0_->getData(), dev_nsum_values0_->getData()));
+      const int nthreads = MIN(256, ((m_batch + 31) / 32) * 32);
+      const int grid_x = (m_batch + nthreads - 1) / nthreads;
+      const int min_items_per_thread = 16;
+      const int max_grid_y = MAX(1, (size_ + min_items_per_thread - 1) / min_items_per_thread);
+      const int target_blocks = context_->getSMCount() * 4;
+      const int grid_y = MIN(max_grid_y, MAX(1, target_blocks / grid_x));
+      if (grid_y > 1) {
+        std::swap(dev_psum_values_, dev_psum_values0_);
+        std::swap(dev_nsum_values_, dev_nsum_values0_);
       }
+      dim3 nblocks(grid_x, grid_y);
+      LAUNCH_NPSUM_KERNEL(
+          kernelNPSumBatchTrans2D, 0,
+          (dev_input, size_, m_batch, buffer_m_batch_, dev_psum_values_->getData(),
+           dev_nsum_values_->getData(), dev_psum_values0_->getData(),
+           dev_nsum_values0_->getData()));
 
     } else {
 

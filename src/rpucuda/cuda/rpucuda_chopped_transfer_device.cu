@@ -174,6 +174,104 @@ int ChoppedTransferRPUDeviceCuda<T>::getTransferEvery(
   return BufferedTransferRPUDeviceCuda<T>::getTransferEvery(didx, m_batch, up);
 }
 
+namespace {
+inline float hostRint(float x) { return std::rint(x); }
+inline double hostRint(double x) { return std::rint(x); }
+#ifdef RPU_USE_FP16
+inline half_t hostRint(half_t x) { return (half_t)std::rint((float)x); }
+#endif
+
+template <typename T>
+inline T applyTransferInputScalar(
+    T value, const T inp_res, const T inp_bound, const T inp_asymmetry) {
+  if (inp_res > (T)0.0) {
+    value /= inp_res;
+    value = inp_res * hostRint(value);
+  }
+  value = (value > inp_bound) ? inp_bound : value;
+  value = (value < -inp_bound) ? -inp_bound : value;
+  if (inp_asymmetry != (T)0.0 && value < (T)0.0) {
+    value *= ((T)1.0 - inp_asymmetry);
+  }
+  return value;
+}
+
+template <typename T> bool canUseDirectDiagRead(const IOMetaParameter<T> &io) {
+  if (io.isPerfect()) {
+    return true;
+  }
+  return (io.noise_management == NoiseManagementType::None) &&
+         (io.bound_management == BoundManagementType::None) && (io.inp_noise == (T)0.0) &&
+         (!io.inp_sto_round || io.inp_res <= (T)0.0) && (io.mv_type == AnalogMVType::OnePass) &&
+         (io.w_noise <= (T)0.0) && (io.ir_drop <= (T)0.0) &&
+         (io.w_read_asymmetry_dtod <= (T)0.0) && !io.hasVoltageOffsets() && !io.hasNLCalibration() &&
+         (io.out_noise_std <= (T)0.0);
+}
+
+// Fused O(out_size * n_vec) direct diagonal readout replacing:
+//   kernelInputManagementBatch<DiagInputIterator> (O(n_vec^2)) + cuBLAS SGEMM + OutputManagement
+template <typename T, bool transfer_columns, bool is_perfect>
+__global__ void kernelDirectDiagRead(
+    T *out_vec,
+    const T *output_weights,
+    const chop_t *in_chopper,
+    const int out_size,
+    const int n_vec,
+    const T in_pos,
+    const T in_neg,
+    const T out_noise,
+    const T out_bound,
+    const T out_res,
+    const bool out_sto_round,
+    const T out_scale,
+    const T out_asymmetry,
+    curandState *random_states) {
+
+  const int total_size = out_size * n_vec;
+  const int tid = blockDim.x * blockIdx.x + threadIdx.x;
+  const int total_threads = blockDim.x * gridDim.x;
+  const bool sr = !is_perfect && out_sto_round && (out_res > (T)0.0);
+  const bool stoch_if = !is_perfect && (sr || (out_noise > (T)0.0));
+  const int total_states = MIN(total_threads, total_size);
+
+  curandState local_state;
+  if (stoch_if && tid < total_states) {
+    local_state = random_states[tid];
+  }
+
+  for (int idx = tid; idx < total_size; idx += total_threads) {
+    const int i_vec = idx / out_size;
+    const T w = transfer_columns ? output_weights[idx]
+                                 : output_weights[i_vec + n_vec * (idx - i_vec * out_size)];
+    T value = w * ((in_chopper[i_vec] > 0) ? in_pos : in_neg);
+
+    if (!is_perfect) {
+      if (out_noise > (T)0.0) {
+        value += out_noise * (T)curand_normal(&local_state);
+      }
+      if (out_asymmetry != (T)0.0 && value < (T)0.0) {
+        value *= ((T)1.0 - out_asymmetry);
+      }
+      if (out_res > (T)0.0) {
+        value /= out_res;
+        if (sr) {
+          value += (T)curand_uniform(&local_state) - (T)0.5;
+        }
+        value = out_res * RPU_ROUNDFUN(value);
+      }
+      value = (value > out_bound) ? out_bound : value;
+      value = (value < -out_bound) ? -out_bound : value;
+    }
+
+    out_vec[idx] = value * out_scale;
+  }
+
+  if (stoch_if && tid < total_states) {
+    random_states[tid] = local_state;
+  }
+}
+} // namespace
+
 template <typename T>
 void ChoppedTransferRPUDeviceCuda<T>::readMatrix(
     int device_idx, const T *in_vec, T *out_vec, int n_vec, T alpha) {
@@ -196,6 +294,54 @@ void ChoppedTransferRPUDeviceCuda<T>::readMatrix(
 
   bool in_size_flexible = this->cwo_->getFlexibleInSize();
   DEBUG_CALL(cwo_->print());
+
+  if (in_size_flexible && canUseDirectDiagRead(par.transfer_io)) {
+    const auto &io = par.transfer_io;
+    const int out_size = par.transfer_columns ? this->d_size_ : this->x_size_;
+    const int total_size = out_size * n_vec;
+    const T *output_weights = cwo_->getWeightOutputData();
+    const chop_t *wo_chopper_data = cwo_->getWeightOutputInChopperData();
+    const T out_scale = alpha * io.out_scale;
+    const T in_pos = io.isPerfect()
+                         ? (T)1.0
+                         : applyTransferInputScalar<T>(
+                               (T)1.0, io.inp_res, io.inp_bound, io.inp_asymmetry);
+    const T in_neg = io.isPerfect()
+                         ? (T)-1.0
+                         : applyTransferInputScalar<T>(
+                               (T)-1.0, io.inp_res, io.inp_bound, io.inp_asymmetry);
+
+    const int nthreads = this->context_->getNThreads(total_size);
+    const int nblocks = this->context_->getNStrideBlocks(total_size, nthreads);
+    const bool need_rng =
+        !io.isPerfect() && ((io.out_noise > (T)0.0) || (io.out_sto_round && io.out_res > (T)0.0));
+    curandState *states =
+        need_rng ? this->context_->getRandomStates(MIN(nblocks * nthreads, total_size)) : nullptr;
+    cudaStream_t s = this->context_->getStream();
+
+    if (io.isPerfect()) {
+      if (par.transfer_columns) {
+        kernelDirectDiagRead<T, true, true><<<nblocks, nthreads, 0, s>>>(
+            out_vec, output_weights, wo_chopper_data, out_size, n_vec, in_pos, in_neg, (T)0.0,
+            (T)0.0, (T)0.0, false, out_scale, (T)0.0, nullptr);
+      } else {
+        kernelDirectDiagRead<T, false, true><<<nblocks, nthreads, 0, s>>>(
+            out_vec, output_weights, wo_chopper_data, out_size, n_vec, in_pos, in_neg, (T)0.0,
+            (T)0.0, (T)0.0, false, out_scale, (T)0.0, nullptr);
+      }
+    } else {
+      if (par.transfer_columns) {
+        kernelDirectDiagRead<T, true, false><<<nblocks, nthreads, 0, s>>>(
+            out_vec, output_weights, wo_chopper_data, out_size, n_vec, in_pos, in_neg, io.out_noise,
+            io.out_bound, io.out_res, io.out_sto_round, out_scale, io.out_asymmetry, states);
+      } else {
+        kernelDirectDiagRead<T, false, false><<<nblocks, nthreads, 0, s>>>(
+            out_vec, output_weights, wo_chopper_data, out_size, n_vec, in_pos, in_neg, io.out_noise,
+            io.out_bound, io.out_res, io.out_sto_round, out_scale, io.out_asymmetry, states);
+      }
+    }
+    return;
+  }
 
   if (in_size_flexible) {
     // in case no input dependence, we can read out in one go
@@ -380,23 +526,20 @@ __global__ void kernelChoppedTransfer(
   // CAUTION: n_vec might have mulitple wraps around in_size, we need
   // to thus make sure that the same threads are working on the same
   // repeat.
-  int n_repeats = (n_vec + in_size - 1) / in_size;
+  const int start_offset = (start_read_idx % in_size) * out_size;
 
   // if less than one wrap, all other elements are not part of the transfer
   const int n_elements = MIN(w_size, t_size);
 
   RPU_CUDA_1D_KERNEL_LOOP(idx, n_elements) {
 
-    int buffer_idx = (idx + start_read_idx * out_size) % w_size;
+    int buffer_idx = (int)idx + start_offset;
+    if (buffer_idx >= w_size) {
+      buffer_idx -= w_size;
+    }
     T omega = no_buffer ? (T)0.0 : W_buffer[buffer_idx];
 
-    for (int i_rep = 0; i_rep < n_repeats; i_rep++) {
-
-      int inp_idx = idx + i_rep * w_size;
-
-      if (inp_idx >= t_size) {
-        break;
-      }
+    for (int inp_idx = (int)idx; inp_idx < t_size; inp_idx += w_size) {
 
       chop_t out_chop = out_chopper[inp_idx];
       T x = transfer_in[inp_idx];
@@ -405,7 +548,7 @@ __global__ void kernelChoppedTransfer(
       omega += x * lr_scale;
 
       // writing
-      T n_steps = 0;
+      T n_steps = (T)0.0;
       if (fabs(omega) >= (T)1.0) {
         n_steps = MIN(MAX(trunc(omega), -max_steps), max_steps);
 

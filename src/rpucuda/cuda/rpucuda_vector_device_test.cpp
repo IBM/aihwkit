@@ -258,7 +258,7 @@ typedef ::testing::Types<
     TransferRPUDeviceMetaParameter<num_t>>
     MetaPar;
 
-TYPED_TEST_CASE(RPUDeviceTestFixture, MetaPar);
+TYPED_TEST_SUITE(RPUDeviceTestFixture, MetaPar);
 
 TYPED_TEST(RPUDeviceTestFixture, ConstantStepDeviceUpdateGamma) {
   // -1 might tune into 64direct. This will

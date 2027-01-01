@@ -30,6 +30,36 @@ template <typename T, int global_params_count_> struct UpdateFunctorPiecewiseSte
     last_section = MAX((int)((float)n_sections + 0.5f) - 1, 0);
   }
 
+  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *global_pars) const {
+    return !(global_pars[global_params_count_ - 1] > (T)0.0);
+  }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &,
+      const T *global_pars,
+      T noise_std_dw,
+      T stoch_z) const {
+    const T *piecewise_vec =
+        (negative > 0) ? global_pars : global_pars + (size_t)global_params_count_ / 2;
+    const T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
+    const T wmin = (T)par_4.x;
+    const T wmax = (T)par_4.z;
+    T w_scaled = MAX((w - wmin) * sections_per_weight, (T)0.0);
+    int w_index = MIN((int)w_scaled, last_section);
+    T t = MIN(w_scaled - (T)w_index, (T)1.0);
+    T dw = scale * (((T)1.0 - t) * piecewise_vec[w_index] + t * piecewise_vec[w_index + 1]);
+    if (has_noise) {
+      w += dw * ((T)1.0 + noise_std_dw * stoch_z);
+    } else {
+      w += dw;
+    }
+    w = clampBound(w, wmin, wmax);
+  }
+
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
       uint32_t n,
@@ -40,7 +70,7 @@ template <typename T, int global_params_count_> struct UpdateFunctorPiecewiseSte
       const T *global_pars,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     UNUSED(par_2);
 

@@ -56,7 +56,7 @@ public:
 
 typedef ::testing::Types<num_t> num_types;
 
-TYPED_TEST_CASE(UMHTestFixture, num_types);
+TYPED_TEST_SUITE(UMHTestFixture, num_types);
 
 TYPED_TEST(UMHTestFixture, TranslateBatchOrder64UBLM) {
   int result =
@@ -199,6 +199,90 @@ template <typename T> void testComputeScaleAndK(bool update_bl_management) {
 TYPED_TEST(UMHTestFixture, computeScaleAndK) { testComputeScaleAndK<TypeParam>(true); }
 
 TYPED_TEST(UMHTestFixture, computeScale) { testComputeScaleAndK<TypeParam>(false); }
+
+TYPED_TEST(UMHTestFixture, PrecomputedSprobAllModes) {
+  using T = TypeParam;
+  CudaContext context_container{-1, false};
+  CudaContextPtr c = &context_container;
+
+  const int x_size = 24;
+  const int d_size = 18;
+  const int max_batch = 8500; // exceeds RPU_UMH_SINGLE_BLOCK_MAX_BATCH (8192)
+  const int BL = 25;
+  const T dw_min = 0.002;
+  const T lr = 0.015;
+
+  std::default_random_engine generator{9876};
+  std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+
+  std::vector<T> x(x_size * max_batch);
+  std::vector<T> d(d_size * max_batch);
+  for (int b = 0; b < max_batch; b++) {
+    float xs = (b % 13 == 0) ? 0.0f : (0.5f + fabsf(udist(generator)));
+    float ds = (b % 17 == 0) ? 0.0f : (3.0f * fabsf(udist(generator)));
+    for (int i = 0; i < x_size; i++) {
+      x[i + b * x_size] = (T)(xs * udist(generator));
+    }
+    for (int i = 0; i < d_size; i++) {
+      d[i + b * d_size] = (T)(ds * udist(generator));
+    }
+  }
+
+  CudaArray<T> cu_x(c, x);
+  CudaArray<T> cu_d(c, d);
+  c->synchronize();
+
+  UpdateManagementHelper<T> umh(c, x_size, d_size);
+
+  struct Mode {
+    bool um;
+    bool ublm;
+    T x_sp_in;
+    T d_sp_in;
+  };
+  const std::vector<Mode> modes = {
+      {true, true, (T)-1.0, (T)-1.0},
+      {true, false, (T)0.35, (T)0.65},
+      {true, false, (T)-1.0, (T)-1.0},
+      {false, true, (T)-1.0, (T)-1.0},
+  };
+
+  for (const auto &mode : modes) {
+    for (int m_batch : {37, 8500, 1}) {
+      umh.computeKandScaleValues(
+          cu_x.getData(), cu_d.getData(), dw_min, lr, mode.um, mode.ublm, m_batch, false, false, BL,
+          (T)1.0, (T)1.0, mode.x_sp_in, mode.d_sp_in);
+      c->synchronize();
+
+      std::vector<T> scale_val(max_batch), x_sprob(max_batch), d_sprob(max_batch);
+      std::vector<int> K_val(max_batch);
+      umh.getScaleValues(scale_val.data());
+      umh.getXSprobValues(x_sprob.data());
+      umh.getDSprobValues(d_sprob.data());
+      if (mode.ublm) {
+        umh.getKValues(K_val.data());
+      }
+      c->synchronize();
+
+      const T lr_div_dwmin = lr / dw_min;
+      const T default_sp = (T)sqrtf((float)(lr_div_dwmin / (T)BL));
+      for (int b = 0; b < m_batch; b++) {
+        T scale = scale_val[b];
+        int K = mode.ublm ? K_val[b] : BL;
+        T x_sp = mode.ublm ? (T)sqrtf((float)(lr_div_dwmin / (T)K))
+                           : (mode.x_sp_in >= (T)0.0 ? mode.x_sp_in : default_sp);
+        T d_sp = mode.ublm ? (T)sqrtf((float)(lr_div_dwmin / (T)K))
+                           : (mode.d_sp_in >= (T)0.0 ? mode.d_sp_in : default_sp);
+        T expected_x = mode.um ? (x_sp / scale) : x_sp;
+        T expected_d = mode.um ? (d_sp * scale) : d_sp;
+        ASSERT_NEAR(expected_x, x_sprob[b], 1e-4 * MAX((float)expected_x, 1.0f))
+            << "um=" << mode.um << " ublm=" << mode.ublm << " m_batch=" << m_batch << " b=" << b;
+        ASSERT_NEAR(expected_d, d_sprob[b], 1e-4 * MAX((float)expected_d, 1.0f))
+            << "um=" << mode.um << " ublm=" << mode.ublm << " m_batch=" << m_batch << " b=" << b;
+      }
+    }
+  }
+}
 
 } // namespace
 

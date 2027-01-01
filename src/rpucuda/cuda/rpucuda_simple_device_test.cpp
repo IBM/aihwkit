@@ -228,7 +228,7 @@ public:
 // types
 typedef ::testing::Types<ConstantStepRPUDeviceMetaParameter<num_t>> MetaPar;
 
-TYPED_TEST_CASE(RPUDeviceTestFixture, MetaPar);
+TYPED_TEST_SUITE(RPUDeviceTestFixture, MetaPar);
 
 TYPED_TEST(RPUDeviceTestFixture, SimpleDeviceUpdate) { this->runLayerTest(); }
 

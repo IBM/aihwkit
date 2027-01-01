@@ -134,7 +134,7 @@ public:
 };
 
 // define the tests
-INSTANTIATE_TEST_CASE_P(RowColumn, RPUDeviceCudaTestFixture, ::testing::Values(true, false));
+INSTANTIATE_TEST_SUITE_P(RowColumn, RPUDeviceCudaTestFixture, ::testing::Values(true, false));
 
 TEST_P(RPUDeviceCudaTestFixture, createDevice) {
 

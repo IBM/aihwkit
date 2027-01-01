@@ -103,15 +103,22 @@ if(PYTHON_EXECUTABLE AND NOT Python3_EXECUTABLE)
       RESULT_VARIABLE RPU_PYTHON_RESULT
       OUTPUT_VARIABLE RPU_PYTHON_PATH
       OUTPUT_STRIP_TRAILING_WHITESPACE)
+  execute_process(COMMAND "${PYTHON_EXECUTABLE}" -c "import sysconfig; print(sysconfig.get_path('include'))"
+      OUTPUT_VARIABLE RPU_PYTHON_INCLUDE_DIR
+      OUTPUT_STRIP_TRAILING_WHITESPACE)
   if(NOT RPU_PYTHON_RESULT EQUAL 0)
     message(FATAL_ERROR "Could not run the given PYTHON_EXECUTABLE: ${PYTHON_EXECUTABLE}")
   endif()
   set(Python3_EXECUTABLE "${RPU_PYTHON_PATH}")
+  # Otherwise, the headers of another version might be left from an earlier run.
+  if(NOT Python3_INCLUDE_DIR AND EXISTS "${RPU_PYTHON_INCLUDE_DIR}/Python.h")
+    set(Python3_INCLUDE_DIR "${RPU_PYTHON_INCLUDE_DIR}")
+  endif()
   if(NOT Python_EXECUTABLE)
     set(Python_EXECUTABLE "${RPU_PYTHON_PATH}")
   endif()
 endif()
-find_package(Python3 COMPONENTS Interpreter Development.Module)
+find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
 include_directories(${Python3_INCLUDE_DIRS})  # order matters (before pybind)
 
 set(ignoreMe "${Python3_EXECUTABLE}${Python3_FIND_REGISTRY}${Python3_INCLUDE_DIR}${Python3_NumPy_INCLUDE_DIRS}${Python3_ROOT_DIR}${Python_INCLUDE_DIR}${Python_NumPy_INCLUDE_DIRS}")

@@ -264,7 +264,7 @@ typedef ::testing::Types<
 
     MetaPar;
 
-TYPED_TEST_CASE(RPUDeviceTestFixture, MetaPar);
+TYPED_TEST_SUITE(RPUDeviceTestFixture, MetaPar);
 
 TYPED_TEST(RPUDeviceTestFixture, DeviceUpdate0) { this->runLayerTest(0); }
 TYPED_TEST(RPUDeviceTestFixture, DeviceUpdate1) { this->runLayerTest(1); }
@@ -294,6 +294,314 @@ TYPED_TEST(RPUDeviceTestFixture, DeviceUpdateBatch) {
         return;
       }
     }
+  }
+}
+
+// Small and skinny shapes trigger adaptive nthreads (32/64/128) in BatchShared /
+// BatchSharedWeightOutput kernels and odd shared-memory alignment strides.
+TYPED_TEST(RPUDeviceTestFixture, SmallAndSkinnyShapesBatch) {
+  const int max_different =
+      std::is_same<TypeParam, HiddenStepRPUDeviceMetaParameter<num_t>>::value ? 2 : 0;
+  struct Shape {
+    int x_size;
+    int d_size;
+    int m_batch;
+  };
+  const std::vector<Shape> shapes = {
+      {26, 16, 37},  // LeNet5 Conv1
+      {10, 129, 19}, // non-multiple of 32
+      {37, 11, 25},  // skinny transposed
+  };
+  for (const auto &sh : shapes) {
+    Array_2D_Free(this->refweights);
+    this->x_size = sh.x_size;
+    this->d_size = sh.d_size;
+    this->refweights = Array_2D_Get<num_t>(this->d_size, this->x_size);
+    for (int kernelidx = 0; kernelidx < RPU_TEST_N_KERNELS; kernelidx++) {
+      this->runLayerTest(kernelidx, sh.m_batch, max_different);
+      if (this->HasFatalFailure()) {
+        return;
+      }
+    }
+  }
+}
+
+// Multi-word bitlines (BL > 31, nK32 > 1) exercise the multi-word count load path.
+TYPED_TEST(RPUDeviceTestFixture, LargeBLMultiWord) {
+  const int max_different =
+      std::is_same<TypeParam, HiddenStepRPUDeviceMetaParameter<num_t>>::value ? 2 : 0;
+  Array_2D_Free(this->refweights);
+  this->x_size = 16;
+  this->d_size = 26;
+  this->K = 67; // nK32 == 3
+  this->refweights = Array_2D_Get<num_t>(this->d_size, this->x_size);
+  for (int kernelidx = 0; kernelidx < 10; kernelidx++) {
+    this->runLayerTest(kernelidx, 13, max_different);
+    if (this->HasFatalFailure()) {
+      return;
+    }
+  }
+}
+
+// Weights that receive 0 pulses must remain bit-exact unchanged (including out-of-bounds initial
+// values and devices with enterWeight/getApparentWeight reference transformations).
+TYPED_TEST(RPUDeviceTestFixture, ZeroPulsesBitExactAndOutOfBounds) {
+  const int x_size = 16;
+  const int d_size = 26;
+  const int m_batch = 19;
+  const int K = 10;
+  const int nK32 = (K + 32) / 32;
+
+  std::default_random_engine generator{4242};
+  std::uniform_real_distribution<float> wdist(-1.25f, 1.25f);
+  std::uniform_real_distribution<float> xdist(-2.0f, 2.0f);
+
+  std::vector<num_t> init_w(x_size * d_size);
+  for (auto &v : init_w) {
+    v = (num_t)wdist(generator);
+  }
+  std::vector<num_t> x_vec(x_size * m_batch), d_vec(d_size * m_batch);
+  for (int b = 0; b < m_batch; b++) {
+    for (int j = 0; j < x_size; j++) {
+      x_vec[b * x_size + j] = (j % 2 == 0) ? (num_t)0.0 : (num_t)xdist(generator);
+    }
+    for (int i = 0; i < d_size; i++) {
+      d_vec[b * d_size + i] = (i % 2 == 0) ? (num_t)0.0 : (num_t)xdist(generator);
+    }
+  }
+
+  for (int kernelidx = 0; kernelidx < RPU_TEST_N_KERNELS; kernelidx++) {
+    PulsedMetaParameter<num_t> p;
+    TypeParam dp;
+    dp.dw_min = 0.005;
+    dp.dw_min_std = 0.0;
+    dp.w_max = 1.0;
+    dp.w_min = -1.0;
+    dp.w_max_dtod = 0.1;
+    dp.w_min_dtod = 0.1;
+    specific_settings(dp);
+
+    p.up.desired_BL = K;
+    p.up.update_management = true;
+    p.up.update_bl_management = false;
+    p.up.pulse_type = PulseType::StochasticCompressed;
+    p.up._debug_kernel_index = kernelidx;
+
+    RPUPulsed<num_t> layer(x_size, d_size);
+    layer.populateParameter(&p, &dp);
+    layer.setLearningRate(0.02);
+    layer.setWeights(init_w.data());
+
+    RPUCudaPulsed<num_t> culayer(this->context, layer);
+    this->context->synchronizeDevice();
+
+    // Capture weights after onSetWeights/populateFrom, right before update
+    std::vector<num_t> before_w(x_size * d_size);
+    culayer.getWeights(before_w.data());
+
+    CudaArray<num_t> dev_x(this->context, x_vec);
+    CudaArray<num_t> dev_d(this->context, d_vec);
+    this->context->synchronizeDevice();
+
+    culayer.update(dev_x.getData(), dev_d.getData(), false, m_batch);
+    this->context->synchronizeDevice();
+
+    std::vector<uint32_t> x_counts32(x_size * nK32 * m_batch);
+    std::vector<uint32_t> d_counts32(d_size * nK32 * m_batch);
+    culayer.getCountsDebug(x_counts32.data(), d_counts32.data());
+    this->context->synchronizeDevice();
+
+    for (int b = 0; b < m_batch; b++) {
+      layer.updateVectorWithCounts(
+          x_vec.data() + b * x_size, d_vec.data() + b * d_size, 1, 1,
+          x_counts32.data() + b * x_size * nK32, d_counts32.data() + b * d_size * nK32);
+    }
+
+    std::vector<num_t> cpu_w(x_size * d_size), gpu_w(x_size * d_size);
+    layer.getWeights(cpu_w.data());
+    culayer.getWeights(gpu_w.data());
+    this->context->synchronizeDevice();
+
+    const int max_different =
+        std::is_same<TypeParam, HiddenStepRPUDeviceMetaParameter<num_t>>::value ? 2 : 0;
+    int n_different = 0;
+    for (int i = 0; i < d_size; i++) {
+      for (int j = 0; j < x_size; j++) {
+        int idx = i * x_size + j;
+        if (i % 2 == 0 || j % 2 == 0) {
+          ASSERT_EQ(gpu_w[idx], before_w[idx])
+              << "Un-pulsed weight modified at (" << i << "," << j << ") kernel " << kernelidx;
+        } else if (max_different == 0) {
+          ASSERT_NEAR(cpu_w[idx], gpu_w[idx], 5e-5)
+              << "Pulsed weight mismatch at (" << i << "," << j << ") kernel " << kernelidx;
+        } else if (fabsf((float)(cpu_w[idx] - gpu_w[idx])) > 5e-5f) {
+          n_different++;
+        }
+      }
+    }
+    ASSERT_LE(n_different, max_different) << "kernel " << kernelidx;
+  }
+}
+
+// Statistical validation of PulseRng + lockstep fastNormalPair (mean, std, normal tail CDF)
+// and write_noise_std > 0 with dw_min_std == 0 in BO64 mode.
+TEST(RPUDeviceNoiseTest, PulseNoiseDistributionAndWriteNoise) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+
+  const int x_size = 64;
+  const int d_size = 1024;
+  const int N = x_size * d_size;
+
+  auto check_pulse_noise = [&](auto dp, num_t dw_min, num_t dw_min_std) {
+    dp.dw_min = dw_min;
+    dp.dw_min_std = dw_min_std;
+    dp.dw_min_dtod = 0.0;
+    dp.up_down = 0.0;
+    dp.up_down_dtod = 0.0;
+    dp.w_max = 1000.0;
+    dp.w_min = -1000.0;
+    dp.w_max_dtod = 0.0;
+    dp.w_min_dtod = 0.0;
+
+    PulsedMetaParameter<num_t> p;
+    p.up.pulse_type = PulseType::StochasticCompressed;
+    p.up.update_management = false;
+    p.up.update_bl_management = false;
+    p.up.fixed_BL = true;
+    p.up.desired_BL = 1;
+
+    RPUPulsed<num_t> layer(x_size, d_size);
+    layer.populateParameter(&p, &dp);
+    std::vector<num_t> zeros(N, (num_t)0.0);
+    layer.setWeights(zeros.data());
+    layer.setLearningRate(dw_min);
+
+    RPUCudaPulsed<num_t> culayer(context, layer);
+    culayer.setLearningRate(dw_min);
+
+    // m_batch = 8 with saturated +/-2 ensures 8 deterministic pulses per weight
+    const int m_batch = 8;
+    CudaArray<num_t> dev_x(context, x_size * m_batch);
+    CudaArray<num_t> dev_d(context, d_size * m_batch);
+    dev_x.setConst((num_t)2.0);
+    dev_d.setConst((num_t)-2.0);
+    context->synchronize();
+
+    culayer.update(dev_x.getData(), dev_d.getData(), false, m_batch);
+    context->synchronize();
+
+    std::vector<num_t> w(N);
+    culayer.getWeights(w.data());
+
+    const double expected_mean = (double)m_batch * (double)dw_min;
+    const double expected_std = std::sqrt((double)m_batch) * (double)dw_min * (double)dw_min_std;
+
+    double sum = 0.0;
+    for (int i = 0; i < N; i++) {
+      ASSERT_TRUE(std::isfinite((double)w[i]));
+      sum += (double)w[i];
+    }
+    double mean = sum / N;
+    double var = 0.0;
+    int tail1 = 0, tail2 = 0, tail3 = 0;
+    for (int i = 0; i < N; i++) {
+      double z = ((double)w[i] - expected_mean) / expected_std;
+      var += ((double)w[i] - mean) * ((double)w[i] - mean);
+      if (std::fabs(z) > 1.0)
+        tail1++;
+      if (std::fabs(z) > 2.0)
+        tail2++;
+      if (std::fabs(z) > 3.0)
+        tail3++;
+    }
+    double std_emp = std::sqrt(var / (N - 1));
+
+    EXPECT_NEAR(mean, expected_mean, 6.0 * expected_std / std::sqrt((double)N));
+    EXPECT_NEAR(std_emp, expected_std, 0.05 * expected_std);
+
+    // Compare empirical two-sided tails against exact normal erfc(t / sqrt(2))
+    auto check_tail = [&](int count, double t) {
+      double p_exact = std::erfc(t / std::sqrt(2.0));
+      double p_emp = (double)count / N;
+      double se = std::sqrt(p_exact * (1.0 - p_exact) / N);
+      EXPECT_NEAR(p_emp, p_exact, std::max(6.0 * se, 0.002)) << "t=" << t;
+    };
+    check_tail(tail1, 1.0);
+    check_tail(tail2, 2.0);
+    check_tail(tail3, 3.0);
+  };
+
+  // Standard SoftBoundsReference (uses applyOne<true> + enterWeight/getApparentWeight)
+  {
+    SoftBoundsReferenceRPUDeviceMetaParameter<num_t> dp;
+    dp.reference_mean = 0.0;
+    dp.reference_std = 0.0;
+    dp.subtract_symmetry_point = false;
+    check_pulse_noise(dp, (num_t)0.01, (num_t)0.3);
+  }
+  // ConstantStepLargeNoise (dw_min_std > 0.33 triggers LargeNoise functor)
+  {
+    ConstantStepRPUDeviceMetaParameter<num_t> dp;
+    check_pulse_noise(dp, (num_t)0.01, (num_t)0.5);
+  }
+
+  // Verify write_noise_std > 0 with dw_min_std == 0 still generates noise (has_noise stays true)
+  {
+    LinearStepRPUDeviceMetaParameter<num_t> dp;
+    dp.dw_min = 0.01;
+    dp.dw_min_std = 0.0;
+    dp.dw_min_dtod = 0.0;
+    dp.write_noise_std = 5.0; // scaled write noise = 5.0 * 0.01 = 0.05
+    dp.slope_up = 0.0;
+    dp.slope_down = 0.0;
+    dp.slope_up_dtod = 0.0;
+    dp.slope_down_dtod = 0.0;
+    dp.w_max = 10.0;
+    dp.w_min = -10.0;
+    dp.w_max_dtod = 0.0;
+    dp.w_min_dtod = 0.0;
+
+    PulsedMetaParameter<num_t> p;
+    p.up.pulse_type = PulseType::StochasticCompressed;
+    p.up.update_management = false;
+    p.up.update_bl_management = false;
+    p.up.fixed_BL = true;
+    p.up.desired_BL = 2;
+
+    RPUPulsed<num_t> layer(x_size, d_size);
+    layer.populateParameter(&p, &dp);
+    std::vector<num_t> zeros(N, (num_t)0.0);
+    layer.setWeights(zeros.data());
+    layer.setLearningRate(0.02);
+
+    RPUCudaPulsed<num_t> culayer(context, layer);
+    culayer.setLearningRate(0.02);
+
+    const int m_batch = 4;
+    CudaArray<num_t> dev_x(context, x_size * m_batch);
+    CudaArray<num_t> dev_d(context, d_size * m_batch);
+    dev_x.setConst((num_t)2.0);
+    dev_d.setConst((num_t)-2.0);
+    context->synchronize();
+
+    culayer.update(dev_x.getData(), dev_d.getData(), false, m_batch);
+    context->synchronize();
+
+    std::vector<num_t> w(N);
+    culayer.getWeights(w.data());
+
+    double mean = 0.0;
+    for (int i = 0; i < N; i++) {
+      mean += (double)w[i];
+    }
+    mean /= N;
+    double var = 0.0;
+    for (int i = 0; i < N; i++) {
+      var += ((double)w[i] - mean) * ((double)w[i] - mean);
+    }
+    double std_emp = std::sqrt(var / (N - 1));
+    EXPECT_NEAR(std_emp, 0.05, 0.005);
   }
 }
 

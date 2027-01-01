@@ -29,7 +29,9 @@ public:
       const bool d_trans,
       const int Kmax,
       const T um_reg_scale,
-      const T um_grad_scale);
+      const T um_grad_scale,
+      const T x_scaleprob = (T)-1.0,
+      const T d_scaleprob = (T)-1.0);
 
   void computeKcBlock(int m_batch);
   void computeKc(int m_batch);
@@ -60,10 +62,14 @@ public:
   inline kagg_t *getKcBlockAggregateData() const { return dev_Kc_block_aggregate_->getData(); };
   kagg_t getKnValue(bool ublm, int m_batch, int K) const;
   inline T *getScaleValueData() const { return dev_scale_values_->getData(); };
+  inline T *getXSprobData() const { return dev_x_sprob_values_->getData(); };
+  inline T *getDSprobData() const { return dev_d_sprob_values_->getData(); };
 
   // for debug
   inline const CudaArray<int> &getKValues() const { return *dev_K_values_; };
   inline void getScaleValues(T *dest) const { dev_scale_values_->copyTo(dest); };
+  inline void getXSprobValues(T *dest) const { dev_x_sprob_values_->copyTo(dest); };
+  inline void getDSprobValues(T *dest) const { dev_d_sprob_values_->copyTo(dest); };
   inline void getKValues(int *dest) const { dev_K_values_->copyTo(dest); };
   inline void getXMaxValues(T *dest) const { x_maximizer_->copyMaxValuesToHost(dest); };
   inline void getDMaxValues(T *dest) const { d_maximizer_->copyMaxValuesToHost(dest); };
@@ -92,6 +98,8 @@ private:
 
   std::unique_ptr<CudaArray<int>> dev_K_values_ = nullptr;
   std::unique_ptr<CudaArray<T>> dev_scale_values_ = nullptr;
+  std::unique_ptr<CudaArray<T>> dev_x_sprob_values_ = nullptr;
+  std::unique_ptr<CudaArray<T>> dev_d_sprob_values_ = nullptr;
   std::unique_ptr<CudaArray<kagg_t>> dev_Kc_values_ = nullptr;
   std::unique_ptr<CudaArray<char>> dev_Kc_temp_storage_ = nullptr;
   std::unique_ptr<CudaArray<kagg_t>> dev_Kc_block_ = nullptr;

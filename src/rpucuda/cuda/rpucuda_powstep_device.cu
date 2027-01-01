@@ -21,6 +21,34 @@ template <typename T> struct UpdateFunctorPowStep {
     inv_range = (range != (T)0.0) ? (T)1.0 / range : (T)0.0;
   }
 
+  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *write_noise_std) const {
+    return !(*write_noise_std > (T)0.0) && (inv_range != (T)0.0);
+  }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &gamma_down_up,
+      const T *,
+      T noise_std_dw,
+      T stoch_z) const {
+    T wmin = (T)par_4.x;
+    T wmax = (T)par_4.z;
+    T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
+    T gamma = (negative > 0) ? ((T)gamma_down_up.y) : ((T)gamma_down_up.x);
+    T bound = (negative > 0) ? wmax : wmin;
+    T inv_signed_range = (negative > 0) ? inv_range : -inv_range;
+    T dw = scale * (T)__powf((bound - w) * inv_signed_range, gamma);
+    if (has_noise) {
+      w += dw * ((T)1.0 + noise_std_dw * stoch_z);
+    } else {
+      w += dw;
+    }
+    w = clampBound(w, wmin, wmax);
+  }
+
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
       uint32_t n,
@@ -31,7 +59,7 @@ template <typename T> struct UpdateFunctorPowStep {
       const T *write_noise_std,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     UNUSED(global_params_count); // fixed
 

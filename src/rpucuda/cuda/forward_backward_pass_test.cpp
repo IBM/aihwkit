@@ -259,7 +259,7 @@ public:
 };
 
 typedef ::testing::Types<num_t, float> Tios;
-TYPED_TEST_CASE(FBTestFixtureNoNoise, Tios);
+TYPED_TEST_SUITE(FBTestFixtureNoNoise, Tios);
 
 TYPED_TEST(FBTestFixtureNoNoise, IRDrop) {
 

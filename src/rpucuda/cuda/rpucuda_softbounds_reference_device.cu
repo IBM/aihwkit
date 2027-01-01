@@ -24,6 +24,39 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
     slope_up = (wmax > (T)0.0) ? -(T)par_4.w / wmax : (T)0.0;
   }
 
+  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *write_noise_std) const {
+    return !(*write_noise_std > (T)0.0);
+  }
+
+  __device__ __forceinline__ void
+  enterWeight(T &w, const param4_t &, const param2_t &reference_2, const T &) const {
+    w += (T)reference_2.x;
+  }
+
+  __device__ __forceinline__ T
+  getApparentWeight(T w, const param2_t &reference_2, const T &) const {
+    return w - (T)reference_2.x;
+  }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &,
+      const T *,
+      T noise_std_dw,
+      T stoch_z) const {
+    T lin_dw = (negative == 0) ? -(T)par_4.y : (T)par_4.w;
+    T lin_a = (negative == 0) ? slope_down : slope_up;
+    if (has_noise) {
+      w += (lin_a * w + lin_dw) * ((T)1.0 + noise_std_dw * stoch_z);
+    } else {
+      w += lin_a * w + lin_dw;
+    }
+    w = clampBound(w, (T)par_4.x, (T)par_4.z);
+  }
+
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
       uint32_t n,
@@ -34,7 +67,7 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
       const T *write_noise_std,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     UNUSED(global_params_count); // fixed
 
@@ -94,6 +127,39 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceAdd {
     slope_up = (wmax > (T)0.0) ? -(T)par_4.w / wmax : (T)0.0;
   }
 
+  __device__ __forceinline__ bool canUseFastOne(const param4_t &, const T *write_noise_std) const {
+    return !(*write_noise_std > (T)0.0);
+  }
+
+  __device__ __forceinline__ void
+  enterWeight(T &w, const param4_t &, const param2_t &reference_2, const T &) const {
+    w += (T)reference_2.x;
+  }
+
+  __device__ __forceinline__ T
+  getApparentWeight(T w, const param2_t &reference_2, const T &) const {
+    return w - (T)reference_2.x;
+  }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &,
+      const T *,
+      T noise_std_dw,
+      T stoch_z) const {
+    T lin_dw = (negative == 0) ? -(T)par_4.y : (T)par_4.w;
+    T lin_a = (negative == 0) ? slope_down : slope_up;
+    if (has_noise) {
+      w += lin_a * w + lin_dw * ((T)1.0 + noise_std_dw * stoch_z);
+    } else {
+      w += lin_a * w + lin_dw;
+    }
+    w = clampBound(w, (T)par_4.x, (T)par_4.z);
+  }
+
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
       uint32_t n,
@@ -104,7 +170,7 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceAdd {
       const T *write_noise_std,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     UNUSED(global_params_count); // fixed
 

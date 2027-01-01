@@ -358,8 +358,8 @@ public:
 // types
 typedef ::testing::Types<num_t> Tios;
 
-TYPED_TEST_CASE(RPUCudaPulsedTestFixtureNoNoise, Tios);
-TYPED_TEST_CASE(RPUCudaPulsedTestFixture, Tios);
+TYPED_TEST_SUITE(RPUCudaPulsedTestFixtureNoNoise, Tios);
+TYPED_TEST_SUITE(RPUCudaPulsedTestFixture, Tios);
 
 TYPED_TEST(RPUCudaPulsedTestFixture, ForwardVector) {
   using T = typename TestFixture::T;

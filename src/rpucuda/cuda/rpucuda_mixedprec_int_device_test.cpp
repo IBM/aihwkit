@@ -148,7 +148,7 @@ public:
 };
 
 // define the tests
-INSTANTIATE_TEST_CASE_P(Binsize, MixedPrecIntRPUDeviceCudaTestFixture, ::testing::Values(3, 10));
+INSTANTIATE_TEST_SUITE_P(Binsize, MixedPrecIntRPUDeviceCudaTestFixture, ::testing::Values(3, 10));
 
 TEST_F(MixedPrecIntRPUDeviceCudaTestFixtureSmall, createDevice) {
   RealWorldRNG<num_t> rw_rng;
