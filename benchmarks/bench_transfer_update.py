@@ -83,6 +83,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-sizes", nargs="+", type=int, default=[32, 512])
     parser.add_argument("--transfer-every", type=float, help="override, in number of vectors")
     parser.add_argument("--in-chop-prob", type=float, help="override of the preset value")
+    parser.add_argument("--dw-min-std", type=float, help="override the pulse noise of all devices")
+    parser.add_argument("--write-noise-std", type=float, help="override it for all devices")
     parser.add_argument("--repeats", type=int, default=50, help="timed iterations per phase")
     parser.add_argument("--warmup", type=int, default=10, help="minimal number of warm-up updates")
     parser.add_argument("--profile-repeats", type=int, default=5, help="0 disables the profiler")
@@ -100,7 +102,7 @@ def parse_args() -> argparse.Namespace:
 # ---------------------------------------------------------------------------------------
 
 
-def get_environment(device: torch.device, label: str) -> Dict[str, Any]:
+def get_environment(device: torch.device, args: argparse.Namespace) -> Dict[str, Any]:
     """Collect what is needed to compare two result files."""
     try:
         commit = subprocess.run(
@@ -113,7 +115,8 @@ def get_environment(device: torch.device, label: str) -> Dict[str, Any]:
     except (OSError, subprocess.CalledProcessError):
         commit = "unknown"
     return {
-        "label": label,
+        "label": args.label,
+        "arguments": vars(args),
         "commit": commit,
         "aihwkit": aihwkit.__version__,
         "torch": torch.__version__,
@@ -130,6 +133,12 @@ def create_rpu_config(name: str, args: argparse.Namespace) -> Any:
         rpu_config.device.transfer_every = args.transfer_every
     if name in STAGED and args.in_chop_prob is not None:
         rpu_config.device.in_chop_prob = args.in_chop_prob
+    devices = [rpu_config.device] if name == "single" else rpu_config.device.unit_cell_devices
+    for device in devices:
+        if args.dw_min_std is not None:
+            device.dw_min_std = args.dw_min_std
+        if args.write_noise_std is not None:
+            device.write_noise_std = args.write_noise_std
     return rpu_config
 
 
@@ -404,7 +413,7 @@ def main() -> None:
     if device.type == "cuda" and not (torch.cuda.is_available() and aihwkit_has_cuda()):
         raise SystemExit("Needs a GPU and an aihwkit build with CUDA (see --device cpu).")
 
-    environment = get_environment(device, args.label)
+    environment = get_environment(device, args)
     print(json.dumps(environment, indent=2))
     results = []
     with tempfile.TemporaryDirectory() as tmp_dir:

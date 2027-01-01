@@ -26,3 +26,6 @@ The AGAD / Chopped-TTv2 update is also split into the stages `fast` (update of A
 `kernelChoppedTransfer`) and `write` (update of C).
 
 `--device cpu` only checks that the script runs. `--nvtx` marks the phases for `nsys`.
+
+`--dw-min-std 0` and `--write-noise-std 0` switch off the pulse noise / write noise of the
+devices, which shows how much of the update is spent on random numbers.
