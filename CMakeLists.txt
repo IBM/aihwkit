@@ -234,6 +234,11 @@ if(BUILD_TEST)
   enable_testing()
   add_custom_target(cpp_tests) # builds all tests, but not the python module
 
+  # The CUDA libraries that were installed with torch might have another version
+  # than the CUDA toolkit. Load all from torch (as in python), as mixing them
+  # fails. Without such libraries in torch's environment, nothing is changed.
+  file(GLOB CMAKE_BUILD_RPATH "${TORCH_LIB_DIR}/../../nvidia/*/lib")
+
   foreach(test_src ${RPU_CPU_TEST_SRCS} ${RPU_GPU_TEST_SRCS})
     get_filename_component(test_name ${test_src} NAME_WE)
     add_executable(${test_name} EXCLUDE_FROM_ALL ${test_src})
@@ -255,10 +260,12 @@ if(BUILD_TEST)
       # Torch can only allocate GPU memory (for the buffers) if torch_cuda is
       # loaded. Thus, link it even though none of its symbols is used directly,
       # together with the libraries it needs, as some linkers drop them otherwise.
+      # Without the new dtags, LD_LIBRARY_PATH cannot override the paths above.
       if(WIN32)
         target_link_libraries(${test_name} torch_cuda c10_cuda)
       else()
         target_link_libraries(${test_name}
+          -Wl,--disable-new-dtags
           -Wl,--no-as-needed,-ltorch_cuda,-ltorch_cpu,-lc10_cuda,-lc10,--as-needed)
       endif()
       target_link_libraries(${test_name} cudart)
