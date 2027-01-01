@@ -25,7 +25,7 @@ build_inplace_cuda:
 	make build_inplace_mkl flags="-DUSE_CUDA=ON ${flags}"
 
 clean:
-	python setup.py clean
+	python setup.py clean --all
 	rm -rf _skbuild
 	rm -f src/aihwkit/simulator/rpu_base*.so
 	rm -f src/aihwkit/extension/*.so
