@@ -19,11 +19,15 @@ The format is based on [Keep a Changelog], and this project adheres to
 * Compile the C++/CUDA library with `pip install -e . --no-build-isolation`, optionally with CUDA (`USE_CUDA=ON`) for the detected GPU architectures, and with `cmake` options passed through the `CMAKE_ARGS` environment variable
 * Support Apple's Accelerate framework as BLAS backend on macOS with `-DRPU_BLAS=Accelerate`
 * Compile all C++ tests with the `cmake` target `cpp_tests` (see the installation guide)
+* Targeted C++ CUDA unit tests for `Maximizer`, `IOManager`, `UpdateManagementHelper`, `BitLineMaker`, `PulsedWeightUpdater`, `DynamicTransferRPUDeviceCuda`, and pulsed device noise/write-noise distributions
 
 ### Changed
 
 * Reduce the compile time of CUDA builds: include the torch headers only where needed, compile the kernels of `bit_line_maker.cu` in parallel, and disable link-time optimization of the Python bindings
 * CUDA tiles do not wait for the GPU anymore at the end of each forward, backward, and update, as usual in `torch`. The results do not change. Use `analog_tile.non_blocking = False` to get the old behavior back for a tile
+* Speed up CUDA pulsed weight updates while preserving strict per-device pulse order: use a compact per-thread PCG32 PRNG with lockstep Box-Muller normal pairs (opt out with `-DRPU_USE_EXACT_PULSE_NOISE`), compile-time `FastOne` functor specialization for persistent vs. non-persistent write-noise devices, hoisted reference/degenerate-bound handling, compile-time `has_noise` dispatch, coalesced shared-memory batch loading for transposed batches, hoisted chopper periods, and full non-matching weight-output bit skipping when `out_chop_prob == 0`
+* Speed up CUDA `DynamicTransfer` (AGAD) and `ChoppedTransfer` (c-TTv2) updates: add a fused direct diagonal readout kernel (`kernelDirectDiagRead`) when flexible-size transfer readout has no IR drop, feed transfer writes directly via `EyeInputIterator` without materializing an identity matrix, use compact 1-D chopper switching probability buffers when `out_chop_prob == 0`, hoist buffer-accumulation parameters in `kernelDynamicTransfer`, and cache `CublasEnvironment` stream and pointer mode
+* Speed up CUDA update preparation kernels: add vectorized `float4`/warp-shuffle reductions in `Maximizer` and `NoiseManager`, fuse `UpdateManagementHelper` scale and `Kc` computation into a single-block kernel, and optimize `BitLineMaker` pulse-train generation
 
 ### Fixed
 
@@ -33,6 +37,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 * Average of the maximal values (auto scale) on CUDA for a single vector after a larger batch, which wrote beyond the memory of the result
 * Use the given `PYTHON_EXECUTABLE` in `cmake` if several Python versions are installed
 * Declare all packages needed for compiling (`setuptools`, `wheel`, `ninja`) as dependencies, add `datasets` and `wandb` to the `examples` extra, and add the missing `visualization` and `fitting` extras
+* Evaluate the `CUBLAS_CALL` argument only once and handle all `cublasStatus_t` enum values (silencing `-Wswitch` compiler warnings), and guard `hostRint(double)` with `RPU_USE_DOUBLE` in `rpucuda_chopped_transfer_device.cu`
 
 ## [1.2.0] - 2026/10/21
 

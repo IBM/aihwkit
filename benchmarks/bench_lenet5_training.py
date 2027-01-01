@@ -13,7 +13,8 @@ For each learning rule, it measures
 
 1. the time of a training step, and the test error, when training for some epochs,
 2. the time of forward, backward, and update, with the GPU synchronized in between, and
-3. the CUDA kernels that take most of the update, with the torch profiler.
+3. the CUDA kernels that take most of the update, with the torch profiler, and
+4. for whole training steps, the time of the host in calls to CUDA, torch, and the C++ tiles.
 
 The convolutions update their (small) matrices with one vector for each position of the kernel,
 so that a mini-batch of 8 images has 4608 vectors for the first layer.
@@ -127,6 +128,29 @@ def create_network(rpu_config: Any) -> nn.Module:
     )
 
 
+class TimedTile:  # pylint: disable=too-few-public-methods
+    """Forwards all calls to a C++ tile, and keeps the time of the main ones."""
+
+    METHODS = ("forward", "backward", "update")
+
+    def __init__(self, tile: Any, times: Dict[str, List[float]]):
+        self._tile = tile
+        self._times = times
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self._tile, name)
+        if not name.startswith(self.METHODS):
+            return attribute
+
+        def timed(*args: Any) -> Any:
+            start = time.perf_counter()
+            result = attribute(*args)
+            self._times.setdefault(name, []).append(time.perf_counter() - start)
+            return result
+
+        return timed
+
+
 class Trainer:
     """Trains one network."""
 
@@ -224,11 +248,75 @@ class Trainer:
                     phases["update"]()
                     self.sync()
                 time.sleep(0.001)
+        return self.get_trace_profile(prof)
+
+    @staticmethod
+    def get_trace_profile(prof: profile) -> Dict[str, Any]:
+        """Kernels and CUDA calls of the marked ranges."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             trace_file = os.path.join(tmp_dir, "trace.json")
             prof.export_chrome_trace(trace_file)
             with open(trace_file, encoding="utf-8") as file:
                 return analyze_trace(json.load(file)["traceEvents"], staged=False)
+
+    def run_steps(self, batches: List[Tensor]) -> None:
+        """Whole training steps, synchronized only at the end."""
+        for batch in batches:
+            for phase in self.get_phases(batch).values():
+                phase()
+        self.sync()
+
+    def profile_steps(self) -> Dict[str, Any]:
+        """Time per step that the host spends in calls to CUDA, torch, and the C++ tiles.
+
+        The phases are not synchronized, so that ``cudaStreamSynchronize`` is the time the host has
+        to wait during normal training (``cudaDeviceSynchronize`` is from this script).
+        """
+        self.model.train()
+        batches = self.get_batches()
+        n_steps = len(batches[: self.args.profile_steps])
+        activities = [ProfilerActivity.CPU]
+        if self.device.type == "cuda":
+            activities.append(ProfilerActivity.CUDA)
+        self.sync()
+        with profile(activities=activities) as prof:
+            with record_function(RANGE_PREFIX):
+                self.run_steps(batches[:n_steps])
+        result = self.get_trace_profile(prof)
+        result.pop("stages_us")
+        result["gpu_busy_us"] /= n_steps
+        for entry in result["kernels"] + result["cuda_api"]:
+            entry["us"] /= n_steps
+            entry["calls"] /= n_steps
+        result["torch"] = [
+            {
+                "name": event.key,
+                "us": event.self_cpu_time_total / n_steps,
+                "calls": event.count / n_steps,
+            }
+            for event in prof.key_averages()
+            if event.self_cpu_time_total > 0
+        ]
+        result["torch"].sort(key=lambda entry: -float(entry["us"]))
+        result["tiles"] = self.time_tiles(batches[-200:])
+        return result
+
+    def time_tiles(self, batches: List[Tensor]) -> List[Dict[str, Any]]:
+        """Host time per step in the C++ tiles, without profiler."""
+        analog_tiles = list(self.model.analog_tiles())
+        original_tiles = [analog_tile.tile for analog_tile in analog_tiles]
+        times: Dict[str, List[float]] = {}
+        for analog_tile in analog_tiles:
+            analog_tile.tile = TimedTile(analog_tile.tile, times)
+        try:
+            self.run_steps(batches)
+        finally:
+            for analog_tile, tile in zip(analog_tiles, original_tiles):
+                analog_tile.tile = tile
+        return [
+            {"name": name, "us": 1e6 * sum(v) / len(batches), "calls": len(v) / len(batches)}
+            for name, v in times.items()
+        ]
 
 
 def run_config(
@@ -254,6 +342,12 @@ def run_config(
         result["update_profile"] = trainer.profile_update()
         for kernel in result["update_profile"]["kernels"][: args.top]:
             print("{us:>10.1f} us {calls:>6.1f}x  ".format(**kernel) + kernel["name"][:110])
+        result["step_profile"] = trainer.profile_steps()
+        print("whole step: GPU busy {gpu_busy_us:.1f} us".format(**result["step_profile"]))
+        for call in result["step_profile"]["cuda_api"][: args.top]:
+            print("{us:>10.1f} us {calls:>6.1f}x  {name}".format(**call))
+        for call in result["step_profile"]["tiles"]:
+            print("{us:>10.1f} us {calls:>6.1f}x  C++ tile: {name}".format(**call))
     return result
 
 

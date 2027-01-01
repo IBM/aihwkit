@@ -26,6 +26,10 @@ The synapse is by default the soft-bounds model with the parameters of the AGAD 
 ``dw_min = 2 / n_states``, all variations 0.3, no write noise, at most 5 pulses, and a
 transfer every 5 vectors. ``--synapse reram-sb`` uses the unchanged ``ReRamSB`` presets.
 
+Other ways to combine devices are selected with ``--configs``: ``ttv1`` (``TransferCompound``),
+``mixed-prec`` (``MixedPrecisionCompound``), ``vector`` (``VectorUnitCell``), ``one-sided``
+(``OneSidedUnitCell``) and ``one-sided-refresh`` (same, with a refresh in each update).
+
 Example::
 
     python benchmarks/bench_transfer_update.py --sizes 512 2048 --batch-sizes 32 512 \
@@ -54,21 +58,49 @@ import torch
 from torch.profiler import ProfilerActivity, profile, record_function
 
 import aihwkit
-from aihwkit.simulator.configs import SoftBoundsReferenceDevice
+from aihwkit.simulator.configs import (
+    OneSidedUnitCell,
+    SoftBoundsReferenceDevice,
+    UnitCellRPUConfig,
+    VectorUnitCell,
+)
 from aihwkit.simulator.presets import (
     AGADReRamSBPreset,
     ChoppedTTv2ReRamSBPreset,
+    MixedPrecisionReRamSBPreset,
     ReRamSBPreset,
+    ReRamSBPresetDevice,
+    TikiTakaReRamSBPreset,
     TTv2ReRamSBPreset,
 )
 from aihwkit.simulator.tiles.analog import AnalogTileWithoutPeriphery
 
-CONFIGS = {
+
+def create_pair_config(unit_cell: Callable, **kwargs: Any) -> UnitCellRPUConfig:
+    """Two devices for each weight."""
+    devices = [ReRamSBPresetDevice(), ReRamSBPresetDevice()]
+    preset = ReRamSBPreset()
+    return UnitCellRPUConfig(
+        device=unit_cell(unit_cell_devices=devices, **kwargs),
+        forward=preset.forward,
+        backward=preset.backward,
+        update=preset.update,
+    )
+
+
+CONFIGS: Dict[str, Callable] = {
     "agad": AGADReRamSBPreset,
     "cttv2": ChoppedTTv2ReRamSBPreset,
     "ttv2": TTv2ReRamSBPreset,
     "single": ReRamSBPreset,  # plain pulsed SGD on one device, as reference
+    "ttv1": TikiTakaReRamSBPreset,
+    "mixed-prec": MixedPrecisionReRamSBPreset,
+    "vector": lambda: create_pair_config(VectorUnitCell),
+    "one-sided": lambda: create_pair_config(OneSidedUnitCell),
+    "one-sided-refresh": lambda: create_pair_config(OneSidedUnitCell, refresh_every=1),
 }
+DEFAULT_CONFIGS = ["agad", "cttv2", "ttv2", "single"]
+TRANSFER = ("agad", "cttv2", "ttv2", "ttv1")  # fast and slow matrix
 STAGED = ("agad", "cttv2")
 PHASES = ("forward", "backward", "update")
 GPU_CATEGORIES = ("kernel", "gpu_memcpy", "gpu_memset")
@@ -82,7 +114,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--configs", nargs="+", choices=list(CONFIGS), default=list(CONFIGS))
+    parser.add_argument("--configs", nargs="+", choices=list(CONFIGS), default=DEFAULT_CONFIGS)
     parser.add_argument(
         "--sizes", nargs="+", default=["512"], help="N or OUTxIN, e.g. 512 256x1024"
     )
@@ -165,10 +197,17 @@ def use_paper_settings(name: str, rpu_config: Any, n_states: float) -> None:
         rpu_config.device = create_paper_device(n_states)
         return
     compound = rpu_config.device
+    if name == "mixed-prec":  # writes the digital matrix to the device in each update
+        compound.device = create_paper_device(n_states)
+        return
     compound.unit_cell_devices = [create_paper_device(n_states) for _ in range(2)]
+    if name not in TRANSFER:
+        return
     compound.transfer_every = 5
+    compound.units_in_mbatch = False
     compound.fast_lr = 1.0
-    compound.auto_granularity = 200
+    if name != "ttv1":  # has no digital buffer
+        compound.auto_granularity = 200
     if name in STAGED:
         compound.in_chop_prob = 0.1
 
@@ -180,11 +219,16 @@ def create_rpu_config(name: str, args: argparse.Namespace) -> Any:
         use_paper_settings(name, rpu_config, args.n_states)
     if args.desired_bl is not None:
         rpu_config.update.desired_bl = args.desired_bl
-    if name != "single" and args.transfer_every is not None:
+    if name in TRANSFER and args.transfer_every is not None:
         rpu_config.device.transfer_every = args.transfer_every
     if name in STAGED and args.in_chop_prob is not None:
         rpu_config.device.in_chop_prob = args.in_chop_prob
-    devices = [rpu_config.device] if name == "single" else rpu_config.device.unit_cell_devices
+    if name == "single":
+        devices = [rpu_config.device]
+    elif name == "mixed-prec":
+        devices = [rpu_config.device.device]
+    else:
+        devices = rpu_config.device.unit_cell_devices
     for device in devices:
         if args.dw_min_std is not None:
             device.dw_min_std = args.dw_min_std

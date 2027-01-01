@@ -44,6 +44,22 @@ are also soft-bounds devices, but with other parameters (used for `baseline.json
 | `fast_lr`              | 1                      | 0.5                     |
 | `auto_granularity`     | 200                    | 1000                    |
 
+Other ways to combine devices are only measured if selected with `--configs`:
+
+| `--configs`         | unit cell                                                             |
+| ------------------- | --------------------------------------------------------------------- |
+| `ttv1`              | `TransferCompound` (Tiki-Taka without digital buffer)                 |
+| `mixed-prec`        | `MixedPrecisionCompound`                                              |
+| `vector`            | `VectorUnitCell` with two devices                                     |
+| `one-sided`         | `OneSidedUnitCell`                                                    |
+| `one-sided-refresh` | `OneSidedUnitCell` with a refresh in each update (`refresh_every=1`)  |
+
+```bash
+python benchmarks/bench_transfer_update.py --sizes 512 2048 --batch-sizes 32 512 \
+    --configs ttv1 mixed-prec vector one-sided one-sided-refresh \
+    --label unit_cells --output unit_cells.json
+```
+
 `--desired-bl`, `--transfer-every` and `--in-chop-prob` override single values.
 
 `--dw-min-std 0` and `--write-noise-std 0` switch off the pulse noise / write noise of the
@@ -75,6 +91,10 @@ before.
 
 The `commit` in the output is the one of the library that was used. `--transfer-every` changes the
 number of vectors between two transfers, which is 1 in the example.
+
+`step_profile` in the output has the time of the host for whole steps, without synchronizing the
+phases: in the calls to CUDA (`cudaStreamSynchronize` is the time it waits for the GPU), in the
+operations of torch, and in the C++ tiles (`tiles`, measured without profiler).
 
 ## `bench_mnist_training.py`
 
