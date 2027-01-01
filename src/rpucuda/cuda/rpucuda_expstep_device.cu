@@ -12,7 +12,7 @@ namespace RPU {
 namespace {
 template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStep {
 
-  using FastOne = std::integral_constant<bool, !has_write_noise>;
+  using CanApplyOne = std::integral_constant<bool, !has_write_noise>;
 
   // y = 1 - A * exp(gamma * z) with z = 2 * w / (wmax - wmin) * a + b is written as
   // y = 1 - factor * exp(slope * w), where factor and slope are only computed once per weight
@@ -76,7 +76,6 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStep 
       PulseRng &local_state)
 
   {
-    UNUSED(par_2);               // no used here
     UNUSED(global_params_count); // fixed anyway
     // par_4 order (min_bound, scale_down, max_bound, scale_up )
 
@@ -91,28 +90,7 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStep 
     // needs to be a copy. With a reference, the weight could not be kept in a register
     T w = use_persistent ? persistent_weight : apparent_weight;
 
-    // negative > 0 means going up here ...
-    T dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y); // [3], [1]
-    T factor = (negative > 0) ? factor_up : factor_down;
-    T slope = (negative > 0) ? slope_up : slope_down;
-
-    // n is larger 0 in any case. Uses a single loop (not unrolled, and no special case for n == 1),
-    // so that the threads of a warp do their pulses together even if their n differs
-#pragma unroll 1
-    for (int i_updates = 0; i_updates < n; i_updates++) {
-      T y = (T)1.0 - factor * (T)__expf(slope * w);
-      if (y > (T)0.0) {
-        if (noise_std_dw > (T)0.0) {
-          T stoch_value = fastNormal(&local_state);
-          stoch_value *= noise_std_dw;
-          w += y * (stoch_value + (T)1.0) * dw;
-        } else {
-          w += y * dw;
-        }
-        w = (w > wmax) ? wmax : w;
-        w = (w < wmin) ? wmin : w;
-      }
-    }
+    applySamePulses(*this, w, n, negative, par_4, par_2, global_pars, noise_std_dw, local_state);
 
     // add update write noise onto apparent weight
     if (use_persistent) {
@@ -127,7 +105,7 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStep 
 
 template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStepComplexNoise {
 
-  using FastOne = std::integral_constant<bool, !has_write_noise>;
+  using CanApplyOne = std::integral_constant<bool, !has_write_noise>;
 
   // y = 1 - A * exp(gamma * z) with z = 2 * w / (wmax - wmin) * a + b is written as
   // y = 1 - factor * exp(slope * w), where factor and slope are only computed once per weight
@@ -194,13 +172,10 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStepC
       PulseRng &local_state)
 
   {
-    UNUSED(par_2);               // no used here
     UNUSED(global_params_count); // fixed anyway
     // par_4 order (min_bound, scale_down, max_bound, scale_up )
 
     T uw_std = global_pars[6];
-    T dw_std_add = global_pars[7];
-    T dw_std_slope = global_pars[8];
     T wmax = par_4.z; //[2];
     T wmin = par_4.x; //[0];
     if (wmax <= wmin) {
@@ -211,25 +186,7 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStepC
     // needs to be a copy. With a reference, the weight could not be kept in a register
     T w = use_persistent ? persistent_weight : apparent_weight;
 
-    // negative > 0 means going up here ...
-    T dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y); // [3], [1]
-    T factor = (negative > 0) ? factor_up : factor_down;
-    T slope = (negative > 0) ? slope_up : slope_down;
-
-    // n is larger 0 in any case. Uses a single loop (not unrolled, and no special case for n == 1),
-    // so that the threads of a warp do their pulses together even if their n differs
-#pragma unroll 1
-    for (int i_updates = 0; i_updates < n; i_updates++) {
-      T y = (T)1.0 - factor * (T)__expf(slope * w);
-      if (y > (T)0.0) {
-        T dw_act = y * dw;
-        T stoch_value = fastNormal(&local_state);
-        stoch_value *= noise_std_dw * (fabs(dw_act) + dw_std_add + dw_std_slope * fabs(w));
-        w += dw_act + stoch_value;
-        w = (w > wmax) ? wmax : w;
-        w = (w < wmin) ? wmin : w;
-      }
-    }
+    applySamePulses(*this, w, n, negative, par_4, par_2, global_pars, noise_std_dw, local_state);
 
     // add update write noise onto apparent weight
     if (use_persistent) {
@@ -244,18 +201,6 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorExpStepC
 
 } // namespace
 
-#define EXP_ARGS                                                                                   \
-  (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
-   pars.getName())
-
-#define ADD_EXP_KERNELS(FUNCTOR, GC)                                                               \
-  v.push_back(RPU::make_unique<PWUKernelParameterSingleFunctor<T, FUNCTOR, GC>> EXP_ARGS);         \
-  v.push_back(RPU::make_unique<PWUKernelParameterBatchFunctor<T, FUNCTOR, GC>> EXP_ARGS);          \
-  v.push_back(RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, FUNCTOR, GC>> EXP_ARGS);    \
-  v.push_back(                                                                                     \
-      RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<T, FUNCTOR, GC>>           \
-          EXP_ARGS);
-
 template <typename T>
 pwukpvec_t<T> ExpStepRPUDeviceCuda<T>::getUpdateKernels(
     int m_batch, int nK32, int use_bo64, bool out_trans, const PulsedUpdateMetaParameter<T> &up) {
@@ -265,27 +210,16 @@ pwukpvec_t<T> ExpStepRPUDeviceCuda<T>::getUpdateKernels(
   const bool has_wn = pars.usesPersistentWeight();
 
   if (pars.hasComplexNoise()) {
-    if (has_wn) {
-      using F = UpdateFunctorExpStepComplexNoise<T, true>;
-      ADD_EXP_KERNELS(F, 9);
-    } else {
-      using F = UpdateFunctorExpStepComplexNoise<T, false>;
-      ADD_EXP_KERNELS(F, 9);
-    }
+    addWriteNoiseFunctorKernels<T, UpdateFunctorExpStepComplexNoise, 9>(
+        v, has_wn, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans,
+        up, pars.getName());
   } else {
-    if (has_wn) {
-      using F = UpdateFunctorExpStep<T, true>;
-      ADD_EXP_KERNELS(F, 7);
-    } else {
-      using F = UpdateFunctorExpStep<T, false>;
-      ADD_EXP_KERNELS(F, 7);
-    }
+    addWriteNoiseFunctorKernels<T, UpdateFunctorExpStep, 7>(
+        v, has_wn, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans,
+        up, pars.getName());
   }
   return v;
 }
-
-#undef ADD_EXP_KERNELS
-#undef EXP_ARGS
 
 template class ExpStepRPUDeviceCuda<float>;
 #ifdef RPU_USE_DOUBLE

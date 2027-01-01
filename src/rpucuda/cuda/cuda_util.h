@@ -197,6 +197,7 @@
 
 #define RPU_THREADS_PER_BLOCK 512
 #define RPU_THREADS_PER_BLOCK_UPDATE 256
+#define RPU_UPDATE_D_BLOCK_SIZE 32 // d-values per block of threads in the shared update kernels
 #define RPU_MAX_RAND_STATE_SIZE 10000
 #define RPU_UPDATE_BLOCKS_PER_SM 8.1
 

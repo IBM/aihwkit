@@ -42,6 +42,7 @@ from aihwkit.simulator.configs import (
     UnitCellRPUConfig,
     UpdateParameters,
 )
+from aihwkit.simulator.parameters.enums import NoiseManagementType
 from aihwkit.simulator.rpu_base import cuda
 from aihwkit.simulator.tiles.analog import AnalogTileWithoutPeriphery
 
@@ -66,7 +67,19 @@ class Setup(NamedTuple):
     w_max: float = 1.0
     up_down: float = 0.0
     synapse: str = "sb-ref"
+    corrupt: float = 0.0  # fraction of devices that are stuck at a random value
+    transfer_io: Tuple[Tuple[str, float], ...] = ()  # non-perfect read-out of A
 
+
+# deterministic read-out, where many values are beyond the bound
+READ_IO = (
+    ("inp_bound", 0.8),
+    ("inp_res", 1 / 127),
+    ("inp_asymmetry", 0.05),
+    ("out_bound", 0.3),
+    ("out_res", 1 / 127),
+    ("out_scale", 0.75),
+)
 
 PIECEWISE_UP, PIECEWISE_DOWN = [1.5, 1.2, 1.0, 0.6, 0.1], [0.2, 0.7, 1.0, 1.1, 1.4]
 
@@ -87,6 +100,8 @@ def create_synapse(setup: Setup) -> Any:
         "up_down": setup.up_down,
         "up_down_dtod": setup.dtod,
         "dw_min_std": setup.noise,
+        "corrupt_devices_prob": setup.corrupt,
+        "corrupt_devices_range": 1.0,
         "construction_seed": 123,
     }
     if setup.synapse == "constant":
@@ -126,6 +141,8 @@ def create_soft_bounds(setup: Setup) -> SoftBoundsReferenceDevice:
         dw_min_std=setup.noise,
         write_noise_std=setup.write_noise,
         mult_noise=setup.mult_noise,
+        corrupt_devices_prob=setup.corrupt,
+        corrupt_devices_range=1.0,
         subtract_symmetry_point=True,
         construction_seed=123,
     )
@@ -133,12 +150,19 @@ def create_soft_bounds(setup: Setup) -> SoftBoundsReferenceDevice:
 
 def create_rpu_config(setup: Setup) -> UnitCellRPUConfig:
     """Transfer compound with two devices, with a fixed pulse probability."""
+    transfer_io = IOParameters(is_perfect=True)
+    if setup.transfer_io:
+        transfer_io = IOParameters(inp_res=0.0, inp_bound=0.0, out_res=0.0, out_bound=0.0)
+        transfer_io.out_noise = 0.0
+        transfer_io.noise_management = NoiseManagementType.NONE
+        for name, value in setup.transfer_io:
+            setattr(transfer_io, name, value)
     kwargs: Dict[str, Any] = {
         "unit_cell_devices": [create_synapse(setup), create_synapse(setup)],
         "transfer_every": setup.transfer_every,
         "units_in_mbatch": False,
         "transfer_columns": True,
-        "transfer_forward": IOParameters(is_perfect=True),
+        "transfer_forward": transfer_io,
         "transfer_update": UpdateParameters(
             desired_bl=1, update_bl_management=False, update_management=False
         ),
@@ -203,7 +227,7 @@ class NumpyModel:
             return dw_up, dw_down
         if synapse == "linear":
             return dw_up + par["slope_up_0"] * weight, dw_down - par["slope_down_0"] * weight
-        position = (weight - w_min) / (w_max - w_min)
+        position = np.where(w_max > w_min, self.divide(weight - w_min, w_max - w_min), 0.5)
         if synapse in ("pow", "pow-ref"):
             return (
                 dw_up * (1 - position) ** par["gamma_up_0"],
@@ -216,7 +240,7 @@ class NumpyModel:
                 dw_down * np.interp(position, nodes, PIECEWISE_DOWN),
             )
         device = ExpStepDevice()
-        scaled = 2 * weight / (w_max - w_min) * device.a + device.b
+        scaled = 2 * self.divide(weight, w_max - w_min) * device.a + device.b
         factor_up = 1 - device.A_up * np.exp(device.gamma_up * scaled)
         factor_down = 1 - device.A_down * np.exp(-device.gamma_down * scaled)
         return dw_up * np.maximum(factor_up, 0), dw_down * np.maximum(factor_down, 0)
@@ -237,13 +261,37 @@ class NumpyModel:
             step_down -= par["dwmin_down_0"] * xi_noise
         new = weight + np.where(up_pulse, step_up, 0) + np.where(down_pulse, step_down, 0)
         new = np.clip(new, par["min_bound_0"], par["max_bound_0"])
-        self.w_fast = np.where(up_pulse | down_pulse, new - reference, self.w_fast)
+        pulse = up_pulse | down_pulse
+        if self.setup.synapse in ("exp", "exp-complex", "pow", "pow-ref"):
+            pulse &= par["max_bound_0"] > par["min_bound_0"]  # otherwise never changed
+        self.w_fast = np.where(pulse, new - reference, self.w_fast)
+
+    def read(self, value: np.ndarray, chopper: float) -> np.ndarray:
+        """Read-out of a column of A. Only the CUDA version applies the chopper to the input."""
+        sign = chopper if self.setup.use_cuda else 1.0
+        if not self.setup.transfer_io:
+            return value
+        pars = defaultdict(float, self.setup.transfer_io)
+
+        def convert(value: np.ndarray, name: str) -> np.ndarray:
+            bound = pars[name + "_bound"] or np.inf
+            if pars[name + "_res"] > 0:
+                step = pars[name + "_res"] * 2 * bound  # given relative to the range
+                value = np.round(value / step) * step
+            return np.clip(value, -bound, bound)
+
+        def scale_negative(value: np.ndarray, name: str) -> np.ndarray:
+            return np.where(value < 0, (1 - pars[name + "_asymmetry"]) * value, value)
+
+        x_input = scale_negative(convert(np.array(sign), "inp"), "inp")
+        output = convert(scale_negative(value * x_input, "out"), "out")
+        return sign * output * (pars["out_scale"] or 1.0)
 
     def transfer(self) -> None:
         """Read one column of A, and switch its chopper."""
         in_size = self.w_fast.shape[1]
         column, i_round = self.n_transfers % in_size, self.n_transfers // in_size
-        value = self.w_fast[:, column]
+        value = self.read(self.w_fast[:, column], self.chopper[column])
         if self.setup.algorithm == "agad":  # running average without the chopper sign
             rate = min(TAIL_WEIGHTENING / CHOP_EVERY, 1.0)
             if self.chopper[column] != self.last_chopper[column]:
@@ -346,11 +394,16 @@ def case_name(func: Any, _: Any, param: Any) -> str:
     return func.__name__ + "_" + "_".join(str(arg) for arg in param.args)
 
 
+def get_n_independent(values: np.ndarray, use_cuda: bool) -> float:
+    """Number of independent normal numbers, that would have the same standard errors."""
+    # the CPU version draws from a fixed list of 32768 normal numbers, which has its own error
+    return values.size if use_cuda else 1 / (1 / values.size + 1 / 32768)
+
+
 def assert_normal(test_case: TestCase, values: np.ndarray, use_cuda: bool) -> None:
     """Independent standard normal values: compare the cumulative distribution with theory."""
     values = values.ravel()
-    # the CPU version draws from a fixed list of normal numbers of this size
-    n_independent = values.size if use_cuda else min(values.size, 32768)
+    n_independent = get_n_independent(values, use_cuda)
     for threshold, sign in product(np.arange(0, 4.5, 0.5), [-1, 1]):
         # values in the tail. The square root of their (Poisson) count has a standard deviation
         # of 1 / 2, also if only a few values are expected
@@ -552,6 +605,84 @@ class TransferUpdateKernelTest(TestCase):
         self.assertTrue(np.all(model.params["dwmin_up_0"] == 0))
         np.testing.assert_allclose(model.params["max_bound_0"], 1.0)
         self.assert_same(setup, params, model)
+
+    @parameterized.expand(
+        [
+            names + numbers
+            for names, numbers in product(DEVICES, product(SYNAPSES + ["sb-ref"], [False, True]))
+        ],
+        name_func=case_name,
+    )
+    def test_exact_stuck(self, algorithm: str, device: str, synapse: str, management: bool) -> None:
+        """Stuck devices have no range for the weight, which gives a division by 0."""
+        setup = Setup(
+            algorithm, device == "cuda", management=management, synapse=synapse, corrupt=0.3
+        )
+        params, model = run_both(setup, (70, 110), 64, 4)
+        stuck = model.params["max_bound_0"] == model.params["min_bound_0"]
+        self.assertAlmostEqual(stuck.mean(), setup.corrupt, delta=0.05)
+        self.assertTrue(np.all(np.isfinite(params["hidden_weights_0"])))
+        self.assert_same(setup, params, model, TOLERANCE[synapse])
+
+    @parameterized.expand(
+        [
+            names + numbers
+            for names, numbers in product(DEVICES, product([-0.3, 0.0, 0.2], [1, 32, 70]))
+        ],
+        name_func=case_name,
+    )
+    def test_exact_read(
+        self, algorithm: str, device: str, out_asymmetry: float, m_batch: int
+    ) -> None:
+        """Read-out of A with converters, bounds, and asymmetries, but without noise."""
+        transfer_io = READ_IO + (("out_asymmetry", out_asymmetry),)
+        setup = Setup(algorithm, device == "cuda", transfer_every=1, transfer_io=transfer_io)
+        params, model = run_both(setup, (37, 11), m_batch, int(np.ceil(60 / m_batch)))
+        self.assertGreater(np.abs(model.w_fast).max(), 0.4)  # otherwise does not test the bound
+        self.assert_same(setup, params, model)
+
+    @parameterized.expand(
+        [names + (every,) for names, every in product(DEVICES, [1, 64])], name_func=case_name
+    )
+    def test_read_noise(self, algorithm: str, device: str, n_reads: int) -> None:
+        """Noise of the read-out of A, which is not affected by the asymmetry of the output."""
+        # pylint: disable=too-many-locals
+        if device == "cuda" and not cuda.is_compiled():
+            raise SkipTest("not compiled with CUDA support")
+        noise, scale, shape = 0.1, 0.5, (512, 64)
+        transfer_io = (("out_noise", noise), ("out_scale", scale), ("out_asymmetry", 0.5))
+        # all weights of A are 0, and n_reads columns are read at once
+        setup = Setup(
+            algorithm,
+            device == "cuda",
+            transfer_every=1,
+            dtod=0.0,
+            synapse="constant",
+            transfer_io=transfer_io,
+        )
+        manual_seed(4321)
+        analog_tile = AnalogTileWithoutPeriphery(*shape, create_rpu_config(setup))
+        if device == "cuda":
+            analog_tile = analog_tile.cuda()
+        analog_tile.set_learning_rate(1.0)
+        for _ in range(shape[1] // n_reads):
+            analog_tile.tile.update(
+                zeros(n_reads, shape[1], device=device),
+                zeros(n_reads, shape[0], device=device),
+                False,
+            )
+        params = analog_tile.get_hidden_parameters()
+        params = {key: value.cpu().numpy() for key, value in params.items()}
+        self.assertTrue(np.all(params["hidden_weights_0"] == 0))
+        rate = TAIL_WEIGHTENING / CHOP_EVERY if algorithm == "agad" else 1.0
+        values = get_readout(setup, params) / (rate * noise * scale)
+        n_independent = get_n_independent(values, setup.use_cuda)
+        self.assertLess(abs(values.mean()), 5 / np.sqrt(n_independent))
+        self.assertLess(abs(values.std() - 1), 5 / np.sqrt(2 * n_independent))
+        assert_normal(self, values, setup.use_cuda)
+        for shift, axis in product([1, 2, 16, 32], [0, 1]):
+            correlation = np.mean(values * np.roll(values, shift, axis=axis))
+            self.assertLess(abs(correlation), 5 / np.sqrt(values.size))
 
     @parameterized.expand([("cttv2", "cpu"), ("cttv2", "cuda")], name_func=case_name)
     def test_no_chopper(self, algorithm: str, device: str) -> None:

@@ -248,11 +248,12 @@ __global__ void kernelDirectDiagRead(
     T value = w * ((in_chopper[i_vec] > 0) ? in_pos : in_neg);
 
     if (!is_perfect) {
-      if (out_noise > (T)0.0) {
-        value += out_noise * (T)curand_normal(&local_state);
-      }
+      // same order as in the output management of the InputOutputManager
       if (out_asymmetry != (T)0.0 && value < (T)0.0) {
         value *= ((T)1.0 - out_asymmetry);
+      }
+      if (out_noise > (T)0.0) {
+        value += out_noise * (T)curand_normal(&local_state);
       }
       if (out_res > (T)0.0) {
         value /= out_res;

@@ -61,7 +61,6 @@ public:
   inline kagg_t *getKcBlockData() const { return dev_Kc_block_->getData(); };
   inline kagg_t *getKcBlockAggregateData() const { return dev_Kc_block_aggregate_->getData(); };
   kagg_t getKnValue(bool ublm, int m_batch, int K) const;
-  inline T *getScaleValueData() const { return dev_scale_values_->getData(); };
   inline T *getXSprobData() const { return dev_x_sprob_values_->getData(); };
   inline T *getDSprobData() const { return dev_d_sprob_values_->getData(); };
 

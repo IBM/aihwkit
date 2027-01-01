@@ -271,4 +271,22 @@ if(BUILD_TEST)
     add_dependencies(RPU_CPU GTest)
     add_dependencies(cpp_tests ${test_name})
   endforeach()
+
+  # The random numbers for the noise of the pulses are tested with and without
+  # RPU_USE_EXACT_PULSE_NOISE, independent of how the library is compiled.
+  if(USE_CUDA)
+    set(pulse_noise_kernel src/rpucuda/cuda/pulse_noise_test_kernel.cu)
+    target_sources(pulse_noise_test PRIVATE ${pulse_noise_kernel})
+
+    add_executable(pulse_noise_exact_test
+      src/rpucuda/cuda/pulse_noise_test.cpp ${pulse_noise_kernel})
+    target_compile_definitions(pulse_noise_exact_test PRIVATE RPU_USE_EXACT_PULSE_NOISE)
+    target_link_libraries(pulse_noise_exact_test
+      $<TARGET_PROPERTY:pulse_noise_test,LINK_LIBRARIES>)
+    set_target_properties(pulse_noise_exact_test PROPERTIES ${CUDA_TARGET_PROPERTIES}
+      CXX_STANDARD ${RPU_CXX_STANDARD} POSITION_INDEPENDENT_CODE ON FOLDER tests
+      CUDA_ARCHITECTURES "${RPU_CUDA_ARCHITECTURES}")
+    add_test(NAME pulse_noise_exact_test COMMAND $<TARGET_FILE:pulse_noise_exact_test>)
+    add_dependencies(cpp_tests pulse_noise_exact_test)
+  endif()
 endif()

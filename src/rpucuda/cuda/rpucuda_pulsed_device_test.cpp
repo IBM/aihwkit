@@ -547,7 +547,7 @@ TEST(RPUDeviceNoiseTest, PulseNoiseDistributionAndWriteNoise) {
   }
 
   // Verify write_noise_std > 0 with dw_min_std == 0 across all write-noise functor specializations
-  // (exercises the has_write_noise=true BO64 dispatch where kFastOne == false).
+  // (exercises the has_write_noise=true BO64 dispatch where kCanApplyOne == false).
   auto check_write_noise = [&](auto dp) {
     specific_settings(dp);
     dp.dw_min = 0.01;

@@ -362,21 +362,13 @@ void ChoppedWeightOutput<T>::makeWeightOutputChoppers(const BitLineMaker<T> *blm
     int n_weight_outputs = getNumWeightOutputs();
     if (n_weight_outputs > 0) {
       nwo_counter_ += n_weight_outputs; // BEFORE applying
-      const int out_chop_size = max_weight_outputs * getOutSize();
-      if (!dev_weight_output_out_chopper_ ||
-          dev_weight_output_out_chopper_->getSize() < out_chop_size) {
-        dev_weight_output_out_chopper_ =
-            RPU::make_unique<CudaArray<chop_t>>(context_, out_chop_size);
-        dev_weight_output_out_chopper_->setConst(1);
-        context_->synchronize();
-      }
-      if (!dev_weight_output_in_chopper_ ||
-          dev_weight_output_in_chopper_->getSize() < max_weight_outputs) {
-        dev_weight_output_in_chopper_ =
-            RPU::make_unique<CudaArray<chop_t>>(context_, max_weight_outputs);
-        dev_weight_output_in_chopper_->setConst(1);
-        context_->synchronize();
-      }
+      RPU_GET_CUDA_BUFFER(
+          context_, chop_t, dev_weight_output_out_chopper_, max_weight_outputs * getOutSize());
+      RPU_GET_CUDA_BUFFER(context_, chop_t, dev_weight_output_in_chopper_, max_weight_outputs);
+      dev_weight_output_out_chopper_->setConst(
+          1); // should not be needed, but otherwise has some random issues
+      dev_weight_output_in_chopper_->setConst(
+          1); // should not be needed, but otherwise has some random issues
 
       if (sw_size > 0) {
         context_->randUniform(dev_switching_probs_->getData(), sw_size);

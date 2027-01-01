@@ -456,9 +456,9 @@ __global__ void kernelOutputManagementBatch(
       local_nm_scale = nm_scale_values[bidx];
     }
 
-    ADD_NOISE;
-
     APPLY_ASYMMETRY;
+
+    ADD_NOISE;
 
     DISCRETIZE_VALUE_STOCH;
 
@@ -506,9 +506,9 @@ __global__ void kernelOutputBoundManagement(
   STRIDE_LOOP(
       size, value * osc,
 
-      ADD_NOISE;
-
       APPLY_ASYMMETRY;
+
+      ADD_NOISE;
 
       DISCRETIZE_VALUE_STOCH;
 
@@ -519,7 +519,7 @@ __global__ void kernelOutputBoundManagement(
 
       if (value < bl) {
         value = bl;
-        exceeded += test_neg ? 0 : 1;
+        exceeded += test_neg ? 1 : 0;
       }
 
       APPLY_OUTPUT_NOISE_MANAGMENT(local_scale);
@@ -576,9 +576,9 @@ __global__ void kernelOutputBoundManagementBatch(
       int sidx = trans ? (idx % m_batch) : (idx / size);
       T local_scale = scale_values[sidx];
 
-      ADD_NOISE;
-
       APPLY_ASYMMETRY;
+
+      ADD_NOISE;
 
       DISCRETIZE_VALUE_STOCH;
 

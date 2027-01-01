@@ -293,6 +293,23 @@ TYPED_TEST(FBTestFixtureNoNoise, Asymmetry) {
   this->TestBackward(false);
 }
 
+TYPED_TEST(FBTestFixtureNoNoise, NegativeAsymmetry) {
+
+  this->p.f_io.mv_type = AnalogMVType::OnePass;
+  this->p.b_io.mv_type = AnalogMVType::OnePass;
+
+  this->p.f_io.inp_asymmetry = -0.2;
+  this->p.f_io.out_asymmetry = -0.12;
+  this->p.b_io.inp_asymmetry = -0.3;
+  this->p.b_io.out_asymmetry = -0.2;
+
+  this->PopulatePulsed();
+  this->TestForward(true);
+  this->TestBackward(true);
+  this->TestForward(false);
+  this->TestBackward(false);
+}
+
 TYPED_TEST(FBTestFixtureNoNoise, NonLinearity) {
 
   this->p.f_io.mv_type = AnalogMVType::OnePass;

@@ -13,7 +13,7 @@ namespace RPU {
 
 template <typename T, bool has_write_noise = false> struct UpdateFunctorLinearStepMult {
 
-  using FastOne = std::integral_constant<bool, !has_write_noise>;
+  using CanApplyOne = std::integral_constant<bool, !has_write_noise>;
 
   template <bool has_noise>
   __device__ __forceinline__ void applyOne(
@@ -47,32 +47,14 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorLinearSt
       PulseRng &local_state) {
 
     UNUSED(global_params_count); // fixed
-    // negative > 0 means going up here ...
     T uw_std = *write_noise_std;
-    T lin_dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);        // [3], [1]
-    T lin_a = (negative > 0) ? ((T)lin_slope.y) : (-(T)lin_slope.x); // [1], [0]
-    T wmax = par_4.z;                                                // [2]
-    T wmin = par_4.x;                                                // [0]
 
     const bool use_persistent = uw_std > (T)0.0;
     // needs to be a copy. With a reference, the weight could not be kept in a register
     T w = use_persistent ? persistent_weight : apparent_weight;
 
-    // n is larger 0 in any case. Uses a single loop (not unrolled, and no special case for n == 1),
-    // so that the threads of a warp do their pulses together even if their n differs
-#pragma unroll 1
-    for (int i_updates = 0; i_updates < n; i_updates++) {
-      if (noise_std_dw > (T)0.0) {
-        T stoch_value = fastNormal(&local_state);
-        stoch_value *= noise_std_dw;
-        w += (lin_a * w + lin_dw) * ((T)1.0 + stoch_value);
-      } else {
-        w += lin_a * w + lin_dw;
-      }
-      // better always check both bounds
-      w = (w > wmax) ? wmax : w;
-      w = (w < wmin) ? wmin : w;
-    }
+    applySamePulses(
+        *this, w, n, negative, par_4, lin_slope, write_noise_std, noise_std_dw, local_state);
 
     // add update write noise onto apparent weight
     if (use_persistent) {
@@ -87,7 +69,7 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorLinearSt
 
 template <typename T, bool has_write_noise = false> struct UpdateFunctorLinearStepAdd {
 
-  using FastOne = std::integral_constant<bool, !has_write_noise>;
+  using CanApplyOne = std::integral_constant<bool, !has_write_noise>;
 
   template <bool has_noise>
   __device__ __forceinline__ void applyOne(
@@ -122,32 +104,14 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorLinearSt
 
     UNUSED(global_params_count); // fixed
 
-    // negative > 0 means going up here ...
     T uw_std = *write_noise_std;
-    T lin_dw = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);        // [3], [1]
-    T lin_a = (negative > 0) ? ((T)lin_slope.y) : (-(T)lin_slope.x); // [1], [0]
-    T wmax = par_4.z;                                                // [2]
-    T wmin = par_4.x;                                                // [0]
 
     const bool use_persistent = uw_std > (T)0.0;
     // needs to be a copy. With a reference, the weight could not be kept in a register
     T w = use_persistent ? persistent_weight : apparent_weight;
 
-    // n is larger 0 in any case. Uses a single loop (not unrolled, and no special case for n == 1),
-    // so that the threads of a warp do their pulses together even if their n differs
-#pragma unroll 1
-    for (int i_updates = 0; i_updates < n; i_updates++) {
-      if (noise_std_dw > (T)0.0) {
-        T stoch_value = fastNormal(&local_state);
-        stoch_value *= noise_std_dw;
-        w += lin_a * w + lin_dw * ((T)1.0 + stoch_value);
-      } else {
-        w += lin_a * w + lin_dw;
-      }
-      // better always check both bounds
-      w = (w > wmax) ? wmax : w;
-      w = (w < wmin) ? wmin : w;
-    }
+    applySamePulses(
+        *this, w, n, negative, par_4, lin_slope, write_noise_std, noise_std_dw, local_state);
 
     // add update write noise onto apparent weight
     if (use_persistent) {
@@ -160,17 +124,6 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorLinearSt
   }
 };
 
-#define ARGS                                                                                       \
-  (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
-   par.getName())
-
-#define ADD_KERNELS(FUNCTOR)                                                                       \
-  v.push_back(RPU::make_unique<PWUKernelParameterSingleFunctor<T, FUNCTOR, 1>> ARGS);              \
-  v.push_back(RPU::make_unique<PWUKernelParameterBatchFunctor<T, FUNCTOR, 1>> ARGS);               \
-  v.push_back(RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, FUNCTOR, 1>> ARGS);         \
-  v.push_back(                                                                                     \
-      RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<T, FUNCTOR, 1>> ARGS);
-
 template <typename T>
 pwukpvec_t<T> LinearStepRPUDeviceCuda<T>::getUpdateKernels(
     int m_batch, int nK32, int use_bo64, bool out_trans, const PulsedUpdateMetaParameter<T> &up) {
@@ -179,27 +132,16 @@ pwukpvec_t<T> LinearStepRPUDeviceCuda<T>::getUpdateKernels(
   const auto &par = getPar();
   const bool has_wn = par.usesPersistentWeight();
   if (par.ls_mult_noise) {
-    if (has_wn) {
-      using F = UpdateFunctorLinearStepMult<T, true>;
-      ADD_KERNELS(F);
-    } else {
-      using F = UpdateFunctorLinearStepMult<T, false>;
-      ADD_KERNELS(F);
-    }
+    addWriteNoiseFunctorKernels<T, UpdateFunctorLinearStepMult, 1>(
+        v, has_wn, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans,
+        up, par.getName());
   } else {
-    if (has_wn) {
-      using F = UpdateFunctorLinearStepAdd<T, true>;
-      ADD_KERNELS(F);
-    } else {
-      using F = UpdateFunctorLinearStepAdd<T, false>;
-      ADD_KERNELS(F);
-    }
+    addWriteNoiseFunctorKernels<T, UpdateFunctorLinearStepAdd, 1>(
+        v, has_wn, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans,
+        up, par.getName());
   }
   return v;
 }
-
-#undef ADD_KERNELS
-#undef ARGS
 
 template class LinearStepRPUDeviceCuda<float>;
 #ifdef RPU_USE_DOUBLE

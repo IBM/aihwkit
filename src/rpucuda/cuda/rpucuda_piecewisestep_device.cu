@@ -19,7 +19,7 @@ namespace {
 template <typename T, int global_params_count_, bool has_write_noise = false>
 struct UpdateFunctorPiecewiseStep {
 
-  using FastOne = std::integral_constant<bool, !has_write_noise>;
+  using CanApplyOne = std::integral_constant<bool, !has_write_noise>;
 
   // only done once per weight
   T sections_per_weight = (T)0.0;
@@ -47,9 +47,10 @@ struct UpdateFunctorPiecewiseStep {
     const T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
     const T wmin = (T)par_4.x;
     const T wmax = (T)par_4.z;
+    // interpolate between the two closest nodes
     T w_scaled = MAX((w - wmin) * sections_per_weight, (T)0.0);
     int w_index = MIN((int)w_scaled, last_section);
-    T t = MIN(w_scaled - (T)w_index, (T)1.0);
+    T t = MIN(w_scaled - (T)w_index, (T)1.0); // convex fraction
     T dw = scale * (((T)1.0 - t) * piecewise_vec[w_index] + t * piecewise_vec[w_index + 1]);
     if (has_noise) {
       w += dw * ((T)1.0 + noise_std_dw * stoch_z);
@@ -71,41 +72,13 @@ struct UpdateFunctorPiecewiseStep {
       T noise_std_dw,
       PulseRng &local_state) {
 
-    UNUSED(par_2);
-
-    const T *piecewise_vec =
-        (negative > 0) ? global_pars : global_pars + (size_t)global_params_count / 2;
     const T uw_std = global_pars[global_params_count - 1]; // always last
-
-    const T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y); // [3], [1]
-    const T wmax = par_4.z;                                        // [2]
-    const T wmin = par_4.x;                                        // [0]
 
     const bool use_persistent = uw_std > (T)0.0;
     // needs to be a copy. With a reference, the weight could not be kept in a register
     T w = use_persistent ? persistent_weight : apparent_weight;
 
-    // n is larger 0 in any case. Uses a single loop (not unrolled, and no special case for n == 1),
-    // so that the threads of a warp do their pulses together even if their n differs
-#pragma unroll 1
-    for (int i_updates = 0; i_updates < n; i_updates++) {
-      // interpolate between the two closest nodes
-      T w_scaled = MAX((w - wmin) * sections_per_weight, (T)0.0);
-      int w_index = MIN((int)w_scaled, last_section);
-      T t = MIN(w_scaled - (T)w_index, (T)1.0); // convex fraction
-      T dw = scale * (((T)1.0 - t) * piecewise_vec[w_index] + t * piecewise_vec[w_index + 1]);
-
-      if (noise_std_dw > (T)0.0) {
-        T stoch_value = fastNormal(&local_state);
-        stoch_value *= noise_std_dw;
-        w += dw * ((T)1.0 + stoch_value);
-      } else {
-        w += dw;
-      }
-      // better always check both bounds
-      w = (w > wmax) ? wmax : w;
-      w = (w < wmin) ? wmin : w;
-    }
+    applySamePulses(*this, w, n, negative, par_4, par_2, global_pars, noise_std_dw, local_state);
 
     // add update write noise onto apparent weight
     if (use_persistent) {
@@ -120,29 +93,17 @@ struct UpdateFunctorPiecewiseStep {
 
 } // namespace
 
-#define ARGS                                                                                       \
-  (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
-   par.getName())
-
-#define ADD_KERNELS_WN(GC, WN)                                                                     \
-  v.push_back(RPU::make_unique<                                                                    \
-              PWUKernelParameterSingleFunctor<T, UpdateFunctorPiecewiseStep<T, GC, WN>, GC>>       \
-                  ARGS);                                                                           \
-  v.push_back(                                                                                     \
-      RPU::make_unique<                                                                            \
-          PWUKernelParameterBatchFunctor<T, UpdateFunctorPiecewiseStep<T, GC, WN>, GC>> ARGS);     \
-  v.push_back(RPU::make_unique<                                                                    \
-              PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorPiecewiseStep<T, GC, WN>, GC>>  \
-                  ARGS);                                                                           \
-  v.push_back(RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<                   \
-                  T, UpdateFunctorPiecewiseStep<T, GC, WN>, GC>> ARGS);
+template <typename T, bool has_write_noise>
+using UpdateFunctorPiecewiseStep32 = UpdateFunctorPiecewiseStep<T, 32, has_write_noise>;
+template <typename T, bool has_write_noise>
+using UpdateFunctorPiecewiseStep64 = UpdateFunctorPiecewiseStep<T, 64, has_write_noise>;
+template <typename T, bool has_write_noise>
+using UpdateFunctorPiecewiseStep128 = UpdateFunctorPiecewiseStep<T, 128, has_write_noise>;
 
 #define ADD_KERNELS(GC)                                                                            \
-  if (has_wn) {                                                                                    \
-    ADD_KERNELS_WN(GC, true);                                                                      \
-  } else {                                                                                         \
-    ADD_KERNELS_WN(GC, false);                                                                     \
-  }
+  addWriteNoiseFunctorKernels<T, UpdateFunctorPiecewiseStep##GC, GC>(                              \
+      v, has_wn, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, \
+      up, par.getName())
 
 template <typename T>
 pwukpvec_t<T> PiecewiseStepRPUDeviceCuda<T>::getUpdateKernels(
@@ -168,9 +129,7 @@ pwukpvec_t<T> PiecewiseStepRPUDeviceCuda<T>::getUpdateKernels(
   return v;
 }
 
-#undef ARGS
 #undef ADD_KERNELS
-#undef ADD_KERNELS_WN
 
 template class PiecewiseStepRPUDeviceCuda<float>;
 #ifdef RPU_USE_DOUBLE

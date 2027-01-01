@@ -366,7 +366,8 @@ Flag                           Description                                      
 ``RPU_USE_FASTMOD``            Use fast mod                                              ``OFF``
 ``RPU_USE_FASTRAND``           Use fastrand                                              ``OFF``
 ``RPU_USE_EXACT_PULSE_NOISE``  Exact (but slower) normal random numbers for the noise    ``OFF``
-                               of the pulsed update (CUDA only)
+                               of the pulsed update (CUDA only), from the generator of
+                               the CUDA library (XORWOW) instead of a 64-bit PCG
 ``RPU_DEBUG``                  Enable debug printing                                     ``OFF``
 ``RPU_USE_DOUBLE``             Experimental: add ``double`` support                      ``OFF``
 ``RPU_USE_FP16``               Experimental: add half precision support (CUDA only)      ``OFF``

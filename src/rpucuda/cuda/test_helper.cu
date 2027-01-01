@@ -276,7 +276,7 @@ int debugKernelUpdateWBatchShared(
     item_size = sizeof(uint32_t);
   }
 
-  int shared_mem = ((nthreads / 32) + 1 + 33) * nK32 * item_size;
+  int shared_mem = ((nthreads / 32) + 1 + RPU_UPDATE_D_BLOCK_SIZE + 1) * nK32 * item_size;
   int batch_load_stride_max = MAX((c->getSharedMemPerBlock() / blocks_per_sm) / shared_mem, 1);
   int batch_load_stride = MIN(batch_load_stride_max, m_batch);
   shared_mem *= batch_load_stride;

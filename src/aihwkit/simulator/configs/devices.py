@@ -191,7 +191,8 @@ class PulsedDevice(_PrintableMixin):
         exceed 4.85 standard deviations. This does not depend on the noise
         level. For studies of very rare events, compile with the option
         ``-DRPU_USE_EXACT_PULSE_NOISE=ON`` to use exact, but slower, normal
-        random numbers.
+        random numbers. They are then also drawn from the generator of the
+        CUDA library (XORWOW) instead of a 64-bit PCG.
     """
 
     enforce_consistency: bool = True

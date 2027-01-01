@@ -179,14 +179,8 @@ getCountsIdx(int idx, int sz, int m_batch, int count_offset, int K = 0, kagg_t K
 template <bool trans> __device__ __forceinline__ int getBatchIdx(int idx, int sz, int m_batch);
 template <bool trans> __device__ __forceinline__ int getValueIdx(int idx, int sz, int m_batch);
 
-template <typename T, bool um>
-__device__ __forceinline__ T getScale(const T *scale_values, int batch_idx);
-
 template <bool ublm>
 __device__ __forceinline__ int getK(const int *K_values, int batch_idx, int Kplus1);
-
-template <typename T, bool ublm>
-__device__ __forceinline__ T getScaleProb(const T scaleprob, const int K, const T lr_div_dwmin);
 
 template <bool ublm, typename count_t>
 __device__ __forceinline__ int getnB(const kagg_t *Kn, int m_batch, int Kplus1);
@@ -776,47 +770,6 @@ template <> __device__ __forceinline__ int getValueIdx<false>(int idx, int sz, i
   return idx % sz;
 }
 
-template <>
-__device__ __forceinline__ float getScale<float, true>(const float *scale_values, int batch_idx) {
-  // UM + inverse (for B (that is x))
-  return scale_values[batch_idx];
-}
-
-template <>
-__device__ __forceinline__ float getScale<float, false>(const float *scale_values, int batch_idx) {
-  return 1.0;
-}
-
-#ifdef RPU_USE_DOUBLE
-template <>
-__device__ __forceinline__ double
-getScale<double, true>(const double *scale_values, int batch_idx) {
-  // UM + inverse (for B (that is x))
-  return scale_values[batch_idx];
-}
-
-template <>
-__device__ __forceinline__ double
-getScale<double, false>(const double *scale_values, int batch_idx) {
-  return 1.0;
-}
-#endif
-
-#ifdef RPU_USE_FP16
-template <>
-__device__ __forceinline__ half_t
-getScale<half_t, true>(const half_t *scale_values, int batch_idx) {
-  // UM + inverse (for B (that is x))
-  return scale_values[batch_idx];
-}
-
-template <>
-__device__ __forceinline__ half_t
-getScale<half_t, false>(const half_t *scale_values, int batch_idx) {
-  return 1.0;
-}
-#endif
-
 template <> // UBLM
 __device__ __forceinline__ int getK<true>(const int *K_values, int batch_idx, int Kplus1) {
   return K_values[batch_idx];
@@ -869,49 +822,6 @@ template <> // UBLM
 __device__ __forceinline__ int getnB<true, uint32_t>(const kagg_t *Kn, int m_batch, int Kplus1) {
   return 1; // dummy
 }
-
-template <>
-__device__ __forceinline__ float
-getScaleProb<float, true>(const float scaleprob, const int K, const float lr_div_dwmin) {
-  return sqrt(lr_div_dwmin / K);
-};
-
-// UBLM
-template <>
-__device__ __forceinline__ float
-getScaleProb<float, false>(const float scaleprob, const int K, const float lr_div_dwmin) {
-  return scaleprob;
-};
-
-#ifdef RPU_USE_DOUBLE
-template <>
-__device__ __forceinline__ double
-getScaleProb<double, true>(const double scaleprob, const int K, const double lr_div_dwmin) {
-  return sqrt(lr_div_dwmin / K);
-};
-
-template <>
-__device__ __forceinline__ double
-getScaleProb<double, false>(const double scaleprob, const int K, const double lr_div_dwmin) {
-  return scaleprob;
-};
-
-#endif
-
-#ifdef RPU_USE_FP16
-template <>
-__device__ __forceinline__ half_t
-getScaleProb<half_t, true>(const half_t scaleprob, const int K, const half_t lr_div_dwmin) {
-  return sqrt(lr_div_dwmin / (half_t)K);
-};
-
-template <>
-__device__ __forceinline__ half_t
-getScaleProb<half_t, false>(const half_t scaleprob, const int K, const half_t lr_div_dwmin) {
-  return scaleprob;
-};
-
-#endif
 
 template <bool use_precomputed, typename T> struct SprobGetter {
   static __device__ __forceinline__ T get(const T *sprob_values, int batch_idx, const T fallback) {

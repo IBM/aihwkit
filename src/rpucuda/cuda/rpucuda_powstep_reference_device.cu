@@ -21,7 +21,7 @@ template <typename T> struct UpdateFunctorPowStepReference {
     inv_range = (range != (T)0.0) ? (T)1.0 / range : (T)0.0;
   }
 
-  using FastOne = std::true_type;
+  using CanApplyOne = std::true_type;
 
   __device__ __forceinline__ bool isActive() const { return inv_range != (T)0.0; }
 
@@ -71,7 +71,6 @@ template <typename T> struct UpdateFunctorPowStepReference {
       PulseRng &local_state) {
 
     UNUSED(global_params_count); // fixed
-    UNUSED(global_par);          // fixed
 
     T wmin = par_4.x; // [0]
     T wmax = par_4.z; // [2]
@@ -84,40 +83,13 @@ template <typename T> struct UpdateFunctorPowStepReference {
     w = (w > wmax) ? wmax : w;
     w = (w < wmin) ? wmin : w;
 
-    // negative > 0 means sign < 0 and thus up-direction
-    T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);                //[3] (up), [1] (down)
-    T gamma = (negative > 0) ? ((T)gamma_down_up.y) : ((T)gamma_down_up.x); // [1] (up), [0] (down)
-
-    // up direction: ((wmax - w) / range) ^ gamma
-    // down direction:  ((w - wmin) / range) ^ gamma
-    T bound = (negative > 0) ? wmax : wmin;
-    T inv_signed_range = (negative > 0) ? inv_range : -inv_range;
-
-    // n is larger 0 in any case. Uses a single loop (not unrolled, and no special case for n == 1),
-    // so that the threads of a warp do their pulses together even if their n differs
-#pragma unroll 1
-    for (int i_updates = 0; i_updates < n; i_updates++) {
-      T dw = scale * (T)__powf((bound - w) * inv_signed_range, gamma);
-      if (noise_std_dw > (T)0.0) {
-        T stoch_value = fastNormal(&local_state);
-        stoch_value *= noise_std_dw;
-        w += dw * ((T)1.0 + stoch_value);
-      } else {
-        w += dw;
-      }
-      // better always check both bounds
-      w = (w > wmax) ? wmax : w;
-      w = (w < wmin) ? wmin : w;
-    }
+    applySamePulses(
+        *this, w, n, negative, par_4, gamma_down_up, global_par, noise_std_dw, local_state);
 
     // subtract reference again
     weight = w - ref;
   }
 };
-
-#define ARGS                                                                                       \
-  (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
-   par.getName())
 
 template <typename T>
 pwukpvec_t<T> PowStepReferenceRPUDeviceCuda<T>::getUpdateKernels(
@@ -125,24 +97,12 @@ pwukpvec_t<T> PowStepReferenceRPUDeviceCuda<T>::getUpdateKernels(
 
   pwukpvec_t<T> v;
   const auto &par = getPar();
-  v.push_back(
-      RPU::make_unique<PWUKernelParameterSingleFunctor<T, UpdateFunctorPowStepReference<T>, 1>>
-          ARGS);
-  v.push_back(
-      RPU::make_unique<PWUKernelParameterBatchFunctor<T, UpdateFunctorPowStepReference<T>, 1>>
-          ARGS);
-  v.push_back(
-      RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorPowStepReference<T>, 1>>
-          ARGS);
-  v.push_back(
-      RPU::make_unique<
-          PWUKernelParameterBatchSharedWeightOutputFunctor<T, UpdateFunctorPowStepReference<T>, 1>>
-          ARGS);
+  addFunctorKernels<T, UpdateFunctorPowStepReference<T>, 1>(
+      v, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,
+      par.getName());
 
   return v;
 }
-
-#undef ARGS
 
 template class PowStepReferenceRPUDeviceCuda<float>;
 #ifdef RPU_USE_DOUBLE

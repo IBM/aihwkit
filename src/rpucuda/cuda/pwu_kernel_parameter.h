@@ -343,14 +343,15 @@ DEFINE_PWU_KERNEL_BASE(
 
     int nK32_shared = this->implicit_pulses ? 1 : nK32;
     int reserved_shared_mem = 128 * sizeof(T); // for global pars
-    int sz = (d_size + 31) / 32 * 32 * (x_size + 15) / 16 * 16;
+    int sz = ((d_size + 31) / 32 * 32) * ((x_size + 15) / 16 * 16);
     this->nthreads = MIN(RPU_THREADS_PER_BLOCK_UPDATE, sz);
     this->nthreads = (this->nthreads + 31) / 32 * 32;
     this->nblocks =
         MIN(this->max_block_count, construction_context->getNBlocks(sz, this->nthreads));
     int x_bs = this->nthreads / 32;
     int x_shared_bs = ((x_bs & 1) == 0) ? (x_bs + 1) : x_bs;
-    this->shared_mem_per_batch = (x_shared_bs + 33) * this->sizeof_count * nK32_shared;
+    int d_shared_bs = RPU_UPDATE_D_BLOCK_SIZE + 1; // one more, to avoid bank conflicts
+    this->shared_mem_per_batch = (x_shared_bs + d_shared_bs) * this->sizeof_count * nK32_shared;
     int max_shared_mem = (construction_context->getSharedMemPerBlock() - reserved_shared_mem) /
                          RPU_UPDATE_BLOCKS_PER_SM;
     this->max_batch_load_stride = MAX(max_shared_mem / this->shared_mem_per_batch, 1);
@@ -459,7 +460,7 @@ DEFINE_PWU_KERNEL_BASE(
 
     int nK32_shared = this->implicit_pulses ? 1 : nK32;
     int reserved_shared_mem = 128 * sizeof(T); // for global pars
-    int sz = (d_size + 31) / 32 * 32 * (x_size + 15) / 16 * 16;
+    int sz = ((d_size + 31) / 32 * 32) * ((x_size + 15) / 16 * 16);
     this->nthreads = MIN(RPU_THREADS_PER_BLOCK_UPDATE, sz);
     this->nthreads = (this->nthreads + 31) / 32 * 32;
     this->use_cwo = true;
@@ -467,12 +468,12 @@ DEFINE_PWU_KERNEL_BASE(
         MIN(this->max_block_count, construction_context->getNBlocks(sz, this->nthreads));
     int x_bs = this->nthreads / 32;
     int x_shared_bs = ((x_bs & 1) == 0) ? (x_bs + 1) : x_bs;
-    this->shared_mem_per_batch = (x_shared_bs + 33) * this->sizeof_count * nK32_shared;
+    int d_shared_bs = RPU_UPDATE_D_BLOCK_SIZE + 1; // one more, to avoid bank conflicts
+    this->shared_mem_per_batch = (x_shared_bs + d_shared_bs) * this->sizeof_count * nK32_shared;
     if (this->use_bo64 && up.update_bl_management) {
       this->shared_mem_per_batch += sizeof(uint32_t);
-    }
-    int max_shared_mem = (construction_context->getSharedMemPerBlock() - reserved_shared_mem) /
-                         RPU_UPDATE_BLOCKS_PER_SM;
+    } int max_shared_mem = (construction_context->getSharedMemPerBlock() - reserved_shared_mem) /
+                           RPU_UPDATE_BLOCKS_PER_SM;
     this->max_batch_load_stride = MAX(max_shared_mem / this->shared_mem_per_batch, 1);
     this->shared_mem = this->shared_mem_per_batch * this->max_batch_load_stride;
     this->nstates = this->nthreads * this->nblocks;);
@@ -592,6 +593,32 @@ DEFINE_PWU_KERNEL_PARAMETER(
              nullptr, dev_states));
       }
     });
+
+/********************************************************************************
+ * Helper to add all kernels for a functor. The arguments are the ones of the kernel parameters
+ *********************************************************************************/
+
+template <typename T, typename FunctorT, int gp_count, typename... Args>
+void addFunctorKernels(pwukpvec_t<T> &v, const Args &...args) {
+  v.push_back(RPU::make_unique<PWUKernelParameterSingleFunctor<T, FunctorT, gp_count>>(args...));
+  v.push_back(RPU::make_unique<PWUKernelParameterBatchFunctor<T, FunctorT, gp_count>>(args...));
+  v.push_back(
+      RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, FunctorT, gp_count>>(args...));
+  v.push_back(
+      RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<T, FunctorT, gp_count>>(
+          args...));
+}
+
+// same, but for functors that have a faster version without (persistent) write noise
+template <typename T, template <typename, bool> class FunctorT, int gp_count, typename... Args>
+void addWriteNoiseFunctorKernels(
+    pwukpvec_t<T> &v, const bool has_write_noise, const Args &...args) {
+  if (has_write_noise) {
+    addFunctorKernels<T, FunctorT<T, true>, gp_count>(v, args...);
+  } else {
+    addFunctorKernels<T, FunctorT<T, false>, gp_count>(v, args...);
+  }
+}
 
 /********************************************************************************
  * PWUKernelCounter

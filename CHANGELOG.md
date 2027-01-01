@@ -25,9 +25,10 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 * Reduce the compile time of CUDA builds: include the torch headers only where needed, compile the kernels of `bit_line_maker.cu` in parallel, and disable link-time optimization of the Python bindings
 * CUDA tiles do not wait for the GPU anymore at the end of each forward, backward, and update, as usual in `torch`. The results do not change. Use `analog_tile.non_blocking = False` to get the old behavior back for a tile
-* Speed up CUDA pulsed weight updates while preserving strict per-device pulse order: use a compact per-thread PCG32 PRNG with lockstep Box-Muller normal pairs (opt out with `-DRPU_USE_EXACT_PULSE_NOISE`), compile-time `FastOne` functor specialization for persistent vs. non-persistent write-noise devices, hoisted reference/degenerate-bound handling, compile-time `has_noise` dispatch, coalesced shared-memory batch loading for transposed batches, hoisted chopper periods, and full non-matching weight-output bit skipping when `out_chop_prob == 0`
+* Speed up CUDA pulsed weight updates while preserving strict per-device pulse order: use a compact per-thread PCG32 PRNG with lockstep Box-Muller normal pairs (opt out with `-DRPU_USE_EXACT_PULSE_NOISE`), compile-time `CanApplyOne` functor specialization for persistent vs. non-persistent write-noise devices, hoisted reference/degenerate-bound handling, compile-time `has_noise` dispatch, coalesced shared-memory batch loading for transposed batches, hoisted chopper periods, and full non-matching weight-output bit skipping when `out_chop_prob == 0`
 * Speed up CUDA `DynamicTransfer` (AGAD) and `ChoppedTransfer` (c-TTv2) updates: add a fused direct diagonal readout kernel (`kernelDirectDiagRead`) when flexible-size transfer readout has no IR drop, feed transfer writes directly via `EyeInputIterator` without materializing an identity matrix, use compact 1-D chopper switching probability buffers when `out_chop_prob == 0`, hoist buffer-accumulation parameters in `kernelDynamicTransfer`, and cache `CublasEnvironment` stream and pointer mode
 * Speed up CUDA update preparation kernels: add vectorized `float4`/warp-shuffle reductions in `Maximizer` and `NoiseManager`, fuse `UpdateManagementHelper` scale and `Kc` computation into a single-block kernel, and optimize `BitLineMaker` pulse-train generation
+* The pulse noise on CUDA (`dw_min_std`, `write_noise_std`) never exceeds 4.85 standard deviations, and results with a fixed seed differ from earlier versions. Compile with `-DRPU_USE_EXACT_PULSE_NOISE=ON` to get exact, but slower, normal random numbers
 
 ### Fixed
 
@@ -35,6 +36,13 @@ The format is based on [Keep a Changelog], and this project adheres to
 * Find `OpenBLAS` installed with Homebrew on Apple silicon
 * Transfer threshold of `MixedPrecIntRPUDeviceCuda`, which was too small, so that it transferred more than the CPU version
 * Average of the maximal values (auto scale) on CUDA for a single vector after a larger batch, which wrote beyond the memory of the result
+* Use `update_bl_management` without `update_management` correctly on CUDA, where the two were swapped
+* Apply `out_asymmetry` before adding the output noise on CUDA also for batches, with bound management, and for the read-out of `ChoppedTransferCompound` and `DynamicTransferCompound`, as for single vectors and on the CPU
+* Apply a negative `out_asymmetry` on the CPU, which was ignored
+* Bound management for values below the negative bound: a single vector on CUDA handled `bm_test_negative_bound` the wrong way round, and on the CPU, such a value could hide that an earlier output exceeded the bound
+* Support `PiecewiseStepDevice` in `BufferedTransferCompound`, `ChoppedTransferCompound`, and `DynamicTransferCompound` on CUDA, which stopped with an error
+* Noise of the pulses on CUDA: it was missing for `ConstantStepDevice` if several vectors are packed together (`dw_min_std` up to 0.33), and used uninitialized random states for `write_noise_std` without `dw_min_std`
+* Invalid values (NaN) of `SoftBoundsReferenceDevice` without a step in one direction and of `PowStepReferenceDevice` for weights beyond the bounds, and wrong granularity of `ExpStepDevice`
 * Use the given `PYTHON_EXECUTABLE` in `cmake` if several Python versions are installed
 * Declare all packages needed for compiling (`setuptools`, `wheel`, `ninja`) as dependencies, add `datasets` and `wandb` to the `examples` extra, and add the missing `visualization` and `fitting` extras
 * Evaluate the `CUBLAS_CALL` argument only once and handle all `cublasStatus_t` enum values (silencing `-Wswitch` compiler warnings), and guard `hostRint(double)` with `RPU_USE_DOUBLE` in `rpucuda_chopped_transfer_device.cu`

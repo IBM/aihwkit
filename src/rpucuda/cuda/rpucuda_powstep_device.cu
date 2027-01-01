@@ -13,7 +13,7 @@ namespace RPU {
 
 template <typename T, bool has_write_noise = false> struct UpdateFunctorPowStep {
 
-  using FastOne = std::integral_constant<bool, !has_write_noise>;
+  using CanApplyOne = std::integral_constant<bool, !has_write_noise>;
 
   // the division is costly and thus only done once per weight
   T inv_range = (T)0.0;
@@ -63,8 +63,6 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorPowStep 
 
     UNUSED(global_params_count); // fixed
 
-    T wmin = par_4.x; // [0]
-    T wmax = par_4.z; // [2]
     if (inv_range == (T)0.0) {
       return;
     }
@@ -73,31 +71,8 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorPowStep 
     // needs to be a copy. With a reference, the weight could not be kept in a register
     T w = use_persistent ? persistent_weight : apparent_weight;
 
-    // negative > 0 means sign < 0 and thus up-direction
-    T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);                //[3] (up), [1] (down)
-    T gamma = (negative > 0) ? ((T)gamma_down_up.y) : ((T)gamma_down_up.x); // [1] (up), [0] (down)
-
-    // up direction: ((wmax - w) / range) ^ gamma
-    // down direction:  ((w - wmin) / range) ^ gamma
-    T bound = (negative > 0) ? wmax : wmin;
-    T inv_signed_range = (negative > 0) ? inv_range : -inv_range;
-
-    // n is larger 0 in any case. Uses a single loop (not unrolled, and no special case for n == 1),
-    // so that the threads of a warp do their pulses together even if their n differs
-#pragma unroll 1
-    for (int i_updates = 0; i_updates < n; i_updates++) {
-      T dw = scale * (T)__powf((bound - w) * inv_signed_range, gamma);
-      if (noise_std_dw > (T)0.0) {
-        T stoch_value = fastNormal(&local_state);
-        stoch_value *= noise_std_dw;
-        w += dw * ((T)1.0 + stoch_value);
-      } else {
-        w += dw;
-      }
-      // better always check both bounds
-      w = (w > wmax) ? wmax : w;
-      w = (w < wmin) ? wmin : w;
-    }
+    applySamePulses(
+        *this, w, n, negative, par_4, gamma_down_up, write_noise_std, noise_std_dw, local_state);
 
     // add update write noise onto apparent weight
     if (use_persistent) {
@@ -110,35 +85,17 @@ template <typename T, bool has_write_noise = false> struct UpdateFunctorPowStep 
   }
 };
 
-#define ARGS                                                                                       \
-  (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
-   par.getName())
-
-#define ADD_KERNELS(FUNCTOR)                                                                       \
-  v.push_back(RPU::make_unique<PWUKernelParameterSingleFunctor<T, FUNCTOR, 1>> ARGS);              \
-  v.push_back(RPU::make_unique<PWUKernelParameterBatchFunctor<T, FUNCTOR, 1>> ARGS);               \
-  v.push_back(RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, FUNCTOR, 1>> ARGS);         \
-  v.push_back(                                                                                     \
-      RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<T, FUNCTOR, 1>> ARGS);
-
 template <typename T>
 pwukpvec_t<T> PowStepRPUDeviceCuda<T>::getUpdateKernels(
     int m_batch, int nK32, int use_bo64, bool out_trans, const PulsedUpdateMetaParameter<T> &up) {
 
   pwukpvec_t<T> v;
   const auto &par = getPar();
-  if (par.usesPersistentWeight()) {
-    using F = UpdateFunctorPowStep<T, true>;
-    ADD_KERNELS(F);
-  } else {
-    using F = UpdateFunctorPowStep<T, false>;
-    ADD_KERNELS(F);
-  }
+  addWriteNoiseFunctorKernels<T, UpdateFunctorPowStep, 1>(
+      v, par.usesPersistentWeight(), this->context_, this->x_size_, this->d_size_, m_batch, nK32,
+      use_bo64, out_trans, up, par.getName());
   return v;
 }
-
-#undef ADD_KERNELS
-#undef ARGS
 
 template class PowStepRPUDeviceCuda<float>;
 #ifdef RPU_USE_DOUBLE

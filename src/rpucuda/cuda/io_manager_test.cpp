@@ -602,6 +602,70 @@ TEST_P(IOManagerTestFixture, InputOutputBoundManagementBatch) {
   }
 }
 
+// The asymmetry is applied to the output before the noise is added, as on the CPU. It thus has no
+// effect on the noise, if the output is 0.
+TEST_P(IOManagerTestFixture, OutputNoiseWithAsymmetry) {
+  const num_t noise = 0.1;
+  io.out_noise = noise;
+  io.out_asymmetry = 0.5;
+  io.out_bound = 10.0;
+  io.out_res = -1;
+  io.inp_res = -1;
+  io.noise_management = NoiseManagementType::None;
+  io.bound_management = GetParam() ? BoundManagementType::Iterative : BoundManagementType::None;
+  const int n_repeats = 100;
+
+  for (int m_b : {1, m_batch}) {
+    for (bool trans : {false, true}) {
+      const int size = d_size * m_b;
+      const int n_rounds = m_b == 1 ? n_repeats : 1;
+      double sum = 0.0, square = 0.0;
+      for (int i_round = 0; i_round < n_rounds; i_round++) {
+        curd->setConst((num_t)0.0);
+        iom->initWithInput(curx->getDataConst(), io, x_size, m_b, trans);
+        iom->applyToInput(curx->getDataConst());
+        ASSERT_TRUE(iom->applyToOutputInPlace(curd->getData(), trans));
+        iom->releaseBuffer();
+        context->synchronize();
+        curd->copyTo(rd_res);
+        for (int i = 0; i < size; i++) {
+          sum += (double)rd_res[i];
+          square += (double)rd_res[i] * (double)rd_res[i];
+        }
+      }
+      const double n = (double)size * n_rounds;
+      const double mean = sum / n;
+      const double std_dev = std::sqrt(square / n - mean * mean);
+      // the other order gives a mean of -0.2 * noise and 0.79 * noise for the standard deviation
+      EXPECT_NEAR(mean, 0.0, 6.0 * noise / std::sqrt(n)) << "m_batch " << m_b << " trans " << trans;
+      EXPECT_NEAR(std_dev, noise, 6.0 * noise / std::sqrt(2.0 * n))
+          << "m_batch " << m_b << " trans " << trans;
+    }
+  }
+}
+
+// Values below the negative bound are only ignored if bm_test_negative_bound is not set.
+TEST_P(IOManagerTestFixture, BoundManagementNegativeBound) {
+  io.noise_management = NoiseManagementType::None;
+  io.bound_management = BoundManagementType::Iterative;
+  io.bm_test_negative_bound = GetParam();
+
+  for (int m_b : {1, m_batch}) {
+    for (bool trans : {false, true}) {
+      for (bool positive : {false, true}) {
+        curd->setConst((num_t)(positive ? 2.0 : -2.0) * io.out_bound);
+        context->synchronize();
+        iom->initWithInput(curx->getDataConst(), io, x_size, m_b, trans);
+        iom->applyToInput(curx->getDataConst());
+        const bool success = iom->applyToOutputInPlace(curd->getData(), trans);
+        iom->releaseBuffer();
+        EXPECT_EQ(success, !positive && !GetParam())
+            << "m_batch " << m_b << " trans " << trans << " positive " << positive;
+      }
+    }
+  }
+}
+
 TEST(NoiseManagerEdgeCasesTest, AbsMaxNPSumTrans2DVariableBatch) {
   CudaContext context_container{-1, false};
   CudaContextPtr c = &context_container;
