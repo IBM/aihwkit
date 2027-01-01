@@ -8,6 +8,7 @@
 #include "cuda_util.h"
 #if defined(RPU_TORCH_CUDA_BUFFERS)
 #include <ATen/ATen.h>
+#include <c10/cuda/CUDAStream.h>
 #endif
 
 namespace RPU {
@@ -55,6 +56,7 @@ template <typename T> T *CudaBuffer<T>::get(CudaContextPtr c, size_t size) {
     }
     c->synchronize();
     buffer_ = std::make_shared<TorchBuffer>(TorchBuffer{at::empty(dims, options)});
+    torch_stream_ = c10::cuda::getCurrentCUDAStream(c->getGPUId()).stream();
   }
   tmp_context_ = c;
 #ifdef RPU_DEFINE_CUDA_HALF_ARRAY
@@ -69,13 +71,18 @@ template <typename T> T *CudaBuffer<T>::get(CudaContextPtr c, size_t size) {
 template <typename T> CudaBuffer<T>::CudaBuffer(const CudaBuffer<T> &other) {
   if (other.buffer_) {
     buffer_ = other.buffer_;
+    torch_stream_ = other.torch_stream_;
   }
 }
 
 template <typename T> void CudaBuffer<T>::release() {
   // explicitly delete to save memory (memory is cached in torch)
   if (tmp_context_ != nullptr) {
-    tmp_context_->synchronize();
+    // Torch gives the memory only to later work on the stream it was allocated for. Thus, no need
+    // to wait for the work that still uses the buffer if it is on the same stream.
+    if (tmp_context_->getStream() != torch_stream_) {
+      tmp_context_->synchronize();
+    }
     buffer_ = nullptr;
     tmp_context_ = nullptr;
   }
@@ -147,6 +154,9 @@ template <typename T> CudaBuffer<T> &CudaBuffer<T>::operator=(CudaBuffer<T> &&ot
 
   const std::lock_guard<std::recursive_mutex> lock(other.mutex_);
   buffer_ = std::move(other.buffer_);
+#if defined(RPU_TORCH_CUDA_BUFFERS)
+  torch_stream_ = other.torch_stream_;
+#endif
   return *this;
 }
 

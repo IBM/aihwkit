@@ -69,11 +69,14 @@ public:
   inline void getDMaxValues(T *dest) const { d_maximizer_->copyMaxValuesToHost(dest); };
 
   void getAverageAbsMax(T &m_x, T &m_d, int m_batch) const;
+  /* Same, but without waiting: copies the two sums over the batch */
+  void copySumAbsMaxToHost(CudaHostValues<T> &host_values, int m_batch) const;
   void getAverageLogAbsMax(T &m_x, T &m_d, int m_batch) const;
   void getAbsMax(T &m_x, T &m_d, int m_batch) const;
 
 private:
   void initializeBuffers(int m_batch);
+  void computeSumAbsMax(int m_batch) const;
 
   CudaContextPtr context_ = nullptr;
 

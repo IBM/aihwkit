@@ -18,12 +18,12 @@ It thus has a different result as soon as the order of the pulses on a device is
 from collections import defaultdict
 from itertools import product
 from math import erfc, sqrt
-from typing import Any, Dict, NamedTuple, Tuple
+from typing import Any, Dict, List, NamedTuple, Tuple
 from unittest import SkipTest, TestCase
 
 import numpy as np
 from parameterized import parameterized
-from torch import device as torch_device, from_numpy, manual_seed
+from torch import Tensor, device as torch_device, from_numpy, manual_seed, zeros
 
 from aihwkit.simulator.configs import (
     ChoppedTransferCompound,
@@ -614,6 +614,108 @@ class TransferUpdateKernelTest(TestCase):
         for shift, axis in product([1, 2, 16, 32], [0, 1]):
             correlation = np.mean(noise * np.roll(noise, shift, axis=axis))
             self.assertLess(abs(correlation), 5 / np.sqrt(noise.size))
+
+
+class HostValuesTest(TestCase):
+    """Updates do not wait for the GPU, also where the host needs a result of the last update."""
+
+    @parameterized.expand(product(["agad", "cttv2"], ["cpu", "cuda"]), name_func=case_name)
+    def test_auto_scale(self, algorithm: str, device: str) -> None:
+        """The number of pulses is scaled with the average maximum of the inputs so far."""
+        # pylint: disable=too-many-locals
+        use_cuda = device == "cuda"
+        if use_cuda and not cuda.is_compiled():
+            raise SkipTest("not compiled with CUDA support")
+
+        shape, m_batch, max_pulses, fast_lr, momentum = (128, 128), 64, 20, 0.1, 0.5
+        setup = Setup(algorithm, use_cuda, max_pulses, 10**6, False, 0.0, 0.0, management=True)
+        rpu_config = create_rpu_config(setup._replace(w_max=1e4, synapse="constant"))
+        rpu_config.device.unit_cell_devices[0].w_min = -1e4
+        rpu_config.device.auto_scale = True
+        rpu_config.device.auto_momentum = momentum
+        rpu_config.device.fast_lr = fast_lr
+        manual_seed(4321)
+        analog_tile = AnalogTileWithoutPeriphery(*shape, rpu_config)
+        if use_cuda:
+            analog_tile = analog_tile.cuda()
+        analog_tile.set_learning_rate(1.0)
+
+        def get_fast_weight() -> float:
+            return analog_tile.get_hidden_parameters()["hidden_weights_0"].mean().item()
+
+        def get_average(name: str) -> float:
+            state = analog_tile.tile.dump_extra()
+            (value,) = [value for key, value in state.items() if key.endswith("." + name)]
+            return float(np.ravel(value)[0])
+
+        m_x, last = 0.0, get_fast_weight()
+        for i, x_max in enumerate([1.0, 2.0, 2.0, 1.0, 0.5, 1.0, 2.0, 1.0]):
+            x_input = np.full((m_batch, shape[1]), x_max, dtype=np.float32)
+            d_input = np.full((m_batch, shape[0]), -1.0, dtype=np.float32)
+            analog_tile.tile.update(
+                from_numpy(x_input).to(device), from_numpy(d_input).to(device), False
+            )
+            # the CPU version averages for each vector, before it is used
+            n_pulses, tau = 0.0, (1 - momentum) / (1 if use_cuda else m_batch)
+            for _ in range(1 if use_cuda else m_batch):
+                new_m_x = (1 - tau) * m_x + tau * x_max if m_x > 0 else x_max
+                n_pulses += fast_lr * max_pulses * x_max / ((m_x or 1.0) if use_cuda else new_m_x)
+                m_x = new_m_x
+            n_pulses *= m_batch if use_cuda else 1
+            # reading the weights might already finish the update, thus not in every step
+            if i % 2 == 1:
+                np.testing.assert_allclose(get_average("m_x"), m_x, rtol=1e-5)
+                np.testing.assert_allclose(get_average("m_d"), 1.0, rtol=1e-5)
+            weight = get_fast_weight()
+            np.testing.assert_allclose((weight - last) / DW_MIN, n_pulses, rtol=0.05)
+            last = weight
+
+    @parameterized.expand(product(["agad", "cttv2"], ["cpu", "cuda"], [1, 8]), name_func=case_name)
+    def test_non_blocking(self, algorithm: str, device: str, m_batch: int) -> None:
+        """Same result if neither forward, backward, nor update waits for the GPU.
+
+        Also writes to the slow matrix C. All pulse probabilities are 0 or 1, so that there is no
+        randomness.
+        """
+        use_cuda = device == "cuda"
+        if use_cuda and not cuda.is_compiled():
+            raise SkipTest("not compiled with CUDA support")
+
+        shape = (256, 192) if use_cuda else (32, 16)
+        n_updates = 5 * 5 * shape[1] // m_batch  # every column of A is read 5 times
+        setup = Setup(algorithm, use_cuda, dtod=0.0, management=True)
+        rpu_config = create_rpu_config(setup)
+        rpu_config.device.buffer_granularity = 1.0
+        rpu_config.device.step = 2.0  # pulse probability above 1
+        rpu_config.forward = IOParameters(is_perfect=True)
+        rpu_config.backward = IOParameters(is_perfect=True)
+
+        def train(non_blocking: bool) -> List[Tensor]:
+            manual_seed(4321)
+            rng = np.random.default_rng(4321)
+            tile = AnalogTileWithoutPeriphery(*shape, rpu_config)
+            if use_cuda:
+                tile = tile.cuda()
+            tile.set_learning_rate(1.0)
+            tile.tile.set_weights(zeros(shape))
+            outputs: List[Tensor] = []
+            for i in range(n_updates):
+                x_input = from_numpy(rng.choice([-1.5, 0, 1.5], (m_batch, shape[1]))).float()
+                d_input = from_numpy(rng.choice([-1.5, 0, 1.5], (m_batch, shape[0]))).float()
+                x_input, d_input = x_input.to(device), d_input.to(device)
+                if i % 20 == 0:
+                    outputs += [
+                        tile.tile.forward(x_input, False, False, False, False, non_blocking),
+                        tile.tile.backward(d_input, False, False, False, non_blocking),
+                    ]
+                tile.tile.update(x_input, d_input, False, False, False, non_blocking)
+            params = tile.get_hidden_parameters()
+            weights = tile.tile.get_weights()
+            self.assertGreater(weights.abs().max().item(), DW_MIN)
+            return outputs + [weights] + [params[key] for key in sorted(params)]
+
+        for value, expected in zip(train(True), train(False)):
+            np.testing.assert_allclose(value.cpu().numpy(), expected.cpu().numpy(), atol=1e-6)
 
 
 class SparseUpdateKernelTest(TestCase):

@@ -37,8 +37,10 @@ ChoppedTransferRPUDeviceCuda<T>::ChoppedTransferRPUDeviceCuda(
   if (other.cwo_) {
     cwo_ = RPU::make_unique<ChoppedWeightOutput<T>>(*other.cwo_);
   }
+  other.finishAutoScale();
   m_x_ = other.m_x_;
   m_d_ = other.m_d_;
+  d_sparsity_ = other.d_sparsity_;
 
   this->context_->synchronizeDevice();
 };
@@ -69,6 +71,13 @@ ChoppedTransferRPUDeviceCuda<T>::operator=(ChoppedTransferRPUDeviceCuda<T> &&oth
   cwo_ = std::move(other.cwo_);
   m_x_ = other.m_x_;
   m_d_ = other.m_d_;
+  d_sparsity_ = other.d_sparsity_;
+  h_sum_abs_max_ = std::move(other.h_sum_abs_max_);
+  h_d_noz_ = std::move(other.h_d_noz_);
+  pending_abs_max_m_batch_ = other.pending_abs_max_m_batch_;
+  other.pending_abs_max_m_batch_ = 0;
+  pending_d_noz_m_batch_ = other.pending_d_noz_m_batch_;
+  other.pending_d_noz_m_batch_ = 0;
 
   return *this;
 };
@@ -92,6 +101,7 @@ void ChoppedTransferRPUDeviceCuda<T>::populateFrom(const AbstractRPUDevice<T> &r
   const auto &par = getPar();
   par.checkSupported();
 
+  finishAutoScale(); // earlier values are not used anymore
   m_x_ = rpu_device.getMx();
   m_d_ = rpu_device.getMd();
 
@@ -125,6 +135,8 @@ void ChoppedTransferRPUDeviceCuda<T>::dumpExtra(RPU::state_t &extra, const std::
 
   BufferedTransferRPUDeviceCuda<T>::dumpExtra(extra, prefix);
 
+  finishAutoScale();
+
   RPU::state_t state;
   RPU::insert(state, "m_x", m_x_);
   RPU::insert(state, "m_d", m_d_);
@@ -142,6 +154,7 @@ void ChoppedTransferRPUDeviceCuda<T>::loadExtra(
   BufferedTransferRPUDeviceCuda<T>::loadExtra(extra, prefix, strict);
   auto state = RPU::selectWithPrefix(extra, prefix);
 
+  finishAutoScale(); // earlier values are not used anymore
   RPU::load(state, "m_x", m_x_, strict);
   RPU::load(state, "m_d", m_d_, strict);
   RPU::load(state, "d_sparsity", d_sparsity_, strict);
@@ -559,6 +572,7 @@ T ChoppedTransferRPUDeviceCuda<T>::getPulseCountLearningRate(
 
   if (par.auto_scale && par.fast_lr > (T)0.0) {
 
+    finishAutoScale();
     T transfer_every = (T)this->getTransferEvery(0, current_m_batch, up);
     out_count_lr = par.getPulseCountAutoLR(
         m_x_, m_d_, d_sparsity_, this->rpucuda_device_vec_[0]->getWeightGranularity(),
@@ -625,6 +639,45 @@ pwukpvec_t<T> ChoppedTransferRPUDeviceCuda<T>::getUpdateKernels(
 
 /*********************************************************************************/
 template <typename T>
+void ChoppedTransferRPUDeviceCuda<T>::startAutoScale(
+    const BitLineMaker<T> *blm, int m_batch, bool d_sparsity) {
+
+  finishAutoScale(); // in case the last values have not been used
+
+  if (getPar().auto_scale) {
+    if (!h_sum_abs_max_) {
+      h_sum_abs_max_ = RPU::make_unique<CudaHostValues<T>>(this->context_, 2);
+    }
+    blm->copySumAbsMaxToHost(*h_sum_abs_max_);
+    pending_abs_max_m_batch_ = m_batch;
+  }
+  if (d_sparsity) {
+    if (!h_d_noz_) {
+      h_d_noz_ = RPU::make_unique<CudaHostValues<uint32_t>>(this->context_, 1);
+    }
+    blm->copyDNozToHost(*h_d_noz_);
+    pending_d_noz_m_batch_ = m_batch;
+  }
+}
+
+template <typename T> void ChoppedTransferRPUDeviceCuda<T>::finishAutoScale() const {
+
+  if (pending_abs_max_m_batch_ > 0) {
+    const T *sum_abs_max = h_sum_abs_max_->wait();
+    const T m_batch = (T)pending_abs_max_m_batch_;
+    getPar().updateAutoScale(m_x_, sum_abs_max[0] / m_batch, 1);
+    getPar().updateAutoScale(m_d_, sum_abs_max[1] / m_batch, 1);
+    pending_abs_max_m_batch_ = 0;
+  }
+  if (pending_d_noz_m_batch_ > 0) {
+    const T d_noz = (T)h_d_noz_->wait()[0];
+    getPar().updateAutoScale(d_sparsity_, d_noz / (T)(pending_d_noz_m_batch_ * this->d_size_), 1);
+    pending_d_noz_m_batch_ = 0;
+  }
+}
+
+/*********************************************************************************/
+template <typename T>
 void ChoppedTransferRPUDeviceCuda<T>::runUpdateKernel(
     pwukp_t<T> kpars,
     CudaContextPtr up_context,
@@ -685,17 +738,8 @@ void ChoppedTransferRPUDeviceCuda<T>::runUpdateKernel(
     cwo_->releaseBuffers();
     return;
   }
-  if (par.auto_scale) {
-    T abs_m_x;
-    T abs_m_d;
-    blm->getAverageAbsMax(abs_m_x, abs_m_d); // this will sync...
-    par.updateAutoScale(m_x_, abs_m_x, 1);
-    par.updateAutoScale(m_d_, abs_m_d, 1);
-  }
-  if (up.d_sparsity) {
-    T d_sparsity = blm->getAverageDSparsity(); // this will sync
-    par.updateAutoScale(d_sparsity_, d_sparsity, 1);
-  }
+  // does not wait, so that the kernels of the transfer can be started in the meantime
+  startAutoScale(blm, m_batch, up.d_sparsity);
 
   // let CWO do the counting
   this->current_update_idx_ = cwo_->getCounter();

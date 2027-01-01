@@ -5,6 +5,7 @@
  */
 
 #pragma once
+#include <cuda_runtime.h>
 #include <memory>
 #include <mutex>
 
@@ -38,6 +39,7 @@ public:
     swap(a.buffer_, b.buffer_);
 #if defined RPU_TORCH_CUDA_BUFFERS
     swap(a.tmp_context_, b.tmp_context_);
+    swap(a.torch_stream_, b.torch_stream_);
 #endif
   }
 
@@ -50,6 +52,7 @@ private:
 #if defined RPU_TORCH_CUDA_BUFFERS
   std::shared_ptr<TorchBuffer> buffer_ = nullptr;
   CudaContextPtr tmp_context_ = nullptr;
+  cudaStream_t torch_stream_ = nullptr; // stream that torch uses for the memory of the buffer
 #else
   std::unique_ptr<CudaArray<T>> buffer_ = nullptr;
 #endif

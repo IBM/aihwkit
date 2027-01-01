@@ -105,6 +105,9 @@ public:
 
   UpdateManagementHelper<T> *getUmh() const { return &*umh_; };
   void getAverageAbsMax(T &m_x, T &m_d) const;
+  /* The same values without waiting (sum over the batch, number of non-zeros) */
+  void copySumAbsMaxToHost(CudaHostValues<T> &host_values) const;
+  void copyDNozToHost(CudaHostValues<uint32_t> &host_values) const;
   void getAverageLogAbsMax(T &m_x, T &m_d) const;
   void getAbsMax(T &m_x, T &m_d) const;
   void dumpExtra(RPU::state_t &extra, const std::string prefix);

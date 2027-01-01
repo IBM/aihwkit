@@ -1931,6 +1931,22 @@ template <typename T> void BitLineMaker<T>::getAverageAbsMax(T &m_x, T &m_d) con
   umh_->getAverageAbsMax(m_x, m_d, current_m_batch_);
 }
 
+template <typename T>
+void BitLineMaker<T>::copySumAbsMaxToHost(CudaHostValues<T> &host_values) const {
+  if (!current_um_ || !umh_) {
+    RPU_FATAL("SumAbsMax needs update management to be turned on.");
+  }
+  umh_->copySumAbsMaxToHost(host_values, current_m_batch_);
+}
+
+template <typename T>
+void BitLineMaker<T>::copyDNozToHost(CudaHostValues<uint32_t> &host_values) const {
+  if (!current_d_sparsity_) {
+    RPU_FATAL("The number of non-zeros needs 'd_sparsity' to be turned on.");
+  }
+  host_values.copyFromDevice(dev_d_noz_->getData(), 1);
+}
+
 template <typename T> T BitLineMaker<T>::getAverageDSparsity() const {
   if (!current_d_sparsity_) {
     RPU_FATAL("Average D sparsity needs 'd_sparsity' to be turned on.");

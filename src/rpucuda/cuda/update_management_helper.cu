@@ -572,6 +572,33 @@ kagg_t UpdateManagementHelper<T>::getKnValue(bool ublm, int m_batch, int K) cons
   return Kn;
 }
 
+template <typename T> void UpdateManagementHelper<T>::computeSumAbsMax(int m_batch) const {
+
+  size_t ssz = dev_sumabsmax_temp_storage_->getSize();
+  CUDA_CALL(
+      RPU_CUB_NS_QUALIFIER DeviceReduce::Sum(
+          (void *)dev_sumabsmax_temp_storage_->getData(), ssz, x_maximizer_->getMaxValues(),
+          dev_sumabsmax_value_->getData(), m_batch, context_->getStream()));
+  CUDA_CALL(
+      RPU_CUB_NS_QUALIFIER DeviceReduce::Sum(
+          (void *)dev_sumabsmax_temp_storage_->getData(), ssz, d_maximizer_->getMaxValues(),
+          dev_sumabsmax_value_->getData() + 1, m_batch, context_->getStream()));
+}
+
+template <typename T>
+void UpdateManagementHelper<T>::copySumAbsMaxToHost(
+    CudaHostValues<T> &host_values, int m_batch) const {
+  // CAUTION needs computeKandScaleValues to be called !
+
+  if (m_batch == 1) {
+    host_values.copyFromDevice(x_maximizer_->getMaxValues(), 1, 0);
+    host_values.copyFromDevice(d_maximizer_->getMaxValues(), 1, 1);
+    return;
+  }
+  computeSumAbsMax(m_batch);
+  host_values.copyFromDevice(dev_sumabsmax_value_->getData(), 2);
+}
+
 template <typename T>
 void UpdateManagementHelper<T>::getAverageAbsMax(T &m_x, T &m_d, int m_batch) const {
   // CAUTION needs computeKandScaleValues to be called !
@@ -582,16 +609,8 @@ void UpdateManagementHelper<T>::getAverageAbsMax(T &m_x, T &m_d, int m_batch) co
     return;
   }
 
-  // first compute the average of the max over batch
-  size_t ssz = dev_sumabsmax_temp_storage_->getSize();
-  CUDA_CALL(
-      RPU_CUB_NS_QUALIFIER DeviceReduce::Sum(
-          (void *)dev_sumabsmax_temp_storage_->getData(), ssz, x_maximizer_->getMaxValues(),
-          dev_sumabsmax_value_->getData(), m_batch, context_->getStream()));
-  CUDA_CALL(
-      RPU_CUB_NS_QUALIFIER DeviceReduce::Sum(
-          (void *)dev_sumabsmax_temp_storage_->getData(), ssz, d_maximizer_->getMaxValues(),
-          dev_sumabsmax_value_->getData() + 1, m_batch, context_->getStream()));
+  // compute the average of the max over batch
+  computeSumAbsMax(m_batch);
   T result[2];
   dev_sumabsmax_value_->copyTo(result);
   m_x = result[0] / (T)m_batch;

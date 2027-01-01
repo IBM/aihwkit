@@ -495,6 +495,48 @@ private:
 };
 
 /****************************************************/
+/* A few values that are copied to the host without waiting for the device. The values are available
+   after wait(), which only waits for the work on the stream up to the last copy. */
+template <typename T> class CudaHostValues {
+
+public:
+  explicit CudaHostValues(CudaContextPtr c, int n) : size_(n), context_(c) {
+    context_->enforceDeviceId();
+    CUDA_CALL(cudaMallocHost((void **)&values_, n * sizeof(T)));
+    CUDA_CALL(cudaEventCreate(&event_));
+  };
+  ~CudaHostValues() {
+    cudaEventSynchronize(event_);
+    cudaEventDestroy(event_);
+    cudaFreeHost(values_);
+  };
+  CudaHostValues(const CudaHostValues<T> &) = delete;
+  CudaHostValues<T> &operator=(const CudaHostValues<T> &) = delete;
+
+  /* Note: values of an earlier copy have to be read before (see wait) */
+  void copyFromDevice(const T *device_array, int n, int offset = 0) {
+    if (offset + n > size_) {
+      RPU_FATAL("Too many values.");
+    }
+    auto s = context_->getStream();
+    CUDA_CALL(
+        cudaMemcpyAsync(values_ + offset, device_array, n * sizeof(T), cudaMemcpyDeviceToHost, s));
+    CUDA_CALL(cudaEventRecord(event_, s));
+  };
+
+  const T *wait() const {
+    CUDA_CALL(cudaEventSynchronize(event_));
+    return values_;
+  };
+
+private:
+  T *values_ = nullptr;
+  int size_ = 0;
+  cudaEvent_t event_ = nullptr;
+  CudaContextPtr context_ = nullptr;
+};
+
+/****************************************************/
 void resetCuda(int gpu_id = -1);
 
 void curandSetup(CudaArray<curandState_t> &, unsigned long long rseed = 0, bool same_seed = false);
