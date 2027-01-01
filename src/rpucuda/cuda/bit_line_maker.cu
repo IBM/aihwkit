@@ -1461,25 +1461,25 @@ template <typename T> T *BitLineMaker<T>::getDData() const {
 
 template <typename T> uint32_t *BitLineMaker<T>::getXCountsData() const {
   return (format_ == BLMOutputFormat::UI32 || format_ == BLMOutputFormat::UI32BO64)
-             ? dev_x_counts_->getData()
+             ? dev_counts_->getData()
              : nullptr;
 };
 
 template <typename T> uint32_t *BitLineMaker<T>::getDCountsData() const {
   return (format_ == BLMOutputFormat::UI32 || format_ == BLMOutputFormat::UI32BO64)
-             ? dev_d_counts_->getData()
+             ? dev_counts_->getData() + getDCountsOffset(*dev_counts_)
              : nullptr;
 };
 
 template <typename T> uint64_t *BitLineMaker<T>::getXCountsBo64Data() const {
   return (format_ == BLMOutputFormat::BO64 || format_ == BLMOutputFormat::UI32BO64)
-             ? dev_x_counts_bo64_->getData()
+             ? dev_counts_bo64_->getData()
              : nullptr;
 };
 
 template <typename T> uint64_t *BitLineMaker<T>::getDCountsBo64Data() const {
   return (format_ == BLMOutputFormat::BO64 || format_ == BLMOutputFormat::UI32BO64)
-             ? dev_d_counts_bo64_->getData()
+             ? dev_counts_bo64_->getData() + getDCountsOffset(*dev_counts_bo64_)
              : nullptr;
 };
 
@@ -1491,32 +1491,54 @@ template <typename T> int BitLineMaker<T>::getBo64Batch(int m_batch) const {
   return umh_->getBo64Batch(m_batch, current_BL_);
 };
 
+template <typename T>
+template <typename count_t>
+void BitLineMaker<T>::splitCountsToHost(
+    std::vector<count_t> &x_counts,
+    std::vector<count_t> &d_counts,
+    const CudaArray<count_t> &dev_counts) const {
+  std::vector<count_t> counts = dev_counts.cpu();
+  auto middle = counts.begin() + getDCountsOffset(dev_counts);
+  x_counts.assign(counts.begin(), middle);
+  d_counts.assign(middle, counts.end());
+}
+
+template <typename T>
+template <typename count_t>
+void BitLineMaker<T>::copyCountsToHost(
+    count_t *dest, const CudaArray<count_t> &dev_counts, bool use_x) const {
+  std::vector<count_t> x_counts, d_counts;
+  splitCountsToHost(x_counts, d_counts, dev_counts);
+  const auto &counts = use_x ? x_counts : d_counts;
+  std::copy(counts.begin(), counts.end(), dest);
+}
+
 template <typename T> void BitLineMaker<T>::copyXCountsToHost(uint32_t *dest) const {
   if (!(format_ == BLMOutputFormat::UI32 || format_ == BLMOutputFormat::UI32BO64)) {
     RPU_FATAL("Wrong format!");
   }
-  dev_x_counts_->copyTo(dest);
+  copyCountsToHost(dest, *dev_counts_, true);
 };
 
 template <typename T> void BitLineMaker<T>::copyDCountsToHost(uint32_t *dest) const {
   if (!(format_ == BLMOutputFormat::UI32 || format_ == BLMOutputFormat::UI32BO64)) {
     RPU_FATAL("Wrong format!");
   }
-  dev_d_counts_->copyTo(dest);
+  copyCountsToHost(dest, *dev_counts_, false);
 };
 
 template <typename T> void BitLineMaker<T>::copyXCountsBo64ToHost(uint64_t *dest) const {
   if (!(format_ == BLMOutputFormat::BO64 || format_ == BLMOutputFormat::UI32BO64)) {
     RPU_FATAL("Wrong format!");
   }
-  dev_x_counts_bo64_->copyTo(dest);
+  copyCountsToHost(dest, *dev_counts_bo64_, true);
 };
 
 template <typename T> void BitLineMaker<T>::copyDCountsBo64ToHost(uint64_t *dest) const {
   if (!(format_ == BLMOutputFormat::BO64 || format_ == BLMOutputFormat::UI32BO64)) {
     RPU_FATAL("Wrong format!");
   }
-  dev_d_counts_bo64_->copyTo(dest);
+  copyCountsToHost(dest, *dev_counts_bo64_, false);
 };
 
 template <typename T>
@@ -1533,8 +1555,8 @@ void BitLineMaker<T>::initializeBLBuffers(int m_batch, int BL, int use_bo64, boo
   } else {
     int nK32 = BL / 32 + 1; // equivalent to ((BL+1) + 31)/32
     if (format_ == BLMOutputFormat::UI32 || format_ == BLMOutputFormat::UI32BO64) {
-      dev_d_counts_ = RPU::make_unique<CudaArray<uint32_t>>(context_, d_size_ * (nK32)*m_batch);
-      dev_x_counts_ = RPU::make_unique<CudaArray<uint32_t>>(context_, x_size_ * (nK32)*m_batch);
+      dev_counts_ =
+          RPU::make_unique<CudaArray<uint32_t>>(context_, (x_size_ + d_size_) * nK32 * m_batch);
     }
 
     if (format_ == BLMOutputFormat::BO64 || format_ == BLMOutputFormat::UI32BO64) {
@@ -1542,8 +1564,8 @@ void BitLineMaker<T>::initializeBLBuffers(int m_batch, int BL, int use_bo64, boo
         RPU_INFO("nk32 " << nK32 << ", BL " << BL);
         RPU_FATAL("BL>31 is not supported for BO64");
       }
-      dev_d_counts_bo64_ = RPU::make_unique<CudaArray<uint64_t>>(context_, d_size_ * m_batch);
-      dev_x_counts_bo64_ = RPU::make_unique<CudaArray<uint64_t>>(context_, x_size_ * m_batch);
+      dev_counts_bo64_ =
+          RPU::make_unique<CudaArray<uint64_t>>(context_, (x_size_ + d_size_) * m_batch);
     }
   }
 
@@ -1666,8 +1688,7 @@ void BitLineMaker<T>::getAccCountsDebug(
     std::vector<uint32_t> tmp_x;
     std::vector<uint32_t> tmp_d;
 
-    dev_x_counts_->copyTo(tmp_x);
-    dev_d_counts_->copyTo(tmp_d);
+    splitCountsToHost(tmp_x, tmp_d, *dev_counts_);
 
     int nK32 = getNK32Current();
 
@@ -1756,12 +1777,10 @@ void BitLineMaker<T>::getAccCountsDebug(
     std::vector<uint32_t> d_counts_32;
 
     if (format_ == BLMOutputFormat::UI32BO64) {
-      dev_x_counts_->copyTo(x_counts_32);
-      dev_d_counts_->copyTo(d_counts_32);
+      splitCountsToHost(x_counts_32, d_counts_32, *dev_counts_);
     }
 
-    dev_x_counts_bo64_->copyTo(x_counts);
-    dev_d_counts_bo64_->copyTo(d_counts);
+    splitCountsToHost(x_counts, d_counts, *dev_counts_bo64_);
     std::vector<kagg_t> Kc_values(current_m_batch_ + 1);
 
     if (current_ublm_) {
@@ -1904,8 +1923,8 @@ template <typename T> void BitLineMaker<T>::getCountsDebug(uint32_t *x_counts, u
     RPU_FATAL("Wrong format output requested!");
   }
 
-  dev_x_counts_->copyTo(x_counts);
-  dev_d_counts_->copyTo(d_counts);
+  copyXCountsToHost(x_counts);
+  copyDCountsToHost(d_counts);
 }
 
 template <typename T> void BitLineMaker<T>::getFPCounts(T *x_counts, T *d_counts) {
@@ -2108,8 +2127,7 @@ void BitLineMaker<T>::makeCounts(
     if (use_bo64 == 1) {
 
       // need to set buffers to zero
-      dev_x_counts_bo64_->setConst(0);
-      dev_d_counts_bo64_->setConst(0);
+      dev_counts_bo64_->setConst(0);
 
       kagg_t *Kc_values = nullptr;
       kagg_t *Kn = nullptr;
@@ -2121,28 +2139,27 @@ void BitLineMaker<T>::makeCounts(
       RPU_BLM_SWITCH_TRANS_TEMPLATE_UM(
           x_trans, d_trans, out_trans, current_um_, current_ublm_,
           kernelUpdateGetCountsBatch_SimpleLoop2,
-          (x_in, x_size_, B, dev_x_counts_bo64_->getData(), d_in, d_size_, A,
-           dev_d_counts_bo64_->getData(), dev_d_noz, current_BL_ + 1, m_batch, random_states, res,
-           sr, scale_values, K_values, lr / weight_granularity, Kc_values, Kn));
+          (x_in, x_size_, B, getXCountsBo64Data(), d_in, d_size_, A, getDCountsBo64Data(),
+           dev_d_noz, current_BL_ + 1, m_batch, random_states, res, sr, scale_values, K_values,
+           lr / weight_granularity, Kc_values, Kn));
     } else {
 
       // need to set buffers to zero for zero short-cut
-      dev_x_counts_->setConst(0);
-      dev_d_counts_->setConst(0);
+      dev_counts_->setConst(0);
 
       RPU_BLM_SWITCH_TRANS_TEMPLATE_UM(
           x_trans, d_trans, out_trans, current_um_, current_ublm_,
           kernelUpdateGetCountsBatch_SimpleLoop2,
-          (x_in, x_size_, B, dev_x_counts_->getData(), d_in, d_size_, A, dev_d_counts_->getData(),
-           dev_d_noz, current_BL_ + 1, m_batch, context_->getRandomStates(nthreads_ * nblocks), res,
-           sr, scale_values, K_values, lr / weight_granularity));
+          (x_in, x_size_, B, getXCountsData(), d_in, d_size_, A, getDCountsData(), dev_d_noz,
+           current_BL_ + 1, m_batch, context_->getRandomStates(nthreads_ * nblocks), res, sr,
+           scale_values, K_values, lr / weight_granularity));
     }
 
     // translate to BO64 if necessary
     if (use_bo64 > 1) {
       umh_->translateTransToBatchOrder64(
-          dev_x_counts_bo64_->getData(), dev_d_counts_bo64_->getData(), dev_x_counts_->getData(),
-          dev_d_counts_->getData(), m_batch, current_BL_, current_ublm_);
+          getXCountsBo64Data(), getDCountsBo64Data(), getXCountsData(), getDCountsData(), m_batch,
+          current_BL_, current_ublm_);
     }
 
     // TODO: check this debug code
@@ -2152,7 +2169,7 @@ void BitLineMaker<T>::makeCounts(
     //            RPU::math::copyWithIterator(context_, dev_d.getData(), d_in, d_size_);
     //            context_->synchronizeDevice(); test_helper::checkCounts(
     //                dev_x.getData(), x_size_, dev_d.getData(), d_size_, current_BL_, A, B,
-    //                &*dev_x_counts_, &*dev_d_counts_);
+    //                getXCountsData(), getDCountsData());
     //            context_->synchronizeDevice(););
   } break;
 

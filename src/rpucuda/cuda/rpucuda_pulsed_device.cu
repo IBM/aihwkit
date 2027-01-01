@@ -428,6 +428,10 @@ void PulsedRPUDeviceCuda<T>::resetCols(T *weights, int start_col, int n_cols_in,
   bool with_flag = false;
   bool with_nrnd = false;
 
+  if (this->rnd_context_ != nullptr) {
+    // the previous reset might still use the random numbers, which are generated on another stream
+    this->rnd_context_->recordWaitEvent(this->context_->getStream());
+  }
   if (getPar().reset_std > (T)0.0) {
     if (this->dev_reset_nrnd_ == nullptr) {
       this->initResetRnd();

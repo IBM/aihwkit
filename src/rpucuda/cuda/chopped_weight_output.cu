@@ -18,8 +18,11 @@
 
 namespace RPU {
 
+#define RPU_CWO_SINGLE_BLOCK_MAX_BATCH 8192
+
 __global__ void kernelCreateWeightOutputSignalsUBLMBO64(
     uint32_t *weight_output_signals,
+    const int signals_size,
     const int m_batch,
     const int batch_start,
     const int every,
@@ -27,7 +30,13 @@ __global__ void kernelCreateWeightOutputSignalsUBLMBO64(
 
   // only for ublm == true needed
   // weight_output_signals: need to be of size: getBo64Batch(m_batch)
-  // weight_output_signals: need to be ZEROED before running this kernel.
+  // weight_output_signals: need to be ZEROED before running this kernel if there is more than one
+  // block. A single block does it here, which saves a call.
+
+  if (gridDim.x == 1) {
+    RPU_CUDA_1D_KERNEL_LOOP(i, signals_size) { weight_output_signals[i] = 0; }
+    __syncthreads();
+  }
 
   RPU_CUDA_1D_KERNEL_LOOP(i_batch, m_batch) {
     // since end position will be coded (but Kc has the start pos),
@@ -40,13 +49,11 @@ __global__ void kernelCreateWeightOutputSignalsUBLMBO64(
     int last_bit_pos = Kc_end & 0x1f; // this is pos of last bit
     bool weight_output_if = (every > 0) ? ((i_batch + batch_start + 1) % every) == 0 : false;
 
-    uint32_t bitwise = 0;
     if (weight_output_if) {
       // printf("WO SIGNAL [BS %d, EV %d]: B %d (bit pos %d)\n", batch_start, every, (int)i_batch,
       // last_bit_pos);
-      bitwise = (uint32_t)0x00000001 << last_bit_pos;
+      atomicOr(&weight_output_signals[iB], (uint32_t)0x00000001 << last_bit_pos);
     }
-    atomicOr(&weight_output_signals[iB], bitwise);
   }
 }
 
@@ -372,18 +379,19 @@ void ChoppedWeightOutput<T>::makeWeightOutputChoppers(const BitLineMaker<T> *blm
 
   if (blm->usesBo64() && blm->getCurrentUBLM()) {
 
-    RPU_GET_CUDA_BUFFER(
-        context_, uint32_t, dev_weight_output_signals_, blm->getBo64Batch(current_m_batch_));
-
-    // zero signals
-    dev_weight_output_signals_->setConst(0);
+    int signals_size = blm->getBo64Batch(current_m_batch_);
+    RPU_GET_CUDA_BUFFER(context_, uint32_t, dev_weight_output_signals_, signals_size);
 
     // compute weight_output signals
     int nthreads = context_->getNThreads();
-    int nblocks = context_->getNBlocks(current_m_batch_);
+    int nblocks = 1; // loops over the batch and also zeros the signals
+    if (current_m_batch_ > RPU_CWO_SINGLE_BLOCK_MAX_BATCH) {
+      nblocks = context_->getNBlocks(current_m_batch_, nthreads);
+      dev_weight_output_signals_->setConst(0);
+    }
     kernelCreateWeightOutputSignalsUBLMBO64<<<nblocks, nthreads, 0, context_->getStream()>>>(
-        dev_weight_output_signals_->getData(), current_m_batch_, getBatchStart(), par_.every,
-        blm->getUmh()->getKcValueData());
+        dev_weight_output_signals_->getData(), signals_size, current_m_batch_, getBatchStart(),
+        par_.every, blm->getUmh()->getKcValueData());
   }
 }
 

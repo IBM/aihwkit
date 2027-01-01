@@ -115,6 +115,18 @@ public:
   T getAverageDSparsity() const;
 
 private:
+  template <typename count_t>
+  inline int getDCountsOffset(const CudaArray<count_t> &dev_counts) const {
+    return dev_counts.getSize() / (x_size_ + d_size_) * x_size_;
+  };
+  template <typename count_t>
+  void splitCountsToHost(
+      std::vector<count_t> &x_counts,
+      std::vector<count_t> &d_counts,
+      const CudaArray<count_t> &dev_counts) const;
+  template <typename count_t>
+  void copyCountsToHost(count_t *dest, const CudaArray<count_t> &dev_counts, bool use_x) const;
+
   CudaContextPtr context_ = nullptr;
   int x_size_ = 0;
   int d_size_ = 0;
@@ -140,10 +152,9 @@ private:
 
   std::unique_ptr<CudaArray<uint32_t>> dev_d_noz_ = nullptr;
 
-  std::unique_ptr<CudaArray<uint32_t>> dev_x_counts_ = nullptr;
-  std::unique_ptr<CudaArray<uint32_t>> dev_d_counts_ = nullptr;
-  std::unique_ptr<CudaArray<uint64_t>> dev_x_counts_bo64_ = nullptr;
-  std::unique_ptr<CudaArray<uint64_t>> dev_d_counts_bo64_ = nullptr;
+  // first all counts of x, then all counts of d, so that both can be set to zero with one call
+  std::unique_ptr<CudaArray<uint32_t>> dev_counts_ = nullptr;
+  std::unique_ptr<CudaArray<uint64_t>> dev_counts_bo64_ = nullptr;
 
   std::unique_ptr<UpdateManagementHelper<T>> umh_ = nullptr;
 };

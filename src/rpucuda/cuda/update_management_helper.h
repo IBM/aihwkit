@@ -84,6 +84,8 @@ private:
   int d_size_ = 0;
   int buffer_m_batch_ = 0;
   int nthreads_ = 0;
+  // batch size for which Kc and the sums have been computed together with the current K values
+  int single_block_m_batch_ = 0;
 
   std::unique_ptr<Maximizer<T>> x_maximizer_ = nullptr;
   std::unique_ptr<Maximizer<T>> d_maximizer_ = nullptr;

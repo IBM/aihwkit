@@ -254,8 +254,8 @@ __global__ void kernelDynamicTransfer(
     T *buffer_weight,                      // out_size major
     T *running_mean_weight,                // out_size major
     T *past_mean_weight,                   // out_size major
-    int *transfers_since_in_chop_out,      // in_size
-    chop_t *previous_in_choppers_out,      // in_size
+    int *transfers_since_in_chop_out,      // in_size, all are written
+    chop_t *previous_in_choppers_out,      // in_size, all are written
     const int *transfers_since_in_chop_in, // in_size
     const chop_t *previous_in_choppers_in, // in_size
     const T *transfer_in,
@@ -288,6 +288,15 @@ __global__ void kernelDynamicTransfer(
 
   // if less than one wrap, all other elements are not part of the transfer
   const int n_elements = MIN(w_size, t_size);
+
+  // the output values are in another array, thus need to keep the values that do not change
+  RPU_CUDA_1D_KERNEL_LOOP(idx, in_size) {
+    int in_idx = (idx + start_read_idx) % in_size;
+    if ((int)idx >= m_batch) {
+      transfers_since_in_chop_out[in_idx] = transfers_since_in_chop_in[in_idx];
+      previous_in_choppers_out[in_idx] = previous_in_choppers_in[in_idx];
+    }
+  }
 
   RPU_CUDA_1D_KERNEL_LOOP(idx, n_elements) {
 
@@ -439,9 +448,10 @@ void DynamicTransferRPUDeviceCuda<T>::readAndUpdate(
     dev_feedback_->setConst(feedback_data_[FEEDBACK_ESTIMATE]);
   }
 
-  // need to copy ... otherwise large dims will fail because of block looping
-  dev_transfers_since_in_chop_tmp_->assign(*dev_transfers_since_in_chop_);
-  dev_previous_in_chopper_tmp_->assign(*dev_previous_in_chopper_);
+  // need to have separate in and out arrays ... otherwise large dims will fail because of block
+  // looping. The kernel writes all values.
+  std::swap(dev_transfers_since_in_chop_tmp_, dev_transfers_since_in_chop_);
+  std::swap(dev_previous_in_chopper_tmp_, dev_previous_in_chopper_);
   int n_samples = par.getNumInChopSamples();
 
   detail::kernelDynamicTransfer<T><<<nblocks, nthreads, 0, this->context_->getStream()>>>(

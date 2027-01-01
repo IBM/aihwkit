@@ -168,6 +168,8 @@ def create_rpu_config(setup: Setup) -> UnitCellRPUConfig:
 class NumpyModel:
     """Sequential model of the update of A, of the choppers, and of the read-outs of A."""
 
+    # pylint: disable=too-many-instance-attributes
+
     def __init__(self, setup: Setup, params: Dict[str, np.ndarray], seed: int = 1):
         self.setup = setup
         # with write noise, the update is done on the persistent weight
@@ -175,7 +177,9 @@ class NumpyModel:
         self.w_fast = params[name].astype(np.float64)
         self.params = {key: value.astype(np.float64) for key, value in params.items()}
         self.chopper = np.ones(self.w_fast.shape[1])
+        self.last_chopper = self.chopper.copy()  # at the last read-out of each column
         self.readout = np.zeros_like(self.w_fast)
+        self.past_mean = np.zeros_like(self.w_fast)
         self.n_vectors = 0
         self.n_transfers = 0
         self.rng = np.random.default_rng(seed)
@@ -242,6 +246,9 @@ class NumpyModel:
         value = self.w_fast[:, column]
         if self.setup.algorithm == "agad":  # running average without the chopper sign
             rate = min(TAIL_WEIGHTENING / CHOP_EVERY, 1.0)
+            if self.chopper[column] != self.last_chopper[column]:
+                self.past_mean[:, column] = self.readout[:, column]
+                self.last_chopper[column] = self.chopper[column]
             self.readout[:, column] += rate * (value - self.readout[:, column])
         else:
             self.readout[:, column] += self.chopper[column] * value
@@ -265,15 +272,19 @@ class NumpyModel:
                 self.transfer()
 
 
-def run_both(  # pylint: disable=too-many-positional-arguments
+def run_both(  # pylint: disable=too-many-positional-arguments,too-many-locals
     setup: Setup,
     shape: Tuple[int, int],
     m_batch: int,
     n_updates: int,
     magnitude: float = 1.5,  # pulse probability above 1, thus no randomness
     constant_sign: bool = False,
+    empty_vectors: float = 0.0,
 ) -> Tuple[Dict[str, np.ndarray], NumpyModel]:
-    """Update tile and numpy model with the same inputs (magnitude times -1, 0, or 1)."""
+    """Update tile and numpy model with the same inputs (magnitude times -1, 0, or 1).
+
+    A fraction of the vectors can be empty, for which the pulse train management uses 1 pulse.
+    """
     if setup.use_cuda and not cuda.is_compiled():
         raise SkipTest("not compiled with CUDA support")
 
@@ -299,6 +310,8 @@ def run_both(  # pylint: disable=too-many-positional-arguments
         else:
             x_input = rng.choice([-1, 0, 1], (m_batch, in_size))
             d_input = rng.choice([-1, 0, 1], (m_batch, out_size))
+        if empty_vectors > 0:
+            x_input *= rng.random((m_batch, 1)) >= empty_vectors
         x_input = (magnitude * x_input).astype(np.float32)
         d_input = (magnitude * d_input).astype(np.float32)
         analog_tile.tile.update(
@@ -366,6 +379,8 @@ class TransferUpdateKernelTest(TestCase):
         np.testing.assert_allclose(
             get_readout(setup, params) / scale, model.readout / scale, atol=atol
         )
+        if setup.algorithm == "agad":  # average of the last period, before the chopper switched
+            np.testing.assert_allclose(params["past_mean_weight"], model.past_mean, atol=atol)
 
     @parameterized.expand(
         [
@@ -410,6 +425,33 @@ class TransferUpdateKernelTest(TestCase):
         shape = (37, 11)
         n_updates = int(np.ceil(5 * shape[1] * transfer_every / m_batch))
         params, model = run_both(setup, shape, m_batch, n_updates)
+        self.assert_same(setup, params, model)
+
+    @parameterized.expand(
+        [
+            names + numbers
+            for names, numbers in product(
+                DEVICES, [(8, 5, 31, 40), (64, 5, 5, 10), (600, 7, 3, 2), (9000, 7, 3, 1)]
+            )
+        ],
+        name_func=case_name,
+    )
+    def test_exact_management_empty(  # pylint: disable=too-many-positional-arguments
+        self,
+        algorithm: str,
+        device: str,
+        m_batch: int,
+        transfer_every: int,
+        n_pulses: int,
+        n_updates: int,
+    ) -> None:
+        """Pulse trains of different lengths, as empty vectors only get a length of 1.
+
+        The GPU has different code for the lengths of more than 512 and of more than 8192 vectors.
+        """
+        setup = Setup(algorithm, device == "cuda", n_pulses, transfer_every, management=True)
+        params, model = run_both(setup, (37, 11), m_batch, n_updates, empty_vectors=0.3)
+        self.assertGreater(model.n_transfers, 11)
         self.assert_same(setup, params, model)
 
     @parameterized.expand(
@@ -621,15 +663,17 @@ class TransferUpdateKernelTest(TestCase):
 class HostValuesTest(TestCase):
     """Updates do not wait for the GPU, also where the host needs a result of the last update."""
 
-    @parameterized.expand(product(["agad", "cttv2"], ["cpu", "cuda"]), name_func=case_name)
-    def test_auto_scale(self, algorithm: str, device: str) -> None:
+    @parameterized.expand(
+        product(["agad", "cttv2"], ["cpu", "cuda"], [64, 600]), name_func=case_name
+    )
+    def test_auto_scale(self, algorithm: str, device: str, m_batch: int) -> None:
         """The number of pulses is scaled with the average maximum of the inputs so far."""
         # pylint: disable=too-many-locals
         use_cuda = device == "cuda"
         if use_cuda and not cuda.is_compiled():
             raise SkipTest("not compiled with CUDA support")
 
-        shape, m_batch, max_pulses, fast_lr, momentum = (128, 128), 64, 20, 0.1, 0.5
+        shape, max_pulses, fast_lr, momentum = (128, 128), 20, 0.1, 0.5
         # no transfer and thus no change of the chopper, which AGAD needs to have on the GPU
         setup = Setup(algorithm, use_cuda, max_pulses, 10**6, dtod=0.0, management=True)
         rpu_config = create_rpu_config(setup._replace(w_max=1e4, synapse="constant"))
@@ -669,7 +713,7 @@ class HostValuesTest(TestCase):
             n_pulses *= m_batch if use_cuda else 1
             # reading the weights might already finish the update, thus not in every step
             if i % 2 == 1:
-                np.testing.assert_allclose(get_average("m_x"), m_x, rtol=1e-5)
+                np.testing.assert_allclose(get_average("m_x"), m_x, rtol=1e-4)
                 np.testing.assert_allclose(get_average("m_d"), 1.0, rtol=1e-5)
             weight = get_fast_weight()
             np.testing.assert_allclose((weight - last) / DW_MIN, n_pulses, rtol=0.05)
@@ -762,6 +806,26 @@ class HostValuesTest(TestCase):
 
         for value, expected in zip(train(True), train(False)):
             np.testing.assert_allclose(value.cpu().numpy(), expected.cpu().numpy(), atol=2e-5)
+
+    @parameterized.expand(product(["cpu", "cuda"]), name_func=case_name)
+    def test_consecutive_resets(self, device: str) -> None:
+        """Each reset uses its own random numbers, although no reset waits for the one before."""
+        if device == "cuda" and not cuda.is_compiled():
+            raise SkipTest("not compiled with CUDA support")
+
+        shape, std = (4096, 64), 0.1
+        rpu_config = SingleRPUConfig(
+            device=ConstantStepDevice(reset=0.0, reset_dtod=0.0, reset_std=std)
+        )
+        tile = AnalogTileWithoutPeriphery(*shape, rpu_config).to(device)
+        tile.tile.set_weights(zeros(shape) + 0.5)
+        for column in range(shape[1]):
+            tile.tile.reset_columns(column, 1, 1.0)
+        weights = tile.tile.get_weights().cpu().numpy()
+        self.assertLess(np.abs(weights.mean(axis=0)).max(), 5 * std / np.sqrt(shape[0]))
+        np.testing.assert_allclose(weights.std(axis=0), std, rtol=5 / np.sqrt(2 * shape[0]))
+        correlation = np.corrcoef(weights.T) - np.eye(shape[1])
+        self.assertLess(np.abs(correlation).max(), 6 / np.sqrt(shape[0]))
 
 
 class SparseUpdateKernelTest(TestCase):

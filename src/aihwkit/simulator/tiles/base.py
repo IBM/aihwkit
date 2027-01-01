@@ -719,7 +719,7 @@ class SimulatorTileWrapper:
 
             # legacy
             if "non_blocking" not in current_dict:
-                current_dict["non_blocking"] = False
+                current_dict["non_blocking"] = True
 
             # Check for tile mismatch
             rpu_config = current_dict.pop("rpu_config")

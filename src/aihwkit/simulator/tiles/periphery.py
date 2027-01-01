@@ -91,8 +91,10 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
         else:
             self.bias = None
 
-        # Whether CUDA-calls should be blocking
-        self.non_blocking = False
+        # Whether the host can continue while the GPU still computes the forward, backward, and
+        # update of the tile, as usual in torch. Set to False to wait at the end of each of them,
+        # e.g. to measure times. Has no effect on the results.
+        self.non_blocking = True
 
         # Helpers.
         self.reference_combined_weights = None  # type: Optional[Tensor]

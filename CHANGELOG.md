@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 ### Changed
 
 * Reduce the compile time of CUDA builds: include the torch headers only where needed, compile the kernels of `bit_line_maker.cu` in parallel, and disable link-time optimization of the Python bindings
+* CUDA tiles do not wait for the GPU anymore at the end of each forward, backward, and update, as usual in `torch`. The results do not change. Use `analog_tile.non_blocking = False` to get the old behavior back for a tile
 
 ### Fixed
 

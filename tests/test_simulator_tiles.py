@@ -10,7 +10,7 @@
 
 from unittest import SkipTest
 
-from torch import Tensor, zeros, ones, manual_seed
+from torch import Tensor, zeros, ones, manual_seed, stack
 
 from aihwkit.exceptions import ArgumentError, TileModuleError
 from aihwkit.simulator.configs.configs import UnitCellRPUConfig
@@ -676,14 +676,11 @@ class TileForwardBackwardTest(ParametrizedTestCase):
         inputs = Tensor([[-0.1, 0.4], [-0.5, 0.1]])
         if analog_tile.is_cuda:
             inputs = inputs.cuda()
-        y_1_lst = []
-        for _ in range(10):
-            y_1_lst.append(analog_tile(inputs))
-        y_2_lst = []
-        for _ in range(10):
-            y_2_lst.append(analog_tile(inputs))
-        self.assertTensorAlmostEqual(y_1_lst[-1][:, 1], y_2_lst[-1][:, 1])
-        self.assertNotAlmostEqualTensor(y_1_lst[-1][:, 0], y_2_lst[-1][:, 0])
+        # Compare many outputs, as single ones are often equal because of the output quantization.
+        y_1 = stack([analog_tile(inputs) for _ in range(10)])
+        y_2 = stack([analog_tile(inputs) for _ in range(10)])
+        self.assertTensorAlmostEqual(y_1[..., 1], y_2[..., 1])
+        self.assertNotAlmostEqualTensor(y_1[..., 0], y_2[..., 0])
 
         with self.assertRaises(ArgumentError):
             forward_parameters["_not_existent"] = Tensor([1.0])
