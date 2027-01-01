@@ -55,6 +55,8 @@ class Setup(NamedTuple):
     write_noise: float = 0.0
     mult_noise: bool = False
     management: bool = False  # dynamic length of the pulse trains, needs its own GPU format
+    w_max: float = 1.0
+    up_down: float = 0.0
 
 
 def create_rpu_config(setup: Setup) -> UnitCellRPUConfig:
@@ -62,13 +64,14 @@ def create_rpu_config(setup: Setup) -> UnitCellRPUConfig:
 
     def soft_bounds() -> SoftBoundsReferenceDevice:
         return SoftBoundsReferenceDevice(
-            w_max=1.0,
+            w_max=setup.w_max,
             w_min=-1.0,
             w_max_dtod=setup.dtod,
             w_min_dtod=setup.dtod,
             dw_min=DW_MIN,
             dw_min_dtod=setup.dtod,
             dw_min_dtod_log_normal=True,
+            up_down=setup.up_down,
             up_down_dtod=setup.dtod,
             dw_min_std=setup.noise,
             write_noise_std=setup.write_noise,
@@ -124,13 +127,18 @@ class NumpyModel:
         self.n_transfers = 0
         self.rng = np.random.default_rng(seed)
 
+    @staticmethod
+    def divide(weight: np.ndarray, bound: np.ndarray) -> np.ndarray:
+        """Weight relative to the bound, or 0 for a bound of 0 (constant steps until clipped)."""
+        return np.divide(weight, bound, out=np.zeros_like(weight), where=bound != 0)
+
     def apply_pulse(self, up_pulse: np.ndarray, down_pulse: np.ndarray) -> None:
         """Apply one pulse, Eq. (4) of the AGAD paper."""
         par = self.params
         weight = self.w_fast + par["reference_0"]
         xi_noise = self.setup.noise * self.rng.standard_normal(weight.shape)
-        step_up = par["dwmin_up_0"] * (1 - weight / par["max_bound_0"])
-        step_down = -par["dwmin_down_0"] * (1 - weight / par["min_bound_0"])
+        step_up = par["dwmin_up_0"] * (1 - self.divide(weight, par["max_bound_0"]))
+        step_down = -par["dwmin_down_0"] * (1 - self.divide(weight, par["min_bound_0"]))
         if self.setup.mult_noise:
             step_up, step_down = step_up * (1 + xi_noise), step_down * (1 + xi_noise)
         else:
@@ -313,6 +321,24 @@ class TransferUpdateKernelTest(TestCase):
         """
         setup = Setup(algorithm, device == "cuda", n_pulses, management=management)
         params, model = run_both(setup, (150, 290), 64, 3)
+        self.assert_same(setup, params, model)
+
+    @parameterized.expand(DEVICES, name_func=case_name)
+    def test_exact_zero_bound(self, algorithm: str, device: str) -> None:
+        """Devices with an upper bound of 0, which can also happen by chance."""
+        setup = Setup(algorithm, device == "cuda", w_max=0.0)
+        params, model = run_both(setup, (37, 11), 32, 8)
+        # the bounds of a device are swapped if its lower bound is above 0, which is rare
+        self.assertGreater(np.mean(model.params["max_bound_0"] == 0), 0.9)
+        self.assert_same(setup, params, model)
+
+    @parameterized.expand(DEVICES, name_func=case_name)
+    def test_exact_zero_step(self, algorithm: str, device: str) -> None:
+        """Devices without any step in the up direction still have a valid upper bound."""
+        setup = Setup(algorithm, device == "cuda", dtod=0.0, up_down=-1.0)
+        params, model = run_both(setup, (37, 11), 32, 8)
+        self.assertTrue(np.all(model.params["dwmin_up_0"] == 0))
+        np.testing.assert_allclose(model.params["max_bound_0"], 1.0)
         self.assert_same(setup, params, model)
 
     @parameterized.expand([("cttv2", "cpu"), ("cttv2", "cuda")], name_func=case_name)

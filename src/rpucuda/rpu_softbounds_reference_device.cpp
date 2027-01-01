@@ -43,8 +43,9 @@ void SoftBoundsReferenceRPUDevice<T>::populate(
         T current_slope_up = scale_up / w_max;
         current_slope_up *= (T)fabsf((T)1.0 + par.slope_up_dtod * rng->sampleGauss());
 
-        w_max = scale_up / current_slope_up;
-        w_min = -scale_down / current_slope_down;
+        // the bound does not depend on the slope variation if the step size is zero
+        w_max = scale_up > (T)0.0 ? scale_up / current_slope_up : w_max;
+        w_min = scale_down > (T)0.0 ? -scale_down / current_slope_down : w_min;
         this->w_max_bound_[i][j] = w_max;
         this->w_min_bound_[i][j] = w_min;
       }
