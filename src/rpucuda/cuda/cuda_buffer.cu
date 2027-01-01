@@ -54,9 +54,15 @@ template <typename T> T *CudaBuffer<T>::get(CudaContextPtr c, size_t size) {
     } else {
       options = options.dtype(at::kFloat);
     }
-    c->synchronize();
+    if (buffer_ && torch_stream_ != c->getStream()) {
+      c->synchronize(); // the old buffer might still be used (see release)
+    }
     buffer_ = std::make_shared<TorchBuffer>(TorchBuffer{at::empty(dims, options)});
     torch_stream_ = c10::cuda::getCurrentCUDAStream(c->getGPUId()).stream();
+    if (torch_stream_ != c->getStream()) {
+      // earlier work of torch on its own stream might still use the memory
+      CUDA_CALL(cudaStreamSynchronize(torch_stream_));
+    }
   }
   tmp_context_ = c;
 #ifdef RPU_DEFINE_CUDA_HALF_ARRAY

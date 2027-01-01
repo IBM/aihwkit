@@ -25,6 +25,8 @@ import numpy as np
 from parameterized import parameterized
 from torch import Tensor, device as torch_device, from_numpy, manual_seed, zeros
 
+from aihwkit.nn import AnalogConv2d
+from aihwkit.optim import AnalogSGD
 from aihwkit.simulator.configs import (
     ChoppedTransferCompound,
     ConstantStepDevice,
@@ -628,7 +630,8 @@ class HostValuesTest(TestCase):
             raise SkipTest("not compiled with CUDA support")
 
         shape, m_batch, max_pulses, fast_lr, momentum = (128, 128), 64, 20, 0.1, 0.5
-        setup = Setup(algorithm, use_cuda, max_pulses, 10**6, False, 0.0, 0.0, management=True)
+        # no transfer and thus no change of the chopper, which AGAD needs to have on the GPU
+        setup = Setup(algorithm, use_cuda, max_pulses, 10**6, dtod=0.0, management=True)
         rpu_config = create_rpu_config(setup._replace(w_max=1e4, synapse="constant"))
         rpu_config.device.unit_cell_devices[0].w_min = -1e4
         rpu_config.device.auto_scale = True
@@ -644,8 +647,10 @@ class HostValuesTest(TestCase):
             return analog_tile.get_hidden_parameters()["hidden_weights_0"].mean().item()
 
         def get_average(name: str) -> float:
+            # the state of a GPU tile also has the (unused) values of the CPU version
+            name = ("rpucuda_device." if use_cuda else "rpu_device.") + name
             state = analog_tile.tile.dump_extra()
-            (value,) = [value for key, value in state.items() if key.endswith("." + name)]
+            (value,) = [value for key, value in state.items() if key.endswith(name)]
             return float(np.ravel(value)[0])
 
         m_x, last = 0.0, get_fast_weight()
@@ -716,6 +721,47 @@ class HostValuesTest(TestCase):
 
         for value, expected in zip(train(True), train(False)):
             np.testing.assert_allclose(value.cpu().numpy(), expected.cpu().numpy(), atol=1e-6)
+
+    @parameterized.expand(product(["agad", "cttv2"], ["cpu", "cuda"]), name_func=case_name)
+    def test_non_blocking_convolution(self, algorithm: str, device: str) -> None:
+        """Same for the training steps of a convolution, which has its own functions on the GPU."""
+        use_cuda = device == "cuda"
+        if use_cuda and not cuda.is_compiled():
+            raise SkipTest("not compiled with CUDA support")
+
+        setup = Setup(algorithm, use_cuda, dtod=0.0, management=True)
+        rpu_config = create_rpu_config(setup)
+        rpu_config.device.buffer_granularity = 1.0
+        rpu_config.device.step = 2.0  # pulse probability above 1
+        rpu_config.forward = IOParameters(is_perfect=True)
+        rpu_config.backward = IOParameters(is_perfect=True)
+
+        def train(non_blocking: bool) -> List[Tensor]:
+            rng = np.random.default_rng(4321)
+            layer = AnalogConv2d(3, 16, kernel_size=3, bias=False, rpu_config=rpu_config)
+            layer.set_weights(zeros(16, 3, 3, 3), None)
+            layer = layer.to(device)
+            optimizer = AnalogSGD(layer.parameters(), lr=1.0)
+            optimizer.regroup_param_groups(layer)
+            tile = next(layer.analog_tiles())
+            tile.non_blocking = non_blocking
+            outputs: List[Tensor] = []
+            for _ in range(20):
+                optimizer.zero_grad()
+                x_input = from_numpy(rng.choice([-1.5, 0, 1.5], (8, 3, 12, 12))).float().to(device)
+                x_input.requires_grad_()
+                output = layer(x_input)
+                d_input = from_numpy(rng.choice([-1.5, 0, 1.5], output.shape)).float().to(device)
+                output.backward(d_input)
+                optimizer.step()
+                outputs += [output.detach(), x_input.grad]
+            params = tile.get_hidden_parameters()
+            weights = tile.get_weights()[0]
+            self.assertGreater(weights.abs().max().item(), DW_MIN)
+            return outputs + [weights] + [params[key] for key in sorted(params)]
+
+        for value, expected in zip(train(True), train(False)):
+            np.testing.assert_allclose(value.cpu().numpy(), expected.cpu().numpy(), atol=2e-5)
 
 
 class SparseUpdateKernelTest(TestCase):

@@ -70,6 +70,7 @@ def get_parser(description: str) -> argparse.ArgumentParser:
         action="store_true",
         help="do not wait for the GPU at the end of each forward, backward, and update of a tile",
     )
+    parser.add_argument("--seed", type=int, default=1, help="for initial weights and shuffling")
     parser.add_argument("--warmup", type=int, default=100, help="first steps, not timed")
     parser.add_argument("--phase-steps", type=int, default=200, help="steps to time the phases")
     parser.add_argument("--profile-steps", type=int, default=5, help="0 disables the profiler")
@@ -285,7 +286,7 @@ def run_benchmark(
     test_data = load_mnist(args.data, False, device)
     results = []
     for name in args.configs:
-        torch.manual_seed(1)
+        torch.manual_seed(args.seed)
         results.append(run_config(name, create_model(name, args), train_data, test_data, args))
     print_summary(results)
 
