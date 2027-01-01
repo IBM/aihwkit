@@ -47,6 +47,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 * Apply a negative `out_asymmetry` on the CPU, which was ignored
 * Bound management for values below the negative bound: a single vector on CUDA handled `bm_test_negative_bound` the wrong way round, and on the CPU, such a value could hide that an earlier output exceeded the bound
 * Bound management on CUDA if the outputs of a vector exceed the bound more than once: `AnalogMVType.POS_NEG_SEPARATE` and `POS_NEG_SEPARATE_DIGITAL_SUM` lost the positive inputs in the repetitions, and without noise management, the input was reduced too much from the third round on
+* `SoftBoundsReferenceDevice` with `subtract_symmetry_point` and without `enforce_consistency`: the few devices whose up and down steps have different signs got a very large reference, as they have no symmetry point within the bounds. It is not subtracted for these anymore
 * `TransferCompound` and `BufferedTransferCompound` on CUDA skipped the vectors after the last transfer of a batch, if the batch size is not a multiple of the transfer period, and could use the wrong vectors for a period larger than the batch
 * Support `PiecewiseStepDevice` in `BufferedTransferCompound`, `ChoppedTransferCompound`, and `DynamicTransferCompound` on CUDA, which stopped with an error
 * Noise of the pulses on CUDA: it was missing for `ConstantStepDevice` if several vectors are packed together (`dw_min_std` up to 0.33), and used uninitialized random states for `write_noise_std` without `dw_min_std`

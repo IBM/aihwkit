@@ -539,17 +539,18 @@ TEST_P(IOManagerTestFixture, InputOutputBoundManagementBatch) {
 
   while (!success) {
     iom->applyToInput(curx->getDataConst());
+    const int m_part = iom->getMBatch(); // only the vectors that exceeded the bound are repeated
 
     x_trans = false;
     RPU::math::gemm<num_t>(
         context,
         false, // d_trans
         x_trans, d_size,
-        m_batch, // M
-        x_size,  // K
+        m_part, // M
+        x_size, // K
         (num_t)1.0, dev_W->getData(),
         d_size, // col major
-        temp_x, (x_trans) ? m_batch : x_size, (num_t)0.0, temp_d, d_size);
+        temp_x, (x_trans) ? m_part : x_size, (num_t)0.0, temp_d, d_size);
 
     success = iom->applyToOutput(curd->getData(), false); // first round
   }
@@ -583,11 +584,12 @@ TEST_P(IOManagerTestFixture, InputOutputBoundManagementBatch) {
   success = false;
   while (!success) {
     iom->applyToInput(curx->getDataConst());
+    const int m_part = iom->getMBatch();
 
     x_trans = true;
     RPU::math::gemm<num_t>(
-        context, !x_trans, true, m_batch, d_size, x_size, (num_t)1.0, temp_x,
-        (x_trans) ? m_batch : x_size, dev_W->getData(), d_size, (num_t)0.0, temp_d, m_batch);
+        context, !x_trans, true, m_part, d_size, x_size, (num_t)1.0, temp_x,
+        (x_trans) ? m_part : x_size, dev_W->getData(), d_size, (num_t)0.0, temp_d, m_part);
 
     success = iom->applyToOutput(curd->getData(), true); // first round
   }

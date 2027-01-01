@@ -53,7 +53,11 @@ void SoftBoundsReferenceRPUDevice<T>::populate(
       // reference
       w_reference_[i][j] = par.reference_mean + par.reference_std * rng->sampleGauss();
 
-      if (par.subtract_symmetry_point && (w_max > (T)0.0 && w_min < (T)0.0)) {
+      // Without enforce_consistency, a step size can be negative. If only one of them is, there is
+      // no symmetry point within the bounds (and the formula below could give a very large value).
+      const bool has_symmetry_point = (scale_up > (T)0.0) == (scale_down > (T)0.0);
+
+      if (par.subtract_symmetry_point && has_symmetry_point && (w_max > (T)0.0 && w_min < (T)0.0)) {
         // scale_down (1 - w / w_min) == scale_up * (1 - w / w_max)
         // scale_down -  scale_down * w / w_min == scale_up  -scale_up *  w / w_max
         // scale_up *  w / w_max -  scale_down * w / w_min == scale_up - scale_down

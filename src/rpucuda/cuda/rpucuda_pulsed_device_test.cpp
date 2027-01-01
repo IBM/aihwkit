@@ -297,6 +297,39 @@ TYPED_TEST(RPUDeviceTestFixture, DeviceUpdateBatch) {
   }
 }
 
+// If the step size of a device is close to zero, its up and down steps can have different signs
+// (without enforce_consistency). The symmetry point then is not within the bounds and is not used.
+// Otherwise, a few references would be very large.
+TEST(SoftBoundsReferenceDeviceTest, SymmetryPointWithinBounds) {
+  for (bool enforce_consistency : {false, true}) {
+    PulsedMetaParameter<num_t> p;
+    SoftBoundsReferenceRPUDeviceMetaParameter<num_t> dp;
+    dp.subtract_symmetry_point = true;
+    dp.reference_mean = 0.0;
+    dp.reference_std = 0.0;
+    dp.w_max_dtod = 0.1;
+    dp.w_min_dtod = 0.1;
+    dp.dw_min_dtod = 1.0; // many devices with very small or negative step sizes
+    dp.up_down_dtod = 0.1;
+    dp.enforce_consistency = enforce_consistency;
+
+    const int x_size = 200;
+    const int d_size = 200;
+    RPUPulsed<num_t> layer(x_size, d_size);
+    layer.populateParameter(&p, &dp);
+
+    const auto &device =
+        dynamic_cast<const SoftBoundsReferenceRPUDevice<num_t> &>(layer.getRPUDevice());
+    num_t **reference = device.getReference();
+    int n_used = 0;
+    for (int i = 0; i < d_size * x_size; i++) {
+      ASSERT_LE(fabsf(reference[0][i]), 2.0) << "enforce_consistency " << enforce_consistency;
+      n_used += reference[0][i] != (num_t)0.0;
+    }
+    ASSERT_GT(n_used, d_size * x_size / 2);
+  }
+}
+
 // Small and skinny shapes trigger adaptive nthreads (32/64/128) in BatchShared /
 // BatchSharedWeightOutput kernels and odd shared-memory alignment strides.
 TYPED_TEST(RPUDeviceTestFixture, SmallAndSkinnyShapesBatch) {
