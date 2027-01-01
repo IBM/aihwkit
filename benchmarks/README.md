@@ -6,10 +6,11 @@ Times forward / backward / update of a single analog tile on the GPU, for AGAD (
 Chopped-TTv2 (`cttv2`), TTv2 (`ttv2`) and a plain pulsed device (`single`, as reference), and
 breaks each phase down into its CUDA kernels. It only needs an aihwkit build with CUDA.
 
-Use a **Release** build (`make build_inplace_cuda` defaults to Debug), e.g. from the repo root:
+Use a **Release** build, which is the default of the editable install (`make build_inplace_cuda`
+defaults to Debug), e.g. from the repo root:
 
 ```bash
-make build_inplace_cuda flags="-DCMAKE_BUILD_TYPE=Release -DRPU_CUDA_ARCHITECTURES=<arch>"
+USE_CUDA=ON pip install -e . --no-build-isolation
 
 PYTHONPATH=src python benchmarks/bench_transfer_update.py \
     --sizes 512 2048 --batch-sizes 32 512 --label baseline --output baseline.json

@@ -1,10 +1,19 @@
 Development setup
 =================
 
-The goal of this section is setting up a development environment to compile the ``aihwkit`` toolkit on a Linux environment.
+The goal of this section is setting up a development environment to compile the ``aihwkit`` toolkit on Linux or macOS. The GPU-enabled
+simulator needs Linux with an NVIDIA GPU.
+
+In short, in a virtual environment with a supported Python version (3.12, 3.13 or 3.14)::
+
+    $ pip install -e .                                     # once, installs the dependencies
+    $ pip install -e . --no-build-isolation                # compiles for CPU, or
+    $ USE_CUDA=ON pip install -e . --no-build-isolation    # compiles for the GPU
+
+The following sections explain these steps and the available options.
 
 The build for ``aihwkit`` is based on `cmake`_, making use of
-scikit-build_ for generating the Python packages. The C++/CUDA simulator is
+scikit-build_ (0.18.1 or newer, including 1.x) for generating the Python packages. The C++/CUDA simulator is
 compiled into the ``aihwkit.simulator.rpu_base`` Python extension module: the
 toolkit cannot be imported until this module has been compiled.
 
@@ -46,7 +55,8 @@ Dependency                        Version      Notes
 C++17/C++20 compiler              gcc >= 10    C++17 for ``torch <= 2.13``, C++20 for ``torch >= 2.14`` (see :ref:`compilation-flags-label`)
 `cmake`_                          >= 4.2.1     Installed as a Python package by ``pip install -e .``
 `PyTorch`_                                     Installed by ``pip install -e .``, see :ref:`install-pytorch-label` for GPU builds
-`libopenblas-dev`_                             Required with the default ``RPU_BLAS=OpenBLAS`` compiler flag.
+`libopenblas-dev`_                             Required with the default ``RPU_BLAS=OpenBLAS`` compiler flag. On macOS,
+                                               ``RPU_BLAS=Accelerate`` can be used instead.
 `intel-mkl`_                                   Optional, for use with ``RPU_BLAS=MKL`` compiler flag.
                                                Use Intel oneAPI or the ``mkl`` conda packages.
 `CUDA`_                           12.0+        Optional, for the GPU-enabled simulator. 12.8+ is needed for the default
@@ -55,11 +65,10 @@ C++17/C++20 compiler              gcc >= 10    C++17 for ``torch <= 2.13``, C++2
 ================================  ===========  ======
 
 Other requirements are listed in the ``pyproject.toml`` file in the ``build-system.requires``,
-``project.dependencies``, ``project.optional-dependencies.dev`` and
-``project.optional-dependencies.examples`` sections you can find in the ``aihwkit`` source.
+``project.dependencies`` and ``project.optional-dependencies`` sections you can find in the ``aihwkit`` source.
 
 Please refer to your operating system documentation for instructions on how to install different dependencies.
-The following sections contain quick instructions for how to set up the environment in Linux
+The following sections contain quick instructions for how to set up the environment
 for compiling ``aihwkit``.
 
 .. _install-pytorch-label:
@@ -104,8 +113,8 @@ Intel MKL / oneAPI, or, in a conda environment, the ``mkl`` and ``mkl-include`` 
 Install the rest of the required packages::
 
       $ pip install -e .
-      $ pip install -e ".[dev]"
-      $ pip install -e ".[examples]"
+      $ pip install -e ".[dev]"         # optional, for the tests and lint checks
+      $ pip install -e ".[examples]"    # optional, for the examples
 
 The quotes are needed in shells such as ``zsh``, where ``[...]`` is otherwise
 interpreted as a glob pattern.
@@ -119,7 +128,7 @@ interpreted as a glob pattern.
 Compile the library for development
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-After installing the requirements listed in the :ref:`Install-the-required-packages-label` section above, you can compile the ``aihwkit`` shared library.  There are several ways to compile the library.
+After installing the requirements listed in the :ref:`Install-the-required-packages-label` section above, you can compile the ``aihwkit`` shared library.  There are several ways to compile the library. Installing with ``pip`` is the recommended one.
 
 Via pip (editable install)
 """"""""""""""""""""""""""
@@ -162,29 +171,34 @@ or with a standalone ``MKL`` (add ``-DCMAKE_PREFIX_PATH=$CONDA_PREFIX`` instead 
 Add ``-v`` to the ``pip`` command to see the compiler output. If ``torch`` is not
 installed, the compilation is skipped with a warning that ``pip`` only shows with ``-v``.
 
-Via python command
-""""""""""""""""""
-    - CPU with MKL::
+The architecture of a GPU can be listed with::
 
-      $ python setup.py build_ext -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=TRUE --inplace -DRPU_BLAS=MKL -j16 -DCMAKE_PREFIX_PATH=$CONDA_PREFIX
+    $ nvidia-smi --query-gpu=compute_cap --format=csv,noheader
 
-    - GPU with MKL::
-
-      $ python setup.py build_ext -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=TRUE --inplace -DRPU_BLAS=MKL -j16 -DUSE_CUDA=ON -DRPU_CUDA_ARCHITECTURES="75;80" -DCMAKE_PREFIX_PATH=$CONDA_PREFIX
-
-
-If you want to use ``OpenBLAS`` instead ``MKL``, you need to set ``-DRPU_BLAS=OpenBLAS``.
-
-You may need to set ``-DRPU_CUDA_ARCHITECTURES`` to include the architecture of the GPU in your environment.
-Compiling only for your own GPU also reduces the compilation time considerably.
-To identify the ``CUDA_ARCH`` for your GPU using ``nvidia-smi`` in your system::
-
-    $ export CUDA_ARCH=$(nvidia-smi --query-gpu=compute_cap --format=csv | sed -n '2 p' | tr -d '.')
-    $ echo $CUDA_ARCH
-
-and then pass ``-DRPU_CUDA_ARCHITECTURES=$CUDA_ARCH``. Note that CUDA 13
+where e.g. ``8.9`` corresponds to ``89`` in ``RPU_CUDA_ARCHITECTURES``. Note that CUDA 13
 dropped support for architectures older than ``75`` (Turing), and that
 architecture ``120`` (Blackwell) requires CUDA 12.8 or newer.
+
+Via python command
+""""""""""""""""""
+
+The library can also be compiled in the source tree without installing the
+package, with the ``cmake`` options given on the command line:
+
+    - CPU::
+
+      $ python setup.py build_ext --inplace
+
+    - GPU::
+
+      $ python setup.py build_ext --inplace -DUSE_CUDA=ON
+
+    - GPU with MKL from conda, as ``Debug`` build::
+
+      $ python setup.py build_ext --inplace -j16 -DCMAKE_BUILD_TYPE=Debug -DUSE_CUDA=ON -DRPU_BLAS=MKL -DCMAKE_PREFIX_PATH=$CONDA_PREFIX
+
+The defaults are the same as for the editable install with ``pip``: a
+``Release`` build with ``OpenBLAS``, and for the GPUs found on the machine.
 
 This will produce a shared library under the ``src/aihwkit/simulator``
 directory, without installing the package.  For how to use the shared library see the :ref:`use-the-library` section below.
@@ -206,9 +220,16 @@ As an alternative, you can use ``make`` to compile the ``aihwkit`` shared librar
 
       $ make build_inplace_cuda
 
-Additional ``cmake`` flags can be appended via the ``flags`` variable, for example::
+These targets compile a ``Debug`` build by default, and ``build_inplace_cuda``
+compiles for the GPUs found on the machine. Additional ``cmake`` flags can be
+appended via the ``flags`` variable, for example for a ``Release`` build, which
+should be used when measuring the performance::
 
-    $ make build_inplace_cuda flags="-DRPU_CUDA_ARCHITECTURES=$CUDA_ARCH"
+    $ make build_inplace_cuda flags="-DCMAKE_BUILD_TYPE=Release"
+
+The targets ``build``, ``build_mkl`` and ``build_cuda`` install a (non-editable)
+``Release`` build for the current user instead. ``build_cuda`` compiles for all
+default architectures, unless ``-DRPU_CUDA_ARCHITECTURES`` is given in ``flags``.
 
 .. note::
    If you are using ``mkl`` in the conda environment then you also need to
@@ -233,11 +254,12 @@ For finer control over the compilation and for easier debugging potential issues
 Note that the build system uses a temporary ``_skbuild`` folder for caching
 some steps of the compilation. While this is useful when making changes to
 the source code, in some cases environment changes (such as installing a new
-version of the dependencies, switching the compiler or the Python environment, or
-changing ``cmake`` flags) are not picked up correctly and the output of the
-compilation can be different than expected if the folder is present.
+version of the dependencies or switching the compiler) are not picked up
+correctly and the output of the compilation can be different than expected if
+the folder is present. Changed ``cmake`` options are detected, and start the
+compilation from scratch.
 
-If the compilation was not successful, it is recommended to manually remove the
+If the compilation was not successful, it is recommended to remove the
 folder and re-run the compilation in a clean state via::
 
     $ make clean
@@ -281,7 +303,7 @@ After ``pip install -e . --no-build-isolation`` the library can be used
 directly. The rest of this section applies to the other ways of compiling.
 
 Once the library is compiled, the shared library will be created under the
-``src/aihwkit/simulator`` directory when you are using ``inplace`` option. By default, this folder is not in the path
+``src/aihwkit/simulator`` directory when you are using the ``--inplace`` option or a ``build_inplace*`` target. By default, this folder is not in the path
 that Python uses for finding modules: it needs to be added to the
 ``PYTHONPATH`` accordingly by either:
 
@@ -320,7 +342,8 @@ Flag                        Description                                         
                                                                                       (``OFF`` if unset)
 ``RPU_BLAS``                BLAS backend of choice (``OpenBLAS``, ``MKL``, or         ``OpenBLAS``
                             ``Accelerate`` on macOS)
-``RPU_CUDA_ARCHITECTURES``  Target CUDA architectures                                 ``75;80;89;120``
+``RPU_CUDA_ARCHITECTURES``  Target CUDA architectures. Builds in the source tree      ``75;80;89;120``
+                            use the ones of the GPUs on the machine, if any
 ``RPU_CXX_STANDARD``        C++ standard (``17`` or ``20``)                           auto-detected
 ``BUILD_TEST``              Build the C++ test binaries                               ``OFF``
 ``BUILD_EXTENSION``         Build the additional C++ torch operators
@@ -338,8 +361,13 @@ The C++ standard is taken from the installed ``PyTorch`` headers when
 with C++17, ``torch >= 2.14`` requires C++20 (and hence a C++20-capable
 compiler, e.g. ``gcc >= 10`` or ``CUDA >= 12`` for the GPU build).
 
-The options can be passed both to ``setuptools`` or to ``cmake`` directly. For
-example, for compiling with CUDA support::
+The options can be passed with the ``CMAKE_ARGS`` environment variable, on the
+command line of ``setup.py``, or to ``cmake`` directly. For example, for
+compiling with CUDA support::
+
+    $ CMAKE_ARGS='-DUSE_CUDA=ON -DRPU_CUDA_ARCHITECTURES="75;80"' pip install -e . --no-build-isolation
+
+or::
 
     $ python setup.py build_ext --inplace -DUSE_CUDA=ON -DRPU_CUDA_ARCHITECTURES="75;80"
 
@@ -350,7 +378,7 @@ or if using ``cmake`` directly::
 Passing other ``cmake`` flags
 """""""""""""""""""""""""""""
 
-In the same way flags specific to this project can be passed to ``setup.py``,
+In the same way as the flags specific to this project,
 other generic ``cmake`` flags can be passed as well. For example, for setting
 the compiler to ``clang`` in osx systems::
 
@@ -366,6 +394,7 @@ process:
 Environment variable                   Description
 =====================================  ===========================================================
 ``CMAKE_ARGS``                         Additional ``cmake`` options, e.g. for ``pip install -e .``
+``CMAKE_BUILD_PARALLEL_LEVEL``         Number of parallel compile jobs, e.g. to limit the memory usage
 ``USE_CUDA``                           Default value of the ``USE_CUDA`` ``cmake`` option
 ``VIRTUAL_ENV``                        If present, its ``include``/``lib`` folders are added
                                        to the search paths and it is used as ``CMAKE_PREFIX_PATH``
