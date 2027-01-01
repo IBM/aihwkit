@@ -253,11 +253,13 @@ if(BUILD_TEST)
 
     if(${test_src} IN_LIST RPU_GPU_TEST_SRCS)
       # Torch can only allocate GPU memory (for the buffers) if torch_cuda is
-      # loaded. Thus, link it even though none of its symbols is used directly.
+      # loaded. Thus, link it even though none of its symbols is used directly,
+      # together with the libraries it needs, as some linkers drop them otherwise.
       if(WIN32)
         target_link_libraries(${test_name} torch_cuda c10_cuda)
       else()
-        target_link_libraries(${test_name} -Wl,--no-as-needed,-ltorch_cuda,-lc10_cuda,--as-needed)
+        target_link_libraries(${test_name}
+          -Wl,--no-as-needed,-ltorch_cuda,-ltorch_cpu,-lc10_cuda,-lc10,--as-needed)
       endif()
       target_link_libraries(${test_name} cudart)
       target_link_libraries(${test_name} RPU_GPU RPU_CPU cublas curand ${RPU_DEPENDENCY_LIBS})
