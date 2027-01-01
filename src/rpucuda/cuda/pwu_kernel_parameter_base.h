@@ -126,7 +126,8 @@ public:
   inline void force32() { this->use_bo64 = 0; };            // debug hack
 
   inline void ensureChunk() {
-    if (use_bo64 || out_trans || implicit_pulses) {
+    // Both implicit and UI32 counts have contiguous rows in non-transposed order.
+    if (use_bo64 || out_trans) {
       this->valid = false;
     }
   };

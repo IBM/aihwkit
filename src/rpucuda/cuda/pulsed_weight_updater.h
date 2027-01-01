@@ -71,7 +71,8 @@ private:
   pwukpvec_t<T> getValidUpdateKernels(
       PulsedRPUDeviceCudaBase<T> *rpucuda_device,
       int m_batch,
-      const PulsedUpdateMetaParameter<T> &up);
+      const PulsedUpdateMetaParameter<T> &up,
+      bool require_chunk = false);
 
   template <typename InputIteratorT>
   const T *copyIterator2Buffer(InputIteratorT vec, T *buffer, int size);
@@ -107,11 +108,8 @@ private:
   int x_size_ = 0;
   int d_size_ = 0;
   int update_count_ = 0;
-  // Tracks the m_batch value used during the last tuneUpdate() call.
-  // When m_batch grows beyond this value, kernel_pars_ is invalidated and
-  // tuneUpdate() is re-run with the new batch size. This prevents kernels
-  // that are only valid for small batches (e.g. SingleFunctor, which has no
-  // inner batch loop) from being silently reused for larger batches.
+  // Maximum batch size used to select the current kernel candidates. Timing
+  // a replacement layout on a shorter transfer batch preserves this limit.
   int tuned_m_batch_ = 0;
   bool is_async_update_ = false;
   int verbose_ = 0;
