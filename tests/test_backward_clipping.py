@@ -92,7 +92,8 @@ def test_inplace_activation(device: str, conv: bool, bias: bool) -> None:
         nn.ReLU(inplace=inplace)(layer(x_grad)).sum().backward()
         return x_grad.grad
 
-    assert equal(get_gradient(True), get_gradient(False))
+    # on the GPU, the overlapping patches of a convolution are summed in a random order
+    assert allclose(get_gradient(True), get_gradient(False), atol=1e-5)
 
 
 @mark.parametrize("n_forward", [1, 3])
