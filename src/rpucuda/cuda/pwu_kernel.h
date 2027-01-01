@@ -446,22 +446,26 @@ __global__ void kernelUpdateWFunctor(
       last_negative = 0;                                                                           \
                                                                                                    \
       int pos_n = __popc((~negative) & n); int neg_n = __popc((negative) & n);                     \
-      T dw_pos = (T)pos_n; T dw_neg = (T)neg_n;                                                    \
+      T dw_pos = (T)pos_n; T dw_neg = (T)neg_n; T chk_pos = dw_pos; T chk_neg = dw_neg;            \
                                                                                                    \
       if (noise_std_dw > (T)0.0) {                                                                 \
         if (pos_n > 0) {                                                                           \
           T stoch_value = (T)curand_normal(&local_state);                                          \
-          dw_pos += sqrt(dw_pos) * noise_std_dw;                                                   \
+          chk_pos += sqrt(dw_pos) * noise_std_dw;                                                  \
+          dw_pos += sqrt(dw_pos) * noise_std_dw * stoch_value;                                     \
         }                                                                                          \
         if (neg_n > 0) {                                                                           \
           T stoch_value = (T)curand_normal(&local_state);                                          \
-          dw_neg += sqrt(dw_neg) * noise_std_dw;                                                   \
+          chk_neg += sqrt(dw_neg) * noise_std_dw;                                                  \
+          dw_neg += sqrt(dw_neg) * noise_std_dw * stoch_value;                                     \
         }                                                                                          \
       } dw_pos *= (T)par_4.y;                                                                      \
-      dw_neg *= (T)par_4.w;                                                                        \
+      dw_neg *= (T)par_4.w; chk_pos *= (T)par_4.y; chk_neg *= (T)par_4.w;                          \
                                                                                                    \
-      if ((w - dw_pos >= (T)par_4.x) && (w + dw_neg <= (T)par_4.z)) {                              \
+      if ((w - chk_pos >= (T)par_4.x) && (w + chk_neg <= (T)par_4.z)) {                            \
         w -= dw_pos - dw_neg;                                                                      \
+        w = (w > (T)par_4.z) ? (T)par_4.z : w;                                                     \
+        w = (w < (T)par_4.x) ? (T)par_4.x : w;                                                     \
       } else)
 
 template <typename T, int one_sided, typename count_t, bool x_trans, bool d_trans>
