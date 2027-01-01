@@ -666,6 +666,125 @@ TEST_P(IOManagerTestFixture, BoundManagementNegativeBound) {
   }
 }
 
+// The scales and the input are computed in one kernel if the scale is the absolute maximum. Checks
+// it for sizes around the number of threads for each vector, and with all features that need the
+// scales, against the reference.
+TEST(InputManagementAbsMaxTest, SizesAndBatches) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr c = &context_container;
+
+  const num_t bound = 0.8;
+  const num_t out_bound = 1.0;
+  const int out_size = 7;
+
+  std::default_random_engine generator{2468};
+  std::uniform_real_distribution<float> udist(-1.5f, 1.5f);
+
+  for (int size : {1, 32, 33, 100, 513, 1100}) {
+    InputOutputManager<num_t> iom(c, size, out_size);
+
+    for (int m_batch : {17, 1, 300, 2}) {
+      std::vector<num_t> x(size * m_batch), x_trans(size * m_batch);
+      std::vector<num_t> out(out_size * m_batch, (num_t)0.5);
+      for (int b = 0; b < m_batch; b++) {
+        const float scale = b % 7 == 4 ? 0.0f : 1.0f; // some are all zero
+        for (int i = 0; i < size; i++) {
+          x[i + b * size] = (num_t)(scale * udist(generator));
+        }
+      }
+      transpose(x_trans.data(), x.data(), size, m_batch);
+      // only one vector exceeds the bounds in the first round
+      const int b_exceeded = m_batch / 2;
+      out[out_size * b_exceeded + out_size - 1] = (num_t)1.5;
+
+      CudaArray<num_t> dev_x(c, x), dev_x_trans(c, x_trans), dev_out(c, out), dev_result(c, out);
+      c->synchronize();
+
+      for (const bool trans : {false, true}) {
+        for (const bool with_bm : {false, true}) {
+          for (const num_t nm_thres : {(num_t)0.0, (num_t)0.9}) {
+            const std::string name = "size " + std::to_string(size) + " batch " +
+                                     std::to_string(m_batch) + (trans ? " trans" : "") +
+                                     (with_bm ? " bm" : "") + (nm_thres > 0 ? " thres" : "");
+
+            IOMetaParameter<num_t> io;
+            io.noise_management = NoiseManagementType::AbsMax;
+            io.nm_thres = nm_thres;
+            io.bound_management =
+                with_bm ? BoundManagementType::Iterative : BoundManagementType::None;
+            io.inp_bound = bound;
+            io.inp_res = (num_t)(1.0 / 127.0);
+            io.inp_sto_round = false;
+            io.inp_noise = (num_t)0.0;
+            io.out_bound = out_bound;
+            io.out_res = (num_t)-1.0;
+            io.out_noise = (num_t)0.0;
+            io.out_sto_round = false;
+            io.max_bm_factor = 1000;
+            io.max_bm_res = (num_t)0.25;
+
+            auto check_input = [&](const num_t factor, const int only_batch) {
+              std::vector<num_t> got(size * m_batch);
+              iom.copyTempArrayToHost(got.data());
+              for (int b = 0; b < m_batch; b++) {
+                if (only_batch >= 0 && b != only_batch) {
+                  continue;
+                }
+                num_t scale = Find_Absolute_Max<num_t>(x.data() + b * size, size);
+                if (nm_thres > (num_t)0.0 && scale > nm_thres) {
+                  scale = nm_thres;
+                }
+                scale = scale > (num_t)0.0 ? scale * factor : (num_t)1.0;
+                for (int i = 0; i < size; i++) {
+                  num_t v = x[i + b * size] / scale;
+                  // could be rounded differently
+                  const num_t r = v / io.inp_res;
+                  const num_t tol =
+                      fabsf(fabsf(r - roundf(r)) - 0.5f) < 1e-3f ? io.inp_res * 1.01f : 1e-5f;
+                  v = io.inp_res * (num_t)RPU_ROUNDFUNF(r);
+                  v = MIN(MAX(v, -bound), bound);
+                  ASSERT_NEAR(v, got[trans ? b + i * m_batch : i + b * size], tol)
+                      << name << " vector " << b << " value " << i;
+                }
+              }
+            };
+
+            const num_t *input = trans ? dev_x_trans.getDataConst() : dev_x.getDataConst();
+            iom.initWithInput(input, io, size, m_batch, trans);
+            iom.applyToInput(input);
+            check_input((num_t)1.0, -1);
+
+            if (with_bm && x[b_exceeded * size] != (num_t)0.0) {
+              // the vector beyond the bounds is done again with twice the scale
+              ASSERT_FALSE(iom.applyToOutputInPlace(dev_out.getData(), false)) << name;
+              iom.applyToInput(input);
+              check_input((num_t)2.0, b_exceeded);
+              std::vector<num_t> ok(out_size * m_batch, (num_t)0.5);
+              dev_result.assign(ok.data());
+              c->synchronize();
+              ASSERT_TRUE(iom.applyToOutputInPlace(dev_result.getData(), false)) << name;
+
+              // and no repetition in the next call
+              iom.releaseBuffer();
+              iom.initWithInput(input, io, size, m_batch, trans);
+              iom.applyToInput(input);
+              check_input((num_t)1.0, -1);
+              dev_result.assign(ok.data());
+              c->synchronize();
+              ASSERT_TRUE(iom.applyToOutputInPlace(dev_result.getData(), false)) << name;
+            }
+            iom.releaseBuffer();
+
+            // restore the output for the first round
+            dev_out.assign(out.data());
+            c->synchronize();
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST(NoiseManagerEdgeCasesTest, AbsMaxNPSumTrans2DVariableBatch) {
   CudaContext context_container{-1, false};
   CudaContextPtr c = &context_container;
@@ -699,8 +818,7 @@ TEST(NoiseManagerEdgeCasesTest, AbsMaxNPSumTrans2DVariableBatch) {
       c->synchronize();
 
       nm_ref.compute(dev_x.getDataConst(), NoiseManagementType::AbsMaxNPSum, io, m_b, false);
-      nm_trans.compute(
-          dev_x_trans.getDataConst(), NoiseManagementType::AbsMaxNPSum, io, m_b, true);
+      nm_trans.compute(dev_x_trans.getDataConst(), NoiseManagementType::AbsMaxNPSum, io, m_b, true);
       c->synchronize();
 
       std::vector<num_t> ref_scales(m_b), got_scales(m_b);

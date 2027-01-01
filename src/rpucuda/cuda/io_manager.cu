@@ -11,6 +11,7 @@
 #include <iostream>
 #include <memory>
 #include <random>
+#include <type_traits>
 
 #include "cuda_fp16_util.h"
 #include "cuda_math_util.h"
@@ -376,6 +377,109 @@ __global__ void kernelInputBoundManagementBatch(
 }
 
 /*********************************************************************************/
+/* Input management (with or without bound management) for the first round if the scale of each
+   vector is its absolute maximum. Computes the maxima in the same kernel. The size is the first
+   dimension of the input (not transposed). */
+template <typename T, typename InputIteratorT, bool bound_management>
+__global__ void kernelInputManagementAbsMax(
+    T *output,
+    InputIteratorT input,
+    const int size_in,
+    const int m_batch_in,
+    const int n_lanes,    // threads for each vector: 32, 64, .., blockDim.x
+    T *nm_scale_values,   // will be set
+    T *scale_values,      // will be set [only bound management]
+    int *exceeded_values, // will be set to zero [only bound management]
+    int *any_exceeded,    // will be set to zero [only bound management]
+    const T nm_thres,
+    const T bound_lower,
+    const T bound_upper,
+    const T resolution,
+    const bool sto_round,
+    const T inp_noise_std,
+    const T asymmetry,
+    curandState *random_states) {
+
+  // -- each vector is done by n_lanes threads of one block.
+  // -- RANDOMSTATES need to have 1 for each thread
+  extern __shared__ float warp_max_values[]; // one value for each warp
+
+  const int size = size_in;
+  const int m_batch = m_batch_in;
+
+  const T std = inp_noise_std;
+  const T res = resolution;
+  const bool sr = sto_round && (res > (T)0.0);
+  const bool stoch_if = sr || std > (T)0.0;
+  const T bu = bound_upper;
+  const T bl = bound_lower;
+
+  const int tid = blockDim.x * blockIdx.x + threadIdx.x;
+  const int n_groups = blockDim.x / n_lanes;
+  const int group = threadIdx.x / n_lanes;
+  const int lane = threadIdx.x - group * n_lanes;
+
+  T stoch_value;
+  curandState local_state;
+  if (stoch_if) {
+    local_state = random_states[tid];
+  }
+
+  if (bound_management && tid == 0) {
+    *any_exceeded = 0;
+  }
+
+  const int batch_stride = n_groups * gridDim.x;
+  for (int batch_start = n_groups * blockIdx.x; batch_start < m_batch;
+       batch_start += batch_stride) {
+
+    const int i_batch = batch_start + group;
+    const bool active = i_batch < m_batch;
+    const int offset = i_batch * size;
+
+    const float lane_max = active ? laneAbsMax<T>(input, offset, size, n_lanes) : 0.0f;
+    T local_scale = (T)groupMax(lane_max, n_lanes, warp_max_values);
+
+    if (!active) {
+      continue;
+    }
+
+    if (nm_thres > (T)0.0 && local_scale > nm_thres) {
+      local_scale = nm_thres;
+    }
+
+    if (lane == 0) {
+      nm_scale_values[i_batch] = local_scale;
+      if (bound_management) {
+        scale_values[i_batch] = local_scale;
+        exceeded_values[i_batch] = 0;
+      }
+    }
+
+    for (int i = lane; i < size; i += n_lanes) {
+      const int idx = offset + i;
+      T value = input[idx];
+
+      APPLY_INPUT_NOISE_MANAGMENT(local_scale);
+
+      DISCRETIZE_VALUE_STOCH;
+
+      ADD_NOISE;
+
+      BOUND_CHECK;
+
+      APPLY_ASYMMETRY;
+
+      output[idx] = value;
+    }
+  }
+
+  if (stoch_if) {
+    random_states[tid] = local_state;
+  }
+}
+
+/*********************************************************************************/
 /*Output management: single batch */
 template <typename T, typename OutputIteratorT, bool noise_management>
 __global__ void kernelOutputManagement(
@@ -490,7 +594,8 @@ __global__ void kernelOutputBoundManagement(
     const bool bm_test_negative_bound,
     const T asymmetry,
     curandState *random_states,
-    int *bound_exceeded) {
+    int *bound_exceeded,
+    int *host_exceeded) { // pinned host memory
   const int size = in_size;
   T std = out_noise;
   T res = resolution;
@@ -527,8 +632,8 @@ __global__ void kernelOutputBoundManagement(
   );
   STOCH_FINALIZE(stoch_if);
 
-  if (exceeded > 0) {
-    atomicAdd(bound_exceeded, exceeded);
+  if (exceeded > 0 && atomicAdd(bound_exceeded, exceeded) == 0) {
+    *host_exceeded = 1; // only once
   }
 }
 
@@ -553,7 +658,8 @@ __global__ void kernelOutputBoundManagementBatch(
     const T out_scale,
     const bool bm_test_negative_bound,
     const T asymmetry,
-    curandState *random_states) {
+    curandState *random_states,
+    int *host_exceeded) { // pinned host memory
 
   const int m_batch = m_batch_in;
   const int size = size_in;
@@ -598,8 +704,8 @@ __global__ void kernelOutputBoundManagementBatch(
 
   STOCH_FINALIZE(stoch_if);
 
-  if (exceeded > 0) {
-    atomicAdd(any_exceeded_out, 1);
+  if (exceeded > 0 && atomicAdd(any_exceeded_out, 1) == 0) {
+    *host_exceeded = 1; // only once
   }
 }
 
@@ -625,6 +731,7 @@ InputOutputManager<T>::InputOutputManager(CudaContextPtr c, int in_size, int out
   noise_manager_ = RPU::make_unique<NoiseManager<T>>(context_, in_size_);
 
   CUDA_CALL(cudaMallocHost((void **)&h_exceeded_, sizeof(int)));
+  *h_exceeded_ = 0;
 
   // block & threads
   nthreads_ = RPU_IO_THREADS_PER_BLOCK;
@@ -703,7 +810,19 @@ void InputOutputManager<T>::initWithInput(
       context_->template getSharedBuffer<T>(RPU_BUFFER_OUT, (size_t)m_batch * (size_t)out_size_);
 
   // noise management
-  this->noise_manager_->compute(dev_input, io.noise_management, io, m_batch, input_trans, is_test);
+  temp_absmax_scale_values_ = nullptr;
+  const bool is_absmax = io.noise_management == NoiseManagementType::AbsMax;
+  if (is_absmax && io.isPerfect()) {
+    // scales are not used
+  } else if (
+      is_absmax && std::is_same<T, float>::value && (!input_trans || m_batch == 1) &&
+      !EyeIterHelper<T, InputIteratorT>::isFastEye(dev_input, in_size, input_trans)) {
+    // will be computed together with the input in applyToInput
+    temp_absmax_scale_values_ = this->noise_manager_->initializeAbsMax(m_batch);
+  } else {
+    this->noise_manager_->compute(
+        dev_input, io.noise_management, io, m_batch, input_trans, is_test);
+  }
 
   if (io.bound_management != BoundManagementType::None) {
     // add some logic for the bound management later
@@ -721,6 +840,39 @@ template <typename T> void InputOutputManager<T>::releaseBuffer() {
 
 template <typename T>
 template <typename InputIteratorT>
+void InputOutputManager<T>::applyToInputWithAbsMax(InputIteratorT dev_input) {
+
+  const int m_batch = temp_m_batch_;
+  const bool bm = io_->bound_management != BoundManagementType::None;
+
+  const int n_lanes = getAbsMaxLanes(temp_in_size_, nthreads_);
+  const int n_groups = nthreads_ / n_lanes;
+  const int nblocks = MIN((m_batch + n_groups - 1) / n_groups, nblocks_batch_max_);
+  const int shared_mem = (nthreads_ / 32) * sizeof(float);
+  curandState *random_states = (io_->inp_sto_round || io_->inp_noise > (T)0.0)
+                                   ? context_->getRandomStates(nblocks * nthreads_)
+                                   : nullptr;
+
+#define ARGS                                                                                       \
+  (temp_input_applied_, dev_input, temp_in_size_, m_batch, n_lanes, temp_absmax_scale_values_,     \
+   bm ? dev_scale_values_->getData() : nullptr, bm ? dev_bound_exceeded_->getData() : nullptr,     \
+   bm ? dev_any_exceeded_->getData() : nullptr, io_->nm_thres, -io_->inp_bound, io_->inp_bound,    \
+   io_->inp_res, io_->inp_sto_round, io_->inp_noise, io_->inp_asymmetry, random_states)
+
+  if (bm) {
+    kernelInputManagementAbsMax<T, InputIteratorT, true>
+        <<<nblocks, nthreads_, shared_mem, context_->getStream()>>> ARGS;
+  } else {
+    kernelInputManagementAbsMax<T, InputIteratorT, false>
+        <<<nblocks, nthreads_, shared_mem, context_->getStream()>>> ARGS;
+  }
+#undef ARGS
+
+  temp_absmax_scale_values_ = nullptr; // computed
+}
+
+template <typename T>
+template <typename InputIteratorT>
 void InputOutputManager<T>::applyToInputWithBoundManagement(InputIteratorT dev_input) {
 
   cudaStream_t s = context_->getStream();
@@ -734,6 +886,12 @@ void InputOutputManager<T>::applyToInputWithBoundManagement(InputIteratorT dev_i
   // this will be called within a loop until all are not exceeded
   reduction_due_to_bound_management_ *= bound_management_factor_;
   bound_management_round_++;
+  *h_exceeded_ = 0; // all kernels that write to it have finished, see applyToOutput
+
+  if (temp_absmax_scale_values_ != nullptr) {
+    applyToInputWithAbsMax(dev_input);
+    return;
+  }
 
   if (bound_management_round_ == 2 &&
       io_->bound_management == BoundManagementType::IterativeWorstCase) {
@@ -806,6 +964,8 @@ void InputOutputManager<T>::applyToInput(InputIteratorT dev_input) {
   }
   if (io_->bound_management != BoundManagementType::None) {
     applyToInputWithBoundManagement(dev_input);
+  } else if (temp_absmax_scale_values_ != nullptr) {
+    applyToInputWithAbsMax(dev_input);
   } else {
     cudaStream_t s = context_->getStream();
     int m_batch = temp_m_batch_;
@@ -857,7 +1017,7 @@ bool InputOutputManager<T>::applyToOutputWithBoundManagement(
         dev_scale_values_->getData(), -io_->out_bound, io_->out_bound, io_->out_res,
         io_->out_sto_round, temp_out_scale_, io_->bm_test_negative_bound, io_->out_asymmetry,
         context_->getRandomStates(MIN(nblocks_om * nthreads_, out_size_)),
-        dev_any_exceeded_->getData());
+        dev_any_exceeded_->getData(), h_exceeded_);
   } else {
 
     kernelOutputBoundManagementBatch<<<nblocks_om_batch, nthreads_, 0, s>>>(
@@ -867,12 +1027,15 @@ bool InputOutputManager<T>::applyToOutputWithBoundManagement(
         dev_any_exceeded_->getData(),   // out
         with_out_noise ? io_->out_noise : (T)0.0, -io_->out_bound, io_->out_bound, io_->out_res,
         io_->out_sto_round, temp_out_scale_, io_->bm_test_negative_bound, io_->out_asymmetry,
-        context_->getRandomStates(MIN(nblocks_om_batch * nthreads_, out_size_ * m_batch)));
+        context_->getRandomStates(MIN(nblocks_om_batch * nthreads_, out_size_ * m_batch)),
+        h_exceeded_);
   }
 
-  dev_any_exceeded_->copyTo(h_exceeded_);
+  // the kernel directly writes to the host, so that only the waiting is needed
+  context_->synchronizeStream();
   return (
-      ((*h_exceeded_) == 0) || (reduction_due_to_bound_management_ > (T)io_->max_bm_factor) ||
+      ((*static_cast<volatile int *>(h_exceeded_)) == 0) ||
+      (reduction_due_to_bound_management_ > (T)io_->max_bm_factor) ||
       (io_->inp_res > (T)0.0 &&
        reduction_due_to_bound_management_ > io_->max_bm_res / io_->inp_res));
 }

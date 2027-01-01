@@ -7,6 +7,7 @@
 #include "bit_line_maker.h"
 #include "cuda.h"
 #include "cuda_util.h"
+#include "io_iterator.h"
 #include "rng.h"
 #include "rpucuda_pulsed.h"
 #include "utility_functions.h"
@@ -199,6 +200,94 @@ template <typename T> void testComputeScaleAndK(bool update_bl_management) {
 TYPED_TEST(UMHTestFixture, computeScaleAndK) { testComputeScaleAndK<TypeParam>(true); }
 
 TYPED_TEST(UMHTestFixture, computeScale) { testComputeScaleAndK<TypeParam>(false); }
+
+// The maxima of x and d are computed in one kernel, except for transposed inputs. Checks sizes
+// around the number of threads that are used for each vector, all layouts, and one-hot vectors.
+TYPED_TEST(UMHTestFixture, AbsMaxOfXAndD) {
+  using T = TypeParam;
+  CudaContext context_container{-1, false};
+  CudaContextPtr c = &context_container;
+
+  const int BL = 31;
+  const T dw_min = 0.001;
+  const T lr = 0.01;
+  const int max_batch = 300;
+
+  std::default_random_engine generator{4321};
+  std::uniform_real_distribution<float> udist(-1., 1.);
+
+  const std::vector<std::pair<int, int>> sizes = {{1, 1},    {33, 32},   {7, 700},  {513, 2},
+                                                  {64, 129}, {257, 256}, {1100, 30}};
+  for (const auto &size : sizes) {
+    const int x_size = size.first;
+    const int d_size = size.second;
+    UpdateManagementHelper<T> umh(c, x_size, d_size);
+    CudaArray<uint32_t> zero_value(c, 1);
+
+    for (int m_batch : {3, 300, 1, 64}) {
+
+      std::vector<T> x(x_size * m_batch), x_trans(x_size * m_batch), x_ref(m_batch, (T)0.0);
+      std::vector<T> d(d_size * m_batch), d_trans(d_size * m_batch), d_ref(m_batch, (T)0.0);
+      for (int b = 0; b < m_batch; b++) {
+        const float scale = b % 5 == 4 ? 0.0f : fabsf(udist(generator)); // some are all zero
+        for (int i = 0; i < x_size; i++) {
+          const T v = (T)(scale * udist(generator));
+          x[i + b * x_size] = v;
+          x_trans[b + i * m_batch] = v;
+          x_ref[b] = MAX(x_ref[b], (T)fabsf(v));
+        }
+        for (int i = 0; i < d_size; i++) {
+          const T v = (T)(5.0f * udist(generator));
+          d[i + b * d_size] = v;
+          d_trans[b + i * m_batch] = v;
+          d_ref[b] = MAX(d_ref[b], (T)fabsf(v));
+        }
+      }
+      CudaArray<T> cu_x(c, x), cu_x_trans(c, x_trans), cu_d(c, d), cu_d_trans(c, d_trans);
+      c->synchronize();
+
+      auto check = [&](const bool x_eye, const bool d_eye, const std::string &name) {
+        std::vector<T> x_max(max_batch), d_max(max_batch);
+        umh.getXMaxValues(x_max.data());
+        umh.getDMaxValues(d_max.data());
+        for (int b = 0; b < m_batch; b++) {
+          ASSERT_FLOAT_EQ(x_max[b], x_eye ? (T)1.0 : x_ref[b])
+              << name << " x " << x_size << " d " << d_size << " batch " << m_batch << " " << b;
+          ASSERT_FLOAT_EQ(d_max[b], d_eye ? (T)1.0 : d_ref[b])
+              << name << " x " << x_size << " d " << d_size << " batch " << m_batch << " " << b;
+        }
+        uint32_t value = 1;
+        zero_value.copyTo(&value);
+        ASSERT_EQ(value, (uint32_t)0) << name;
+      };
+
+      const T *x_data = cu_x.getDataConst();
+      const T *d_data = cu_d.getDataConst();
+      for (const bool x_is_trans : {false, true}) {
+        for (const bool d_is_trans : {false, true}) {
+          zero_value.setConst(7);
+          umh.computeKandScaleValues(
+              x_is_trans ? cu_x_trans.getDataConst() : x_data,
+              d_is_trans ? cu_d_trans.getDataConst() : d_data, dw_min, lr, true, true, m_batch,
+              x_is_trans, d_is_trans, BL, (T)1.0, (T)1.0, (T)-1.0, (T)-1.0, zero_value.getData());
+          check(false, false, x_is_trans ? "x trans" : "x");
+        }
+      }
+
+      zero_value.setConst(7);
+      umh.computeKandScaleValues(
+          EyeInputIterator<T>(x_size, 0), d_data, dw_min, lr, true, true, m_batch, false, false, BL,
+          (T)1.0, (T)1.0, (T)-1.0, (T)-1.0, zero_value.getData());
+      check(true, false, "x one-hot");
+
+      zero_value.setConst(7);
+      umh.computeKandScaleValues(
+          x_data, EyeInputIterator<T>(d_size, 0), dw_min, lr, true, true, m_batch, false, false, BL,
+          (T)1.0, (T)1.0, (T)-1.0, (T)-1.0, zero_value.getData());
+      check(false, true, "d one-hot");
+    }
+  }
+}
 
 TYPED_TEST(UMHTestFixture, PrecomputedSprobAllModes) {
   using T = TypeParam;

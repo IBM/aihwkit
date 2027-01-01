@@ -8,6 +8,8 @@
 #include "cuda_util.h"
 #if defined(RPU_TORCH_CUDA_BUFFERS)
 #include <ATen/ATen.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #endif
 
@@ -15,21 +17,25 @@ namespace RPU {
 
 #if defined(RPU_TORCH_CUDA_BUFFERS)
 
+/* Memory of torch's caching allocator. This is used directly, since creating a tensor takes longer
+   (a buffer is requested several times for each forward, backward or update). */
 struct TorchBuffer {
-  at::Tensor tensor;
+  c10::DataPtr data;
+  size_t n_bytes;
 };
 
 template <typename T> void CudaBuffer<T>::print(size_t size) const {
   if (!buffer_) {
     return;
   }
-  auto values = buffer_->tensor.cpu();
-
-  size_t n = values.numel() > size ? size : values.numel();
+  const size_t numel = buffer_->n_bytes / sizeof(T);
+  const size_t n = numel > size ? size : numel;
+  std::vector<T> values(n);
+  CUDA_CALL(cudaMemcpy(values.data(), buffer_->data.get(), n * sizeof(T), cudaMemcpyDeviceToHost));
   for (size_t i = 0; i < n; ++i) {
-    std::cout << "[" << i << "]:" << values[i] << ", ";
+    std::cout << "[" << i << "]:" << (float)values[i] << ", ";
   }
-  if (n < values.numel()) {
+  if (n < numel) {
     std::cout << "...";
   }
   std::cout << std::endl;
@@ -38,26 +44,23 @@ template <typename T> void CudaBuffer<T>::print(size_t size) const {
 template <typename T> T *CudaBuffer<T>::get(CudaContextPtr c, size_t size) {
   mutex_.lock(); // need to be explicitely released to avoid multi-threading issues
 
-  if (!buffer_ || (size_t)buffer_->tensor.numel() < size ||
-      c->getGPUId() != buffer_->tensor.device().index()) {
+  const size_t n_bytes = size * sizeof(T);
+  if (!buffer_ || buffer_->n_bytes < n_bytes || c->getGPUId() != buffer_->data.device().index()) {
     // Build the buffers.
-    std::vector<int64_t> dims{(signed long)size};
-    auto options = at::TensorOptions().device(at::kCUDA, c->getGPUId()).requires_grad(false);
-
-#ifdef RPU_DEFINE_CUDA_HALF_ARRAY
-    if (std::is_same<T, half_t>::value) {
-      options = options.dtype(at::kHalf);
-    }
-#endif
-    if (std::is_same<T, double>::value) {
-      options = options.dtype(at::kDouble);
-    } else {
-      options = options.dtype(at::kFloat);
-    }
     if (buffer_ && torch_stream_ != c->getStream()) {
       c->synchronize(); // the old buffer might still be used (see release)
     }
-    buffer_ = std::make_shared<TorchBuffer>(TorchBuffer{at::empty(dims, options)});
+    buffer_ = nullptr; // before the allocation, so that the memory can be used again
+
+    static const bool is_initialized = []() { // torch initializes CUDA with the first tensor
+      at::empty({1}, at::TensorOptions().device(at::kCUDA));
+      return true;
+    }();
+    (void)is_initialized;
+
+    const c10::cuda::CUDAGuard guard(c->getGPUId());
+    buffer_ = std::make_shared<TorchBuffer>(
+        TorchBuffer{c10::cuda::CUDACachingAllocator::get()->allocate(n_bytes), n_bytes});
     torch_stream_ = c10::cuda::getCurrentCUDAStream(c->getGPUId()).stream();
     if (torch_stream_ != c->getStream()) {
       // earlier work of torch on its own stream might still use the memory
@@ -65,12 +68,7 @@ template <typename T> T *CudaBuffer<T>::get(CudaContextPtr c, size_t size) {
     }
   }
   tmp_context_ = c;
-#ifdef RPU_DEFINE_CUDA_HALF_ARRAY
-  if (std::is_same<T, half_t>::value) {
-    return reinterpret_cast<T *>(buffer_->tensor.template data_ptr<at::Half>());
-  }
-#endif
-  return buffer_->tensor.template data_ptr<T>();
+  return static_cast<T *>(buffer_->data.get());
 }
 
 // copy constructor

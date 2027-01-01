@@ -103,6 +103,9 @@ private:
 
   template <typename InputIteratorT> void applyToInputWithBoundManagement(InputIteratorT dev_input);
 
+  // first round if the scales are the absolute maxima, which are computed in the same kernel
+  template <typename InputIteratorT> void applyToInputWithAbsMax(InputIteratorT dev_input);
+
   template <typename OutputIteratorT>
   bool applyToOutputWithBoundManagement(
       OutputIteratorT dev_output, const bool trans, const bool with_out_noise = true);
@@ -131,6 +134,7 @@ private:
   const IOMetaParameter<T> *io_;
   T *temp_input_applied_ = nullptr;
   T *temp_output_applied_ = nullptr;
+  T *temp_absmax_scale_values_ = nullptr; // set if these scales are still to be computed
 
   std::unique_ptr<CudaArray<T>> dev_scale_values_ = nullptr;
   std::unique_ptr<CudaArray<int>> dev_bound_exceeded_ = nullptr;

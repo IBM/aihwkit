@@ -302,6 +302,11 @@ void NoiseManager<T>::computeNPSum(InputIteratorT dev_input, int m_batch, bool t
   }
 }
 
+template <typename T> T *NoiseManager<T>::initializeAbsMax(int m_batch) {
+  nm_type_ = NoiseManagementType::AbsMax;
+  return amaximizer_->initializeMaxValues(m_batch);
+}
+
 template <typename T> void NoiseManager<T>::setAverageAbsMax(T value) {
   dev_ravg_scale_value_->setConst(value);
   dev_scale_values_->setConst(value);

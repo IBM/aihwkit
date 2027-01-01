@@ -43,6 +43,9 @@ public:
       bool trans = false,
       bool is_test = false);
 
+  /* Selects AbsMax without computing the scales. They need to be written to the returned array. */
+  T *initializeAbsMax(int m_batch);
+
   // debugging functions
   inline void copyScaleValuesToHost(T *dest) const { dev_scale_values_->copyTo(dest); };
   void printScaleValues() const { dev_scale_values_->printValues(); };

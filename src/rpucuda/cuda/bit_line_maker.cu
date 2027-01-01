@@ -2092,7 +2092,9 @@ void BitLineMaker<T>::makeCounts(
       dev_d_noz_ = RPU::make_unique<CudaArray<uint32_t>>(context_, 1);
       context_->synchronize();
     }
-    dev_d_noz_->setConst(0); // needs to be initialized to zero..
+    if (!um_if) {
+      dev_d_noz_->setConst(0); // needs to be zero. Otherwise done in computeKandScaleValues
+    }
     dev_d_noz = dev_d_noz_->getData();
   }
 
@@ -2124,7 +2126,7 @@ void BitLineMaker<T>::makeCounts(
     if (um_if) {
       umh_->computeKandScaleValues(
           x_in, d_in, weight_granularity, lr, current_um_, current_ublm_, m_batch, x_trans, d_trans,
-          current_BL_, up.um_reg_scale, up.um_grad_scale, B, A);
+          current_BL_, up.um_reg_scale, up.um_grad_scale, B, A, dev_d_noz);
 
       x_sprob_values = umh_->getXSprobData();
       d_sprob_values = umh_->getDSprobData();

@@ -25,9 +25,10 @@ from torch import (
     eye,
     randn,
     zeros,
-    logical_or,
+    ops,
 )
 
+from torch import bool as torch_bool
 from torch import device as torch_device
 from torch import max as torch_max
 from torch.nn import Parameter, Module
@@ -854,6 +855,18 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
             x_input = self.apply_input_range(x_input, not is_test) / self.input_range
         return x_input
 
+    def can_save_output(self) -> bool:
+        """Whether the raw output of the tile can be saved for the backward pass.
+
+        This is only possible if the user never gets this tensor, as it otherwise could be
+        modified in-place, e.g. by an activation function.
+        """
+        return self.input_range is None and (
+            self.digital_bias
+            or self.out_scaling_alpha is not None
+            or self.mapping_scales is not None
+        )
+
     def post_forward(
         self, x_output: Tensor, dim: int, is_test: bool = False, ctx: Any = None
     ) -> Tensor:
@@ -874,9 +887,11 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
         if self.handle_output_bound:
             bound = self.get_forward_out_bound()  # pylint: disable=assignment-from-none
         if bound is not None and ctx is not None:
-            # pylint: disable=invalid-unary-operand-type
-            grad_zero_msk = logical_or(x_output >= bound, x_output <= -bound)
-            ctx.saved_analog_tensors.append(grad_zero_msk)
+            if self.can_save_output():
+                # the gradient is clipped in ``pre_backward`` with a single operation
+                ctx.saved_analog_tensors.append(x_output)
+            else:
+                ctx.saved_analog_tensors.append(x_output.abs() >= bound)
 
         # Only applies to QuantizedTorchInferenceTile, as it applies the
         # scales differently than the rest of the tiles.
@@ -1084,11 +1099,13 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
             d_input = d_input * self.get_mapping_scales().view(tensor_view)
 
         if self.handle_output_bound and ctx is not None:
-            zero_grad_msk = (
-                None if len(ctx.saved_analog_tensors) < 2 else ctx.saved_analog_tensors[1]
-            )
-            if zero_grad_msk is not None:
-                d_input = where(zero_grad_msk, 0.0, d_input)
+            saved = None if len(ctx.saved_analog_tensors) < 2 else ctx.saved_analog_tensors[1]
+            if saved is not None and saved.dtype == torch_bool:
+                d_input = where(saved, 0.0, d_input)
+            elif saved is not None:
+                # zero if the output is at or beyond the bounds
+                bound = self.get_forward_out_bound()  # pylint: disable=assignment-from-none
+                d_input = ops.aten.hardtanh_backward(d_input, saved, -bound, bound)
 
         return d_input
 

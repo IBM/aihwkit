@@ -31,7 +31,8 @@ public:
       const T um_reg_scale,
       const T um_grad_scale,
       const T x_scaleprob = (T)-1.0,
-      const T d_scaleprob = (T)-1.0);
+      const T d_scaleprob = (T)-1.0,
+      uint32_t *zero_value = nullptr); // is set to zero (if given)
 
   void computeKcBlock(int m_batch);
   void computeKc(int m_batch);

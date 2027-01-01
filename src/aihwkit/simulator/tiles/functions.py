@@ -19,7 +19,6 @@ class AnalogFunction(Function):
     # pylint: disable=arguments-differ, protected-access, abstract-method
 
     @staticmethod
-    @no_grad()
     def forward(
         ctx: Any,
         analog_ctx: AnalogContext,
