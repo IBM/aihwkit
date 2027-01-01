@@ -553,10 +553,10 @@ TEST(RPUDeviceNoiseTest, PulseNoiseDistributionAndWriteNoise) {
     dp.dw_min_std = 0.0;
     dp.dw_min_dtod = 0.0;
     dp.write_noise_std = 5.0; // scaled write noise = 5.0 * 0.01 = 0.05
-    dp.slope_up = 0.0;
-    dp.slope_down = 0.0;
-    dp.slope_up_dtod = 0.0;
-    dp.slope_down_dtod = 0.0;
+    dp.ls_decrease_up = 0.0;
+    dp.ls_decrease_down = 0.0;
+    dp.ls_decrease_up_dtod = 0.0;
+    dp.ls_decrease_down_dtod = 0.0;
     dp.w_max = 10.0;
     dp.w_min = -10.0;
     dp.w_max_dtod = 0.0;

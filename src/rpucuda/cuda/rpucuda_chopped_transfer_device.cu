@@ -176,7 +176,9 @@ int ChoppedTransferRPUDeviceCuda<T>::getTransferEvery(
 
 namespace {
 inline float hostRint(float x) { return std::rint(x); }
+#ifdef RPU_USE_DOUBLE
 inline double hostRint(double x) { return std::rint(x); }
+#endif
 #ifdef RPU_USE_FP16
 inline half_t hostRint(half_t x) { return (half_t)std::rint((float)x); }
 #endif
