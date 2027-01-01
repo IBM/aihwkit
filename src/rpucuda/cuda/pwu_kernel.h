@@ -1102,14 +1102,12 @@ __global__ void kernelUpdateWBatchFunctor(
 #define RPU_UWBS_READ_INTO_SHARED                                                                  \
   {                                                                                                \
     const int cur_batch = MIN(batch_stride, m_batch - i_stride);                                   \
-    if (d_trans && nK32 == 1) {                                                                    \
-      for (int d_s = x_sub_idx; d_s < D_BLOCK_SIZE; d_s += x_block_size) {                         \
-        const int d_idx_l = d_block_start + d_s;                                                   \
-        if (d_idx_l < dsz) {                                                                       \
-          const count_t *src = d_counts + (size_t)d_idx_l * m_batch + i_stride;                    \
-          for (int b = d_sub_idx; b < cur_batch; b += D_BLOCK_SIZE) {                              \
-            shared_d_and_x_counts[b * d_shared_stride + d_s] = src[b];                             \
-          }                                                                                        \
+    if (d_trans && nK32 == 1 && cur_batch >= 16) {                                                 \
+      const int d_limit = MIN(D_BLOCK_SIZE, dsz - d_block_start);                                  \
+      for (int d_s = x_sub_idx; d_s < d_limit; d_s += x_block_size) {                              \
+        const count_t *src = d_counts + (size_t)(d_block_start + d_s) * m_batch + i_stride;        \
+        for (int b = d_sub_idx; b < cur_batch; b += D_BLOCK_SIZE) {                                \
+          shared_d_and_x_counts[b * d_shared_stride + d_s] = src[b];                               \
         }                                                                                          \
       }                                                                                            \
     } else {                                                                                       \
@@ -1134,7 +1132,7 @@ __global__ void kernelUpdateWBatchFunctor(
       }                                                                                            \
     }                                                                                              \
                                                                                                    \
-    if (x_trans && nK32 == 1) {                                                                    \
+    if (x_trans && nK32 == 1 && cur_batch >= 16) {                                                 \
       const int x_idx_l = x_block_start + x_sub_idx;                                               \
       if (x_idx_l < xsz) {                                                                         \
         const count_t *src = x_counts + (size_t)x_idx_l * m_batch + i_stride;                      \
@@ -1661,7 +1659,10 @@ __device__ __forceinline__ void updateChopper(
     int wo_idx = getWeightOutputIdx(                                                               \
         x_index, d_index, i_weight_output, wo_column, xsz, dsz, n_wo, wo_val_start,                \
         wo_flexible_in_size);                                                                      \
-    weight_output[wo_idx] = entered ? getApparentWeightFunctor(up_fun, w, par_2, par_1, 0) : w;    \
+    weight_output[wo_idx] =                                                                        \
+        (std::is_same<count_t, uint64_t>::value && fast_one && modified)                           \
+            ? getApparentWeightFunctor(up_fun, w, par_2, par_1, 0)                                 \
+            : w;                                                                                   \
     int out_index = (wo_column ? d_index : x_index);                                               \
     int out_size = (wo_column ? dsz : xsz);                                                        \
     weight_output_out_chopper[out_index + i_weight_output * out_size] =                            \
@@ -1784,7 +1785,6 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
   int wo_countdown = (n_wo > 0 && wo_every > 0) ? wo_every - wo_batch_start % wo_every : 0;
 
   bool fast_one = false;
-  bool entered = false;
   bool modified = false;
   if (within_range) {
     RPU_FUNCTOR_LOAD_PARAMS;
@@ -1873,12 +1873,11 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
             const uint32_t until_output = weight_output_signal ^ (weight_output_signal - 1);
             uint32_t bits = n & until_output;
             if (bits != 0) {
-              modified = true;
               const uint32_t neg_mask = current_chop_neg ? ~negative : negative;
               if (fast_one) {
-                if (!entered) {
+                if (!modified) {
                   enterWeightFunctor(up_fun, w, par_4, par_2, par_1, 0);
-                  entered = true;
+                  modified = true;
                 }
 #pragma unroll 1
                 while (bits != 0) {
@@ -1902,6 +1901,7 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
                   }
                 }
               } else {
+                modified = true;
 #pragma unroll 1
                 for (; bits != 0; bits &= bits - 1) {
                   const int i_bit = __ffs(bits) - 1;
@@ -1925,10 +1925,6 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
 
           if (n > 0) {
             modified = true;
-            if (entered) {
-              w = getApparentWeightFunctor(up_fun, w, par_2, par_1, 0);
-              entered = false;
-            }
             negative = ((negative > 0) != current_chop_neg) ? 1 : 0;
             up_fun(
                 w, n, negative, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
@@ -1947,7 +1943,9 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
 
   if (within_range) {
     if (modified) {
-      weights[idx] = entered ? getApparentWeightFunctor(up_fun, w, par_2, par_1, 0) : w;
+      weights[idx] = (std::is_same<count_t, uint64_t>::value && fast_one)
+                         ? getApparentWeightFunctor(up_fun, w, par_2, par_1, 0)
+                         : w;
       if (use_par_1 && !fast_one) {
         params_1[idx] = par_1;
       }

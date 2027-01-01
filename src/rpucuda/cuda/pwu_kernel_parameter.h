@@ -343,19 +343,12 @@ DEFINE_PWU_KERNEL_BASE(
 
     int nK32_shared = this->implicit_pulses ? 1 : nK32;
     int reserved_shared_mem = 128 * sizeof(T); // for global pars
-    int num_d_blocks = (d_size + 31) / 32;
-    this->nthreads = RPU_THREADS_PER_BLOCK_UPDATE;
-    while (this->nthreads > 32) {
-      int x_bs = this->nthreads / 32;
-      int total_blocks = num_d_blocks * ((x_size + x_bs - 1) / x_bs);
-      if (total_blocks >= construction_context->getSMCount() * 2) {
-        break;
-      }
-      this->nthreads /= 2;
-    }
+    int sz = (d_size + 31) / 32 * 32 * (x_size + 15) / 16 * 16;
+    this->nthreads = MIN(RPU_THREADS_PER_BLOCK_UPDATE, sz);
+    this->nthreads = (this->nthreads + 31) / 32 * 32;
+    this->nblocks =
+        MIN(this->max_block_count, construction_context->getNBlocks(sz, this->nthreads));
     int x_bs = this->nthreads / 32;
-    int total_blocks = num_d_blocks * ((x_size + x_bs - 1) / x_bs);
-    this->nblocks = MIN(this->max_block_count, total_blocks);
     int x_shared_bs = ((x_bs & 1) == 0) ? (x_bs + 1) : x_bs;
     this->shared_mem_per_batch = (x_shared_bs + 33) * this->sizeof_count * nK32_shared;
     int max_shared_mem = (construction_context->getSharedMemPerBlock() - reserved_shared_mem) /
@@ -466,20 +459,13 @@ DEFINE_PWU_KERNEL_BASE(
 
     int nK32_shared = this->implicit_pulses ? 1 : nK32;
     int reserved_shared_mem = 128 * sizeof(T); // for global pars
-    int num_d_blocks = (d_size + 31) / 32;
-    this->nthreads = RPU_THREADS_PER_BLOCK_UPDATE;
-    while (this->nthreads > 32) {
-      int x_bs = this->nthreads / 32;
-      int total_blocks = num_d_blocks * ((x_size + x_bs - 1) / x_bs);
-      if (total_blocks >= construction_context->getSMCount() * 2) {
-        break;
-      }
-      this->nthreads /= 2;
-    }
-    int x_bs = this->nthreads / 32;
-    int total_blocks = num_d_blocks * ((x_size + x_bs - 1) / x_bs);
+    int sz = (d_size + 31) / 32 * 32 * (x_size + 15) / 16 * 16;
+    this->nthreads = MIN(RPU_THREADS_PER_BLOCK_UPDATE, sz);
+    this->nthreads = (this->nthreads + 31) / 32 * 32;
     this->use_cwo = true;
-    this->nblocks = MIN(this->max_block_count, total_blocks);
+    this->nblocks =
+        MIN(this->max_block_count, construction_context->getNBlocks(sz, this->nthreads));
+    int x_bs = this->nthreads / 32;
     int x_shared_bs = ((x_bs & 1) == 0) ? (x_bs + 1) : x_bs;
     this->shared_mem_per_batch = (x_shared_bs + 33) * this->sizeof_count * nK32_shared;
     if (this->use_bo64 && up.update_bl_management) {
