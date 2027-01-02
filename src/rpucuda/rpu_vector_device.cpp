@@ -132,11 +132,11 @@ template <typename T>
 VectorRPUDevice<T>::VectorRPUDevice(const VectorRPUDevice<T> &other)
     : PulsedRPUDeviceBase<T>(other) {
 
-  reduce_weightening_ = other.reduce_weightening_;
   current_device_idx_ = other.current_device_idx_;
   current_update_idx_ = other.current_update_idx_;
 
   allocateContainers(other.n_devices_);
+  reduce_weightening_ = other.reduce_weightening_;
 
   if (other.weights_vec_ != nullptr) {
     RPU::math::copy<T>(
@@ -366,7 +366,11 @@ void VectorRPUDevice<T>::loadExtra(
   for (size_t k = 0; k < rpu_device_vec_.size(); k++) {
     rpu_device_vec_[k]->loadExtra(state, std::to_string(k), strict);
   }
-  RPU::load(state, "reduce_weightening", reduce_weightening_, strict);
+  std::vector<T> loaded_rw;
+  RPU::load(state, "reduce_weightening", loaded_rw, strict);
+  if (!loaded_rw.empty()) {
+    reduce_weightening_ = std::move(loaded_rw);
+  }
   RPU::load(state, "current_device_idx", current_device_idx_, strict);
   RPU::load(state, "current_update_idx", current_update_idx_, strict);
 }

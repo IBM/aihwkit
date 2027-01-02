@@ -120,6 +120,9 @@ DynamicTransferRPUDevice<T>::DynamicTransferRPUDevice(const DynamicTransferRPUDe
   running_mean_ = other.running_mean_;
   past_mean_ = other.past_mean_;
   in_chopper_switched_ = other.in_chopper_switched_;
+  transfers_since_in_chop_ = other.transfers_since_in_chop_;
+  n_transfers_ = other.n_transfers_;
+  batch_write_enabled_ = other.batch_write_enabled_;
 
   feedback_data_ = other.feedback_data_;
   feedback_data_idx_ = other.feedback_data_idx_;
@@ -152,6 +155,9 @@ DynamicTransferRPUDevice<T>::operator=(DynamicTransferRPUDevice<T> &&other) noex
 
   past_mean_ = std::move(other.past_mean_);
   in_chopper_switched_ = std::move(other.in_chopper_switched_);
+  transfers_since_in_chop_ = std::move(other.transfers_since_in_chop_);
+  n_transfers_ = other.n_transfers_;
+  batch_write_enabled_ = other.batch_write_enabled_;
 
   feedback_data_ = other.feedback_data_;
   feedback_data_idx_ = other.feedback_data_idx_;
@@ -175,6 +181,9 @@ void DynamicTransferRPUDevice<T>::populate(
   running_mean_.resize((size_t)this->size_, 0);
   past_mean_.resize((size_t)this->size_, 0);
   in_chopper_switched_.resize((size_t)par.getInSize(), false);
+  transfers_since_in_chop_.assign((size_t)par.getInSize(), 0);
+  n_transfers_ = 0;
+  batch_write_enabled_ = false;
 
   // past momentum related
   T w_max = this->rpu_device_vec_[0]->getNumStates() * weight_granularity / (T)2.0;
@@ -190,6 +199,40 @@ void DynamicTransferRPUDevice<T>::populate(
   v[FEEDBACK_MOD] = period * (T)par.experimental_feedback_mod;
   feedback_data_idx_ = 0;
   feedback_data_ = v;
+}
+
+template <typename T> int DynamicTransferRPUDevice<T>::resetCounters(bool force) {
+  n_transfers_ = 0;
+  batch_write_enabled_ = false;
+  std::fill(in_chopper_switched_.begin(), in_chopper_switched_.end(), false);
+  std::fill(transfers_since_in_chop_.begin(), transfers_since_in_chop_.end(), 0);
+  return ChoppedTransferRPUDevice<T>::resetCounters(force);
+}
+
+template <typename T>
+void DynamicTransferRPUDevice<T>::initUpdateCycle(
+    T **weights,
+    const PulsedUpdateMetaParameter<T> &up,
+    T current_lr,
+    int m_batch_info,
+    const T *x_input,
+    const int x_inc,
+    const T *d_input,
+    const int d_inc) {
+  if (this->batch_sample_idx_ == 0) {
+    // Match CUDA's batch-level post-warmup write gate:
+    //   nwo_counter > n_wo  <=>  n_transfers_ > 0 (at least one transfer in a prior batch)
+    //   cwo_counter > n_period  <=>  current_update_idx_ + m_batch > n_samples * in_size * every
+    const auto &par = getPar();
+    const int mb = MAX(m_batch_info, 1);
+    const int every = this->getTransferEvery(0, mb, up);
+    const uint64_t n_period =
+        (uint64_t)par.getNumInChopSamples() * (uint64_t)par.getInSize() * (uint64_t)every;
+    batch_write_enabled_ =
+        (every > 0) && (n_transfers_ > 0) && (this->current_update_idx_ + (uint64_t)mb > n_period);
+  }
+  ChoppedTransferRPUDevice<T>::initUpdateCycle(
+      weights, up, current_lr, m_batch_info, x_input, x_inc, d_input, d_inc);
 }
 
 /*********************************************************************************/
@@ -237,20 +280,27 @@ void DynamicTransferRPUDevice<T>::readAndUpdate(
 
   // only n_vec=1 supported and sequential update supported
   const T *v_in = vec;
+  bool in_chop = this->in_chopper_[i_slice_start];
 
-  // first read from previous device
+  // Apply in_chopper to the read input vector before transfer_io (matching CUDA)
   this->transfer_tmp_.resize(out_size);
   T *v_out = this->transfer_tmp_.data();
-  this->readVector(FROM_DEVICE_IDX, v_in, v_out, 1.0);
+  if (in_chop) {
+    this->transfer_in_tmp_.resize(in_size);
+    for (int k = 0; k < in_size; ++k) {
+      this->transfer_in_tmp_[k] = -v_in[k];
+    }
+    this->readVector(FROM_DEVICE_IDX, this->transfer_in_tmp_.data(), v_out, 1.0);
+  } else {
+    this->readVector(FROM_DEVICE_IDX, v_in, v_out, 1.0);
+  }
 
   // update running mean and std and do the actual write
   const unsigned int n_samples = par.getNumInChopSamples();
-
-  // note: current_sample is only correct of NOT par.in_chop_random
-  const unsigned int current_sample = ((this->transfer_counter_ % (uint64_t)n_samples) + 1);
   const T sample_momentum = (T)MIN(par.tail_weightening / (T)n_samples, (T)1.0);
   const bool previously_switched = in_chopper_switched_[i_slice_start];
   in_chopper_switched_[i_slice_start] = false;
+  int current_sample = transfers_since_in_chop_[i_slice_start];
 
   T *past_mean_w = past_mean_.data();
   T *fp_w = this->transfer_buffer_vec_[FROM_DEVICE_IDX].data();
@@ -259,16 +309,11 @@ void DynamicTransferRPUDevice<T>::readAndUpdate(
       m_batch_info);
 
   if (par.experimental_correct_accumulation) {
-    lr_scale /= MIN((T)current_sample, (T)1.0 / from_weight_granularity);
+    lr_scale /= MIN((T)(current_sample + 1), (T)1.0 / from_weight_granularity);
   }
 
   const int max_steps = this->transfer_pwu_->getUpPar().desired_BL;
   T buffer_cap = (T)max_steps * par.buffer_cap;
-  bool in_chop = this->in_chopper_[i_slice_start];
-  bool previous_in_chop = in_chop;
-  if (previously_switched) {
-    previous_in_chop = !previous_in_chop;
-  }
   const bool forget_buffer = par.forget_buffer;
   unsigned int non_zero_count = 0;
   const T momentum = par.momentum;
@@ -277,7 +322,8 @@ void DynamicTransferRPUDevice<T>::readAndUpdate(
   PRAGMA_SIMD
   for (int j = 0; j < out_size; j++) {
 
-    T val = v_out[j]; // val is NOT sign corrected (see below)
+    // Remove the applied in_chopper sign (matching CUDA's `val = (in_chop < 0) ? -raw_val : raw_val`)
+    T val = in_chop ? -v_out[j] : v_out[j];
     T n_steps = 0.0;
     T omega = fp_w[i_w];
     T mu_past = past_mean_w[i_w];
@@ -319,16 +365,25 @@ void DynamicTransferRPUDevice<T>::readAndUpdate(
     i_w += w_inc;
   }
 
-  if ((non_zero_count > 0) && (this->transfer_counter_ > n_samples)) {
+  if (previously_switched) {
+    current_sample = 0;
+  }
+  transfers_since_in_chop_[i_slice_start] = current_sample + 1;
+  n_transfers_++;
+
+  if ((non_zero_count > 0) && batch_write_enabled_) {
     T write_lr = par.getWriteLR(to_weight_granularity);
     this->writeVector(TO_DEVICE_IDX, v_in, v_out, write_lr, 1);
   }
 
-  bool switch_choppers = current_sample == n_samples;
+  bool switch_choppers = false;
   if (par.in_chop_random) {
     if (this->rw_rng_.sampleUniform() < par.in_chop_prob) {
       switch_choppers = true;
     }
+  } else {
+    const uint64_t in_chop_every = MAX((int)ceilf((T)1.0 / par.in_chop_prob), 1);
+    switch_choppers = (this->transfer_counter_ % in_chop_every) == 0;
   }
 
   if (switch_choppers) {
@@ -496,6 +551,8 @@ void DynamicTransferRPUDevice<T>::dumpExtra(RPU::state_t &extra, const std::stri
   RPU::state_t state;
 
   RPU::insert(state, "in_chopper_switched", in_chopper_switched_);
+  RPU::insert(state, "transfers_since_in_chop", transfers_since_in_chop_);
+  RPU::insert(state, "n_transfers", n_transfers_);
   RPU::insert(state, "count_lr_scale", count_lr_scale_);
   RPU::insert(state, "feedback_data", feedback_data_);
   RPU::insert(state, "feedback_data_idx", feedback_data_idx_);
@@ -512,6 +569,8 @@ void DynamicTransferRPUDevice<T>::loadExtra(
   auto state = RPU::selectWithPrefix(extra, prefix);
 
   RPU::load(state, "in_chopper_switched", in_chopper_switched_, strict);
+  RPU::load(state, "transfers_since_in_chop", transfers_since_in_chop_, false);
+  RPU::load(state, "n_transfers", n_transfers_, false);
   RPU::load(state, "count_lr_scale", count_lr_scale_, strict);
   RPU::load(state, "feedback_data", feedback_data_, strict);
   RPU::load(state, "feedback_data_idx", feedback_data_idx_, strict);

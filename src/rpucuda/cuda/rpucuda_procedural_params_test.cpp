@@ -386,6 +386,7 @@ TEST(ProceduralParamsTest, CompoundDevicesCPUVsCUDAParity) {
       abs_sum_gpu += std::fabs((double)w_on_gpu[i]);
       ASSERT_NEAR(w_on_cpu[i], w_off_cpu[i], (num_t)1e-5) << "CPU ON vs OFF idx=" << i;
       ASSERT_NEAR(w_on_gpu[i], w_off_gpu[i], (num_t)1e-5) << "CUDA ON vs OFF idx=" << i;
+      ASSERT_NEAR(w_on_cpu[i], w_on_gpu[i], (num_t)2e-4) << "CPU ON vs CUDA ON idx=" << i;
     }
     ASSERT_GT(abs_sum_gpu, 0.0);
   }

@@ -986,14 +986,22 @@ void PulsedRPUDevice<T>::copyInvertDeviceParameter(const PulsedRPUDeviceBase<T> 
     RPU_FATAL("Containers empty");
   }
 
+  T **src_su = rpu->getScaleUp();
+  T **src_sd = rpu->getScaleDown();
+  T **src_mx = rpu->getMaxBound();
+  T **src_mn = rpu->getMinBound();
   for (int i = 0; i < this->size_; ++i) {
     // scaleup/down both have same sign
-    std::swap(w_scale_up_[0][i], w_scale_down_[0][i]);
+    T su_val = src_sd[0][i];
+    T sd_val = src_su[0][i];
+    w_scale_up_[0][i] = su_val;
+    w_scale_down_[0][i] = sd_val;
 
     // min max have sign. mirror
-    T b = w_max_bound_[0][i];
-    w_max_bound_[0][i] = -w_min_bound_[0][i];
-    w_min_bound_[0][i] = -b;
+    T max_val = -src_mn[0][i];
+    T min_val = -src_mx[0][i];
+    w_max_bound_[0][i] = max_val;
+    w_min_bound_[0][i] = min_val;
   }
 }
 

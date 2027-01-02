@@ -267,8 +267,8 @@ class NumpyModel:
         self.w_fast = np.where(pulse, new - reference, self.w_fast)
 
     def read(self, value: np.ndarray, chopper: float) -> np.ndarray:
-        """Read-out of a column of A. Only the CUDA version applies the chopper to the input."""
-        sign = chopper if self.setup.use_cuda else 1.0
+        """Read-out of a column of A with the chopper applied to the input."""
+        sign = chopper
         if not self.setup.transfer_io:
             return value
         pars = defaultdict(float, self.setup.transfer_io)
@@ -300,9 +300,8 @@ class NumpyModel:
             self.readout[:, column] += rate * (value - self.readout[:, column])
         else:
             self.readout[:, column] += self.chopper[column] * value
-        # the CPU version switches in the last round of a period, the CUDA version in the first
-        switch_round = 0 if self.setup.use_cuda else CHOP_EVERY - 1
-        if self.setup.chopper and i_round % CHOP_EVERY == switch_round:
+        # Both CPU and CUDA switch in the first round of a period (round % CHOP_EVERY == 0)
+        if self.setup.chopper and i_round % CHOP_EVERY == 0:
             self.chopper[column] *= -1
         self.n_transfers += 1
 
@@ -835,13 +834,11 @@ class HostValuesTest(TestCase):
             analog_tile.tile.update(
                 from_numpy(x_input).to(device), from_numpy(d_input).to(device), False
             )
-            # the CPU version averages for each vector, before it is used
-            n_pulses, tau = 0.0, (1 - momentum) / (1 if use_cuda else m_batch)
-            for _ in range(1 if use_cuda else m_batch):
-                new_m_x = (1 - tau) * m_x + tau * x_max if m_x > 0 else x_max
-                n_pulses += fast_lr * max_pulses * x_max / ((m_x or 1.0) if use_cuda else new_m_x)
-                m_x = new_m_x
-            n_pulses *= m_batch if use_cuda else 1
+            # Both CPU and CUDA average over the mini-batch once at the end of the step
+            tau = 1 - momentum
+            new_m_x = (1 - tau) * m_x + tau * x_max if m_x > 0 else x_max
+            n_pulses = m_batch * fast_lr * max_pulses * x_max / (m_x or 1.0)
+            m_x = new_m_x
             # reading the weights might already finish the update, thus not in every step
             if i % 2 == 1:
                 np.testing.assert_allclose(get_average("m_x"), m_x, rtol=1e-4)

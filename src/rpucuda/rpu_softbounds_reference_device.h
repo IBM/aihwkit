@@ -106,9 +106,10 @@ template <typename T> class SoftBoundsReferenceRPUDevice : public PulsedRPUDevic
 
       for (int i = 0; i < size; ++i) { w_reference_[0][i] = data_ptrs[n_prev][i]; },
       /*invert copy DP */
+      T **src_ref = rpu->getReference();
       for (int j = 0; j < this->x_size_; ++j) {
         for (int i = 0; i < this->d_size_; ++i) {
-          w_reference_[i][j] = -w_reference_[i][j];
+          w_reference_[i][j] = -src_ref[i][j];
         }
       }
 

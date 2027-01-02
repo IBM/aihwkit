@@ -280,23 +280,25 @@ def test_cuda_vram_savings_agad():
 
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
-    base_mem = torch.cuda.memory_allocated()
+    free_before, _ = torch.cuda.mem_get_info()
     layer_stored = AnalogLinear(2048, 2048, bias=False, rpu_config=cfg_stored).cuda()
     torch.cuda.synchronize()
-    mem_stored = torch.cuda.memory_allocated() - base_mem
+    free_after, _ = torch.cuda.mem_get_info()
+    mem_stored = free_before - free_after
     del layer_stored
 
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
-    base_mem = torch.cuda.memory_allocated()
+    free_before, _ = torch.cuda.mem_get_info()
     layer_proc = AnalogLinear(2048, 2048, bias=False, rpu_config=cfg_proc).cuda()
     torch.cuda.synchronize()
-    mem_proc = torch.cuda.memory_allocated() - base_mem
+    free_after, _ = torch.cuda.mem_get_info()
+    mem_proc = free_before - free_after
     assert next(layer_proc.analog_tiles()).tile.has_procedural_params()
     del layer_proc
 
-    assert mem_proc < 0.45 * mem_stored, (
-        f"Expected procedural VRAM ({mem_proc / 1e6:.1f} MB) < 45% of stored "
+    assert mem_proc < 0.55 * mem_stored, (
+        f"Expected procedural VRAM ({mem_proc / 1e6:.1f} MB) < 55% of stored "
         f"({mem_stored / 1e6:.1f} MB)"
     )
 

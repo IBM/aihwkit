@@ -518,9 +518,8 @@ TEST(ChoppedTransferModesTest, BO64ChopperModesZeroWOBatchesAndAutoScale) {
     }
   }
 
-  // Part 2: Early startAutoScale + d_sparsity exact EMA and determinism check on CUDA across
-  // mixed n_wo==0 / n_wo>0 batches. (Note: CPU auto_scale updates per sample inside
-  // initUpdateCycle, whereas CUDA updates once per batch in startAutoScale/finishAutoScale.)
+  // Part 2: Early startAutoScale + d_sparsity exact EMA and CPU vs CUDA parity across
+  // mixed n_wo==0 / n_wo>0 batches.
   {
     ConstantStepRPUDeviceMetaParameter<num_t> dp_cs;
     dp_cs.dw_min = 0.05;
@@ -604,22 +603,27 @@ TEST(ChoppedTransferModesTest, BO64ChopperModesZeroWOBatchesAndAutoScale) {
       CudaArray<num_t> dev_d(context, d);
       context->synchronize();
 
+      rpu.update(x.data(), d.data(), false, m_batch, false, false);
       rpucuda1.update(dev_x.getData(), dev_d.getData(), false, m_batch, false, false);
       rpucuda2.update(dev_x.getData(), dev_d.getData(), false, m_batch, false, false);
       context->synchronize();
     }
 
-    RPU::state_t extra;
+    RPU::state_t extra, extra_cpu;
     rpucuda1.dumpExtra(extra, "t");
+    rpu.dumpExtra(extra_cpu, "t");
     ASSERT_TRUE(extra.count("t.rpucuda_device.m_x") > 0);
     ASSERT_TRUE(extra.count("t.rpucuda_device.m_d") > 0);
     ASSERT_TRUE(extra.count("t.rpucuda_device.d_sparsity") > 0);
     ASSERT_NEAR(extra["t.rpucuda_device.m_x"][0], (double)ref_mx, 1e-5);
     ASSERT_NEAR(extra["t.rpucuda_device.m_d"][0], (double)ref_md, 1e-5);
+    ASSERT_NEAR(extra_cpu["t.rpu_device.m_x"][0], (double)ref_mx, 1e-5);
+    ASSERT_NEAR(extra_cpu["t.rpu_device.m_d"][0], (double)ref_md, 1e-5);
     ASSERT_GT(extra["t.rpucuda_device.d_sparsity"][0], 0.0);
     ASSERT_LE(extra["t.rpucuda_device.d_sparsity"][0], 1.0);
 
-    std::vector<num_t> w1(x_size * d_size), w2(x_size * d_size);
+    std::vector<num_t> w_cpu(x_size * d_size), w1(x_size * d_size), w2(x_size * d_size);
+    rpu.getWeights(w_cpu.data());
     rpucuda1.getWeights(w1.data());
     rpucuda2.getWeights(w2.data());
     context->synchronize();
@@ -627,6 +631,7 @@ TEST(ChoppedTransferModesTest, BO64ChopperModesZeroWOBatchesAndAutoScale) {
     double abs_sum = 0.0;
     for (int i = 0; i < x_size * d_size; i++) {
       ASSERT_FLOAT_EQ(w1[i], w2[i]) << "auto_scale determinism mismatch at weight " << i;
+      ASSERT_NEAR(w_cpu[i], w1[i], 1e-4) << "auto_scale CPU vs CUDA mismatch at weight " << i;
       abs_sum += std::fabs((double)w1[i]);
     }
     ASSERT_GT(abs_sum, 0.0);
@@ -727,11 +732,8 @@ TEST(ChoppedTransferModesTest, GammaPositiveChopperCorrectionAndZeroWOBatch) {
     dp.transfer_columns = transfer_columns;
     dp.transfer_every = 11;
     dp.units_in_mbatch = false;
-    // Use in_chop_prob = 1.0, in_chop_random = true (matching RPUDeviceCudaTestFixture::CUDAvsCPU)
-    // so both CPU and CUDA flip every transferred column/row on every transfer (periodic
-    // in_chop_random=false has a pre-existing 1-cycle phase offset between CPU and CUDA).
-    dp.in_chop_prob = 1.0;
-    dp.in_chop_random = true;
+    dp.in_chop_prob = 0.5;
+    dp.in_chop_random = false;
     dp.out_chop_prob = 0.0;
     dp.auto_scale = false;
     dp.fast_lr = 0.5;

@@ -108,6 +108,9 @@ public:
     swap(a.running_mean_, b.running_mean_);
     swap(a.past_mean_, b.past_mean_);
     swap(a.in_chopper_switched_, b.in_chopper_switched_);
+    swap(a.transfers_since_in_chop_, b.transfers_since_in_chop_);
+    swap(a.n_transfers_, b.n_transfers_);
+    swap(a.batch_write_enabled_, b.batch_write_enabled_);
     swap(a.count_lr_scale_, b.count_lr_scale_);
 
     swap(a.feedback_data_, b.feedback_data_);
@@ -122,6 +125,16 @@ public:
     return new DynamicTransferRPUDevice<T>(*this);
   };
 
+  void initUpdateCycle(
+      T **weights,
+      const PulsedUpdateMetaParameter<T> &up,
+      T current_lr,
+      int m_batch_info,
+      const T *x_input = nullptr,
+      const int x_inc = 1,
+      const T *d_input = nullptr,
+      const int d_inc = 1) override;
+  int resetCounters(bool force = false) override;
   void readAndUpdate(
       int to_device_idx,
       int from_device_idx,
@@ -159,6 +172,9 @@ private:
   std::vector<T> running_mean_;
   std::vector<T> past_mean_;
   std::vector<bool> in_chopper_switched_;
+  std::vector<int> transfers_since_in_chop_;
+  uint64_t n_transfers_ = 0;
+  bool batch_write_enabled_ = false;
   T count_lr_scale_ = 1.0;
 
   std::vector<T> feedback_data_;

@@ -125,7 +125,13 @@ public:
     swap(a.m_d_, b.m_d_);
     swap(a.d_sparsity_, b.d_sparsity_);
     swap(a.x_signed_indices_tmp_, b.x_signed_indices_tmp_);
+    swap(a.transfer_in_tmp_, b.transfer_in_tmp_);
     swap(a.transfer_counter_, b.transfer_counter_);
+    swap(a.batch_sample_idx_, b.batch_sample_idx_);
+    swap(a.batch_m_batch_, b.batch_m_batch_);
+    swap(a.batch_x_max_sum_, b.batch_x_max_sum_);
+    swap(a.batch_d_max_sum_, b.batch_d_max_sum_);
+    swap(a.batch_d_sparsity_sum_, b.batch_d_sparsity_sum_);
   }
   void dumpExtra(RPU::state_t &extra, const std::string prefix) override;
   void loadExtra(const RPU::state_t &extra, const std::string prefix, bool strict) override;
@@ -165,6 +171,12 @@ public:
       const int x_inc = 1,
       const T *d_input = nullptr,
       const int d_inc = 1) override;
+  void finishUpdateCycle(
+      T **weights,
+      const PulsedUpdateMetaParameter<T> &up,
+      T current_lr,
+      int m_batch_info) override;
+  int resetCounters(bool force = false) override;
   T getPulseCountLearningRate(
       T lr, int current_m_batch, const PulsedUpdateMetaParameter<T> &up) override;
 
@@ -178,6 +190,7 @@ protected:
 
   std::vector<bool> in_chopper_;
   std::vector<bool> out_chopper_;
+  std::vector<T> transfer_in_tmp_;
   T m_x_ = 0.0;
   T m_d_ = 0.0;
   T d_sparsity_ = 0.0;
@@ -187,6 +200,11 @@ protected:
   inline T getCurrentGradStrength() const { return m_x_ * m_d_; };
 
   uint64_t transfer_counter_ = 0;
+  int batch_sample_idx_ = 0;
+  int batch_m_batch_ = 1;
+  T batch_x_max_sum_ = 0.0;
+  T batch_d_max_sum_ = 0.0;
+  T batch_d_sparsity_sum_ = 0.0;
 
 private:
   std::vector<int> x_signed_indices_tmp_;
