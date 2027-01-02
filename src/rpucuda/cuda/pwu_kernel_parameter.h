@@ -575,6 +575,19 @@ DEFINE_PWU_KERNEL_BASE(
  * PWUKernelParameterBatchSharedWeightOutputFunctor
  *********************************************************************************/
 
+#define RPU_BO64_WO_ARGS                                                                           \
+  (dev_weights, blm->getXCountsBo64Data(), this->x_size, blm->getDCountsBo64Data(), this->d_size,  \
+   rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),                             \
+   rpucuda_device->get1ParamsData(), rpucuda_device->getGlobalParamsData(), blm->getCurrentBL(),   \
+   blm->getBo64Batch(m_batch), batch_load_stride, dw_min_std, cwo->getWeightOutputData(),          \
+   cwo->getWeightOutputInChopperData(), cwo->getWeightOutputOutChopperData(),                      \
+   cwo->getNumWeightOutputs(), cwo->getNWOCounter(), cwo_par.every, cwo_par.use_columns,           \
+   cwo->getValStart(), cwo->getBatchStart(), cwo->getFlexibleInSize(), cwo_par.in_chop_prob,       \
+   cwo_par.out_chop_prob, cwo->getXChopperInData(), cwo->getDChopperInData(),                      \
+   cwo->getXChopperOutData(), cwo->getDChopperOutData(), cwo->getXSwitchingProbData(),             \
+   cwo->getDSwitchingProbData(), dev_states, cwo->getWeightOutputSignalsData(), m_batch,           \
+   blm->getKnData(up.update_bl_management, m_batch))
+
 template <typename T, typename FunctorT, int gp_count>
 DEFINE_PWU_KERNEL_PARAMETER(
     BatchSharedWeightOutputFunctor,
@@ -616,18 +629,6 @@ DEFINE_PWU_KERNEL_PARAMETER(
         // 0 = no choppers (TTv1/TTv2), 1 = in_chopper only (AGAD/c-TTv2), 2 = full choppers
         const int chop_mode =
             (cwo_par.out_chop_prob > (T)0.0) ? 2 : ((cwo_par.in_chop_prob > (T)0.0) ? 1 : 0);
-#define RPU_BO64_WO_ARGS                                                                           \
-  (dev_weights, blm->getXCountsBo64Data(), this->x_size, blm->getDCountsBo64Data(), this->d_size,  \
-   rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),                             \
-   rpucuda_device->get1ParamsData(), rpucuda_device->getGlobalParamsData(), blm->getCurrentBL(),   \
-   blm->getBo64Batch(m_batch), batch_load_stride, dw_min_std, cwo->getWeightOutputData(),          \
-   cwo->getWeightOutputInChopperData(), cwo->getWeightOutputOutChopperData(),                      \
-   cwo->getNumWeightOutputs(), cwo->getNWOCounter(), cwo_par.every, cwo_par.use_columns,           \
-   cwo->getValStart(), cwo->getBatchStart(), cwo->getFlexibleInSize(), cwo_par.in_chop_prob,       \
-   cwo_par.out_chop_prob, cwo->getXChopperInData(), cwo->getDChopperInData(),                      \
-   cwo->getXChopperOutData(), cwo->getDChopperOutData(), cwo->getXSwitchingProbData(),             \
-   cwo->getDSwitchingProbData(), dev_states, cwo->getWeightOutputSignalsData(), m_batch,           \
-   blm->getKnData(up.update_bl_management, m_batch))
         if (chop_mode == 0) {
           RPU_LAUNCH_BO64_FUNCTOR_WO(
               T, has_noise, 0, s, this->nblocks, this->nthreads, shared_mem,
@@ -641,7 +642,6 @@ DEFINE_PWU_KERNEL_PARAMETER(
               T, has_noise, 2, s, this->nblocks, this->nthreads, shared_mem,
               kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count, RPU_BO64_WO_ARGS);
         }
-#undef RPU_BO64_WO_ARGS
       } else {
         RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(
             T, uint32_t, this->out_trans, has_noise, 2, s, this->nblocks, this->nthreads,
@@ -692,6 +692,7 @@ DEFINE_PWU_KERNEL_PARAMETER(
              nullptr, dev_states));
       }
     });
+#undef RPU_BO64_WO_ARGS
 
 /********************************************************************************
  * Helper to add all kernels for a functor. The arguments are the ones of the kernel parameters

@@ -128,6 +128,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--n-states", type=float, default=20, help="only for the paper synapse")
     parser.add_argument("--desired-bl", type=int, help="override the maximal number of pulses")
     parser.add_argument("--transfer-every", type=float, help="override, in number of vectors")
+    parser.add_argument(
+        "--units-in-mbatch",
+        dest="units_in_mbatch",
+        action="store_true",
+        default=None,
+        help="interpret --transfer-every in mini-batches (overrides preset/paper default)",
+    )
+    parser.add_argument(
+        "--no-units-in-mbatch",
+        dest="units_in_mbatch",
+        action="store_false",
+        help="interpret --transfer-every in fast-update vectors (overrides preset/paper default)",
+    )
     parser.add_argument("--in-chop-prob", type=float, help="override of the preset value")
     parser.add_argument("--dw-min-std", type=float, help="override the pulse noise of all devices")
     parser.add_argument("--write-noise-std", type=float, help="override it for all devices")
@@ -221,6 +234,8 @@ def create_rpu_config(name: str, args: argparse.Namespace) -> Any:
         rpu_config.update.desired_bl = args.desired_bl
     if name in TRANSFER and args.transfer_every is not None:
         rpu_config.device.transfer_every = args.transfer_every
+    if name in TRANSFER and args.units_in_mbatch is not None:
+        rpu_config.device.units_in_mbatch = args.units_in_mbatch
     if name in STAGED and args.in_chop_prob is not None:
         rpu_config.device.in_chop_prob = args.in_chop_prob
     if name == "single":
@@ -242,10 +257,15 @@ def get_warmup(name: str, rpu_config: Any, in_size: int, m_batch: int, minimum: 
     if name != "agad":
         return minimum
     device = rpu_config.device
-    if device.units_in_mbatch or device.transfer_every <= 0 or not device.transfer_columns:
+    if device.transfer_every <= 0 or not device.transfer_columns:
         raise ValueError("Warm-up is only known for column transfer, with a fixed period.")
     n_samples = max(math.ceil(1.0 / device.in_chop_prob), 2)
-    n_vectors = n_samples * in_size * max(round(device.transfer_every), 1)
+    every_vectors = (
+        max(math.ceil(device.transfer_every * m_batch), 1)
+        if device.units_in_mbatch
+        else max(round(device.transfer_every), 1)
+    )
+    n_vectors = n_samples * in_size * every_vectors
     return minimum + math.ceil(n_vectors / m_batch)
 
 
@@ -277,13 +297,15 @@ def assign_stages(events: List[Dict]) -> List[str]:
     stages = []
     for i, event in enumerate(events):
         name = event["name"]
-        if i <= pulsed[0]:
+        if re.search(r"Memcpy.*(DtoH|Device -> )", name):
+            stage = "scale"
+        elif i <= pulsed[0]:
             stage = "fast"
         elif i > digital[0]:
             stage = "write"
         elif i == digital[0] or re.search(r"Memcpy.*(DtoD|Device -> Device)", name):
             stage = "digital"
-        elif re.search(r"reduce", name, re.I) or re.search(r"Memcpy.*(DtoH|Device -> )", name):
+        elif re.search(r"reduce", name, re.I):
             stage = "scale"
         else:
             stage = "read"
