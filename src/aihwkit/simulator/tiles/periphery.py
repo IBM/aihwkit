@@ -1105,7 +1105,8 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
             elif saved is not None:
                 # zero if the output is at or beyond the bounds
                 bound = self.get_forward_out_bound()  # pylint: disable=assignment-from-none
-                d_input = ops.aten.hardtanh_backward(d_input, saved, -bound, bound)
+                if bound is not None:
+                    d_input = ops.aten.hardtanh_backward(d_input, saved, -bound, bound)
 
         return d_input
 
