@@ -1111,11 +1111,12 @@ public:
           }
         }
       } else {
-        // Without CWO (e.g. tuning fallback)
+        // Without CWO (e.g. tuning fallback): reuse the already-instantiated chop_mode
+        // specializations (2 for implicit/u32, 0 for bo64) to avoid duplicate fatbin kernels.
         if (this->implicit_pulses) {
           if (this->out_trans) {
             kernelUpdateWBatchSharedWeightOutputFunctor<
-                T, 0, T, true, true, FunctorT, gp_count, HN, 0, LoaderT>
+                T, 0, T, true, true, FunctorT, gp_count, HN, 2, LoaderT>
                 <<<this->nblocks, this->nthreads, shared_mem, s>>>(
                     dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
                     nullptr, nullptr, rpucuda_device->get1ParamsData(),
@@ -1125,7 +1126,7 @@ public:
                     nullptr, loader);
           } else {
             kernelUpdateWBatchSharedWeightOutputFunctor<
-                T, 0, T, false, false, FunctorT, gp_count, HN, 0, LoaderT>
+                T, 0, T, false, false, FunctorT, gp_count, HN, 2, LoaderT>
                 <<<this->nblocks, this->nthreads, shared_mem, s>>>(
                     dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
                     nullptr, nullptr, rpucuda_device->get1ParamsData(),
@@ -1148,7 +1149,7 @@ public:
         } else {
           if (this->out_trans) {
             kernelUpdateWBatchSharedWeightOutputFunctor<
-                T, 0, uint32_t, true, true, FunctorT, gp_count, HN, 0, LoaderT>
+                T, 0, uint32_t, true, true, FunctorT, gp_count, HN, 2, LoaderT>
                 <<<this->nblocks, this->nthreads, shared_mem, s>>>(
                     dev_weights, blm->getXCountsData(), this->x_size, blm->getDCountsData(),
                     this->d_size, nullptr, nullptr, rpucuda_device->get1ParamsData(),
@@ -1158,7 +1159,7 @@ public:
                     dev_states, nullptr, 0, nullptr, loader);
           } else {
             kernelUpdateWBatchSharedWeightOutputFunctor<
-                T, 0, uint32_t, false, false, FunctorT, gp_count, HN, 0, LoaderT>
+                T, 0, uint32_t, false, false, FunctorT, gp_count, HN, 2, LoaderT>
                 <<<this->nblocks, this->nthreads, shared_mem, s>>>(
                     dev_weights, blm->getXCountsData(), this->x_size, blm->getDCountsData(),
                     this->d_size, nullptr, nullptr, rpucuda_device->get1ParamsData(),

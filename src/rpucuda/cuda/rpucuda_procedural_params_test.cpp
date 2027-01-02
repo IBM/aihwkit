@@ -251,7 +251,7 @@ TEST(ProceduralParamsTest, CompoundDevicesCPUVsCUDAParity) {
 
     std::default_random_engine gen{99};
     std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
-    for (int m_batch : {1, 6, 15}) {
+    for (int m_batch : {1, 6, 15, 15, 15}) {
       std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
       for (auto &v : x) {
         v = (num_t)udist(gen);
@@ -301,13 +301,14 @@ TEST(ProceduralParamsTest, CompoundDevicesCPUVsCUDAParity) {
     sub.subtract_symmetry_point = true;
     sub.lifetime = (num_t)0.0;
     DynamicTransferRPUDeviceMetaParameter<num_t> dp(sub, 2);
-    dp.transfer_every = 4;
+    dp.transfer_every = 1;
     dp.units_in_mbatch = false;
-    dp.transfer_lr = (num_t)0.3;
+    dp.transfer_lr = (num_t)0.5;
     dp.in_chop_prob = (num_t)0.5;
     dp.in_chop_random = false;
     dp.out_chop_prob = (num_t)0.0;
     dp.auto_scale = false;
+    dp.buffer_granularity = (num_t)0.5;
     dp.transfer_io.is_perfect = true;
     dp.transfer_up = p.up;
     runCompoundCheck(dp, "DynamicTransfer_AGAD");
