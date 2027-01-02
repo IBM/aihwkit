@@ -1,0 +1,870 @@
+{
+  "environment": {
+    "label": "",
+    "arguments": {
+      "configs": [
+        "agad",
+        "cttv2",
+        "ttv2"
+      ],
+      "batch_size": 8,
+      "epochs": 1,
+      "max_steps": null,
+      "learning_rate": 0.01,
+      "dw_min": 0.05,
+      "transfer_every": null,
+      "non_blocking": false,
+      "seed": 1,
+      "warmup": 100,
+      "phase_steps": 200,
+      "profile_steps": 5,
+      "top": 8,
+      "data": "data/DATASET",
+      "device": "cuda",
+      "label": "",
+      "output": "benchmarks/lenet5_change10_seed1.json"
+    },
+    "commit": "c57bc6f",
+    "aihwkit": "1.2.0",
+    "torch": "2.14.1+cu132",
+    "cuda": "13.2",
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "python": "3.12.10"
+  },
+  "results": [
+    {
+      "config": "agad",
+      "batch_size": 8,
+      "epochs": [
+        {
+          "step_ms": 2.8928508444585384,
+          "train_loss": 0.45505651041666667,
+          "test_error": 6.9100000000000055
+        }
+      ],
+      "phases_ms": {
+        "forward": 0.6584859802387655,
+        "backward": 0.7997465145308524,
+        "update": 1.4858744980301708
+      },
+      "update_profile": {
+        "gpu_busy_us": 1169.8478271484375,
+        "stages_us": {},
+        "kernels": [
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedWeightOutputFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 609.8244,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelInputManagementBatch<float, DiagInputIterator<float, signed char>, false>",
+            "us": 93.58180000000002,
+            "calls": 6.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans<IndexReaderTransInputIterator<float>, float, true>",
+            "us": 56.1542,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_nn",
+            "us": 54.4448,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelDynamicTransfer<float>",
+            "us": 53.319399999999995,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, true, true, true, true, true, unsigned long, IndexReaderTransInputIterator<float>, PermuterTransInputIterator<float> >",
+            "us": 43.4116,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, true, true, unsigned long, EyeInputIterator<float>, float const*>",
+            "us": 42.010000000000005,
+            "calls": 3.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 24.864200000000004,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceSegmentedReduceKernel<policy_selector_from_types<float, int, CustomMaxAbs>, float const*, float*, int*, int*, int, CustomMaxAbs, float, float>",
+            "us": 20.851200000000002,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputManagementBatch<float, float*, false>",
+            "us": 17.779,
+            "calls": 6.0
+          },
+          {
+            "stage": "",
+            "name": "Memset",
+            "us": 16.806799999999992,
+            "calls": 18.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceSegmentedReduceKernel<policy_selector_from_types<float, int, CustomMaxAbs>, EyeInputIterator<float>, float*, int*, int*, int, CustomMaxAbs, float, float>",
+            "us": 16.678400000000003,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedWeightOutputFunctor<float, 0, unsigned int, true, true, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 15.2192,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "Memcpy DtoD",
+            "us": 13.0048,
+            "calls": 12.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, plus<void>, NullType, unsigned int, int, false, false, NullType>",
+            "us": 12.793600000000001,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKValues<float>",
+            "us": 10.259599999999997,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceSingleTileKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, float*, float*, unsigned int, plus<void>, float, float, identity>",
+            "us": 6.8100000000000005,
+            "calls": 6.0
+          },
+          {
+            "stage": "",
+            "name": "kernelSetConstAlpha<signed char>",
+            "us": 6.797600000000001,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanInitKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, int>",
+            "us": 6.591800000000004,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, true, true, unsigned int, float const*, float const*>",
+            "us": 5.683,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "splitKreduce_kernel<32, 16, int, float, float, float, float, false, float, float, float, true, false, false, false>",
+            "us": 5.632000000000001,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans_LargeBatch<IndexReaderTransInputIterator<float>, float, true>",
+            "us": 4.6912,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans<PermuterTransInputIterator<float>, float, true>",
+            "us": 3.84,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "Memcpy DtoH",
+            "us": 3.763200000000002,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans_LargeBatch<PermuterTransInputIterator<float>, float, true>",
+            "us": 3.6735999999999995,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelCreateWeightOutputSignalsUBLMBO64",
+            "us": 3.603,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "gemmSN_NN_kernel<float, 256, 4, 2, 8, 4, 4, false, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float> >",
+            "us": 3.507,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchFunctor<float, 0, unsigned int, true, true, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 2.8926000000000003,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, true, float*, float*, unsigned int, unsigned int, plus<void>, float, float, identity>",
+            "us": 2.6818,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 2.5534,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceSingleTileKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, float*, float*, int, plus<void>, float, float, identity>",
+            "us": 2.3552,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, true, true, unsigned int, EyeInputIterator<float>, float const*>",
+            "us": 2.08,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "multi_tensor_apply_kernel<TensorListMetadata<2>, BinaryOpListAlphaFunctor<float, 2, 2, 0>, plus<float>, float>",
+            "us": 1.6894000000000002,
+            "calls": 1.0
+          }
+        ],
+        "cuda_api": [
+          {
+            "name": "cudaStreamSynchronize",
+            "us": 798.0222000000001,
+            "calls": 4.0
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 247.10099999999994,
+            "calls": 99.0
+          },
+          {
+            "name": "cudaMemset2DAsync",
+            "us": 43.21040000000001,
+            "calls": 18.0
+          },
+          {
+            "name": "cudaMemcpyAsync",
+            "us": 32.272000000000006,
+            "calls": 8.0
+          },
+          {
+            "name": "cudaMemcpy2DAsync",
+            "us": 25.810799999999993,
+            "calls": 8.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
+            "us": 12.164799999999998,
+            "calls": 22.0
+          },
+          {
+            "name": "cudaLaunchKernelExC",
+            "us": 9.5636,
+            "calls": 4.0
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 8.5354,
+            "calls": 8.0
+          },
+          {
+            "name": "cudaPeekAtLastError",
+            "us": 4.398399999999999,
+            "calls": 76.0
+          },
+          {
+            "name": "cudaEventSynchronize",
+            "us": 4.1392,
+            "calls": 4.0
+          },
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 2.0018000000000002,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 1.9134,
+            "calls": 10.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessor",
+            "us": 1.5428,
+            "calls": 3.0
+          }
+        ]
+      }
+    },
+    {
+      "config": "cttv2",
+      "batch_size": 8,
+      "epochs": [
+        {
+          "step_ms": 3.02721837797435,
+          "train_loss": 0.6322548177083334,
+          "test_error": 6.259999999999999
+        }
+      ],
+      "phases_ms": {
+        "forward": 0.710544001776725,
+        "backward": 0.8566480246372521,
+        "update": 1.4682205219287425
+      },
+      "update_profile": {
+        "gpu_busy_us": 1101.9969299316406,
+        "stages_us": {},
+        "kernels": [
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedWeightOutputFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 613.6066000000001,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelInputManagementBatch<float, DiagInputIterator<float, signed char>, false>",
+            "us": 93.3066,
+            "calls": 6.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_nn",
+            "us": 54.432399999999994,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans<IndexReaderTransInputIterator<float>, float, true>",
+            "us": 51.1238,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, true, true, true, true, true, unsigned long, IndexReaderTransInputIterator<float>, PermuterTransInputIterator<float> >",
+            "us": 42.784400000000005,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, false, false, unsigned long, EyeInputIterator<float>, float const*>",
+            "us": 40.122000000000014,
+            "calls": 3.0
+          },
+          {
+            "stage": "",
+            "name": "kernelChoppedTransfer<float>",
+            "us": 34.343,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 27.315199999999997,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputManagementBatch<float, float*, false>",
+            "us": 18.445,
+            "calls": 6.0
+          },
+          {
+            "stage": "",
+            "name": "Memset",
+            "us": 17.02459999999999,
+            "calls": 18.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedWeightOutputFunctor<float, 0, unsigned int, false, false, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 14.9826,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceSegmentedReduceKernel<policy_selector_from_types<float, int, CustomMaxAbs>, float const*, float*, int*, int*, int, CustomMaxAbs, float, float>",
+            "us": 7.468799999999999,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelSetConstAlpha<signed char>",
+            "us": 6.771400000000004,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceSingleTileKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, float*, float*, unsigned int, plus<void>, float, float, identity>",
+            "us": 6.752400000000003,
+            "calls": 6.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, plus<void>, NullType, unsigned int, int, false, false, NullType>",
+            "us": 6.4128000000000025,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "gen_sequenced<curandStateXORWOW, float, int, &(float curand_uniform_noargs<curandStateXORWOW>(curandStateXORWOW*, int)), rng_config<curandStateXORWOW, (curandOrdering)101> >",
+            "us": 6.221000000000001,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "splitKreduce_kernel<32, 16, int, float, float, float, float, false, float, float, float, true, false, false, false>",
+            "us": 5.574600000000001,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, false, true, true, unsigned int, float const*, float const*>",
+            "us": 5.574399999999999,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKValues<float>",
+            "us": 4.908800000000002,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans_LargeBatch<IndexReaderTransInputIterator<float>, float, true>",
+            "us": 4.6786,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "Memcpy DtoD",
+            "us": 4.384400000000002,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans<PermuterTransInputIterator<float>, float, true>",
+            "us": 3.8909999999999996,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelCreateWeightOutputSignalsUBLMBO64",
+            "us": 3.6606,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "Memcpy DtoH",
+            "us": 3.5776000000000017,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "gemmSN_NN_kernel<float, 256, 4, 2, 8, 4, 4, false, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float> >",
+            "us": 3.5072,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans_LargeBatch<PermuterTransInputIterator<float>, float, true>",
+            "us": 3.4177999999999997,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanInitKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, int>",
+            "us": 3.3154000000000012,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchFunctor<float, 0, unsigned int, false, false, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 2.8162,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, true, float*, float*, unsigned int, unsigned int, plus<void>, float, float, identity>",
+            "us": 2.6687999999999996,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 2.4512,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, false, false, false, unsigned int, EyeInputIterator<float>, float const*>",
+            "us": 2.368,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceSingleTileKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, float*, float*, int, plus<void>, float, float, identity>",
+            "us": 2.336,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "multi_tensor_apply_kernel<TensorListMetadata<2>, BinaryOpListAlphaFunctor<float, 2, 2, 0>, plus<float>, float>",
+            "us": 1.7538,
+            "calls": 1.0
+          }
+        ],
+        "cuda_api": [
+          {
+            "name": "cudaStreamSynchronize",
+            "us": 798.7176,
+            "calls": 4.0
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 210.9922000000002,
+            "calls": 83.0
+          },
+          {
+            "name": "cudaMemset2DAsync",
+            "us": 43.340199999999996,
+            "calls": 18.0
+          },
+          {
+            "name": "cudaMemcpyAsync",
+            "us": 33.2878,
+            "calls": 8.0
+          },
+          {
+            "name": "cudaLaunchKernelExC",
+            "us": 9.5502,
+            "calls": 4.0
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 8.707000000000003,
+            "calls": 8.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
+            "us": 6.4544,
+            "calls": 10.0
+          },
+          {
+            "name": "cudaEventSynchronize",
+            "us": 4.254000000000001,
+            "calls": 4.0
+          },
+          {
+            "name": "cudaPeekAtLastError",
+            "us": 2.538999999999999,
+            "calls": 44.0
+          },
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 2.07,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessor",
+            "us": 1.4141999999999997,
+            "calls": 3.0
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 1.3730000000000004,
+            "calls": 6.0
+          }
+        ]
+      }
+    },
+    {
+      "config": "ttv2",
+      "batch_size": 8,
+      "epochs": [
+        {
+          "step_ms": 3.0052869508083835,
+          "train_loss": 1.0234548828125,
+          "test_error": 15.639999999999999
+        }
+      ],
+      "phases_ms": {
+        "forward": 0.8173085225280374,
+        "backward": 0.8492739871144295,
+        "update": 1.335937500698492
+      },
+      "update_profile": {
+        "gpu_busy_us": 1002.0150024414063,
+        "stages_us": {},
+        "kernels": [
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedWeightOutputFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 524.4474000000001,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelInputManagementBatch<float, DiagInputIterator<float, signed char>, false>",
+            "us": 93.32520000000002,
+            "calls": 6.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_nn",
+            "us": 54.42040000000001,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans<IndexReaderTransInputIterator<float>, float, true>",
+            "us": 48.608399999999996,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, true, true, true, true, true, unsigned long, IndexReaderTransInputIterator<float>, PermuterTransInputIterator<float> >",
+            "us": 44.839000000000006,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, false, false, unsigned long, EyeInputIterator<float>, float const*>",
+            "us": 39.8022,
+            "calls": 3.0
+          },
+          {
+            "stage": "",
+            "name": "kernelChoppedTransfer<float>",
+            "us": 34.413000000000004,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 24.5506,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputManagementBatch<float, float*, false>",
+            "us": 17.849799999999995,
+            "calls": 6.0
+          },
+          {
+            "stage": "",
+            "name": "Memset",
+            "us": 16.90899999999999,
+            "calls": 18.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 10.623999999999999,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedWeightOutputFunctor<float, 0, unsigned int, false, false, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 9.9904,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceSegmentedReduceKernel<policy_selector_from_types<float, int, CustomMaxAbs>, float const*, float*, int*, int*, int, CustomMaxAbs, float, float>",
+            "us": 8.063999999999998,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelSetConstAlpha<signed char>",
+            "us": 6.771200000000003,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "gen_sequenced<curandStateXORWOW, float, int, &(float curand_uniform_noargs<curandStateXORWOW>(curandStateXORWOW*, int)), rng_config<curandStateXORWOW, (curandOrdering)101> >",
+            "us": 6.4962,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, plus<void>, NullType, unsigned int, int, false, false, NullType>",
+            "us": 6.438800000000002,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "splitKreduce_kernel<32, 16, int, float, float, float, float, false, float, float, float, true, false, false, false>",
+            "us": 5.562000000000001,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedWeightOutputFunctor<float, 0, unsigned int, true, true, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 5.1648000000000005,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKValues<float>",
+            "us": 5.024200000000002,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans_LargeBatch<IndexReaderTransInputIterator<float>, float, true>",
+            "us": 4.550400000000001,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "Memcpy DtoD",
+            "us": 4.358600000000002,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans_LargeBatch<PermuterTransInputIterator<float>, float, true>",
+            "us": 3.7247999999999997,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelCreateWeightOutputSignalsUBLMBO64",
+            "us": 3.5134,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "gemmSN_NN_kernel<float, 256, 4, 2, 8, 4, 4, false, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float> >",
+            "us": 3.4562,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans<PermuterTransInputIterator<float>, float, true>",
+            "us": 3.4240000000000004,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanInitKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, int>",
+            "us": 3.321800000000001,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, false, true, true, unsigned int, float const*, float const*>",
+            "us": 2.9503999999999997,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, true, true, unsigned int, float const*, float const*>",
+            "us": 2.8095999999999997,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchFunctor<float, 0, unsigned int, false, false, UpdateFunctorSoftBoundsReferenceAdd<float>, 1, 0>",
+            "us": 2.5536000000000003,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, false, false, false, unsigned int, EyeInputIterator<float>, float const*>",
+            "us": 2.3424,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "multi_tensor_apply_kernel<TensorListMetadata<2>, BinaryOpListAlphaFunctor<float, 2, 2, 0>, plus<float>, float>",
+            "us": 1.7092000000000003,
+            "calls": 1.0
+          }
+        ],
+        "cuda_api": [
+          {
+            "name": "cudaStreamSynchronize",
+            "us": 738.7252000000001,
+            "calls": 4.0
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 177.51860000000002,
+            "calls": 73.0
+          },
+          {
+            "name": "cudaMemset2DAsync",
+            "us": 39.7188,
+            "calls": 18.0
+          },
+          {
+            "name": "cudaMemcpyAsync",
+            "us": 18.6624,
+            "calls": 4.0
+          },
+          {
+            "name": "cudaLaunchKernelExC",
+            "us": 9.741,
+            "calls": 4.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
+            "us": 4.958600000000001,
+            "calls": 8.0
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 2.2119999999999997,
+            "calls": 4.0
+          },
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 1.9997999999999998,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaPeekAtLastError",
+            "us": 1.3903999999999992,
+            "calls": 24.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessor",
+            "us": 1.3101999999999998,
+            "calls": 3.0
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 0.9920000000000003,
+            "calls": 4.0
+          }
+        ]
+      }
+    }
+  ]
+}
