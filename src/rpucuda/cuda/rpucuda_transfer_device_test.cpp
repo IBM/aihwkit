@@ -706,10 +706,14 @@ TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
 
       RealWorldRNG<num_t> rng{123};
       auto rpu_device = dp.createDeviceUnique(x_size, d_size, &rng);
+      // Reference device keeps weight_output enabled (identical intermediate A snapshots) while
+      // forcing tryPreparePrecomputedOneHotUM() to return false (unfused readWeightOutputs + UM).
+      TransferRPUDeviceMetaParameter<num_t> dp_ref(dp);
+      dp_ref.transfer_up.d_sparsity = true;
+      auto rpu_device_ref = dp_ref.createDeviceUnique(x_size, d_size, &rng);
 
       auto dev_fused = AbstractRPUDeviceCuda<num_t>::createFromUnique(context, *rpu_device);
-      auto dev_ref = AbstractRPUDeviceCuda<num_t>::createFromUnique(context, *rpu_device);
-      dynamic_cast<TransferRPUDeviceCuda<num_t> &>(*dev_ref).disableWeightOutput();
+      auto dev_ref = AbstractRPUDeviceCuda<num_t>::createFromUnique(context, *rpu_device_ref);
 
       PulsedWeightUpdater<num_t> pwu_fused(context, x_size, d_size);
       PulsedWeightUpdater<num_t> pwu_ref(context, x_size, d_size);
