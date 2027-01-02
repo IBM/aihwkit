@@ -124,9 +124,15 @@ void PulsedWeightUpdater<T>::executeUpdate(
     const bool d_trans_in) {
 
   T pc_lr = rpucuda_device->getPulseCountLearningRate(lr, m_batch, up);
+  int wo_batch_start = 0;
+  int wo_every = 0;
+  if (kpars->getUseBo64() > 0 && up.update_bl_management && pc_lr != (T)0.0) {
+    rpucuda_device->getWeightOutputSignalParams(m_batch, up, wo_batch_start, wo_every);
+  }
   blm_->makeCounts(
       x_in, d_in, up, rpucuda_device->getWeightGranularity(), pc_lr, m_batch, x_trans_in,
-      d_trans_in, kpars->getOutTrans(), kpars->getUseBo64(), kpars->getImplicitPulses());
+      d_trans_in, kpars->getOutTrans(), kpars->getUseBo64(), kpars->getImplicitPulses(),
+      kpars->isOneHot(), wo_batch_start, wo_every);
 
   CudaContextPtr c = context_;
   if (is_async_update_) {

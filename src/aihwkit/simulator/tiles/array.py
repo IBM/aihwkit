@@ -12,7 +12,7 @@ from typing import Any, Optional, Tuple, List, TYPE_CHECKING
 
 from torch import Tensor, cat, split, zeros, full
 from torch.nn import ModuleList, Parameter, Module
-from torch.autograd import no_grad
+from torch.autograd import Function, no_grad
 
 from aihwkit.simulator.tiles.base import TileModuleBase
 from aihwkit.exceptions import TileModuleError
@@ -25,6 +25,53 @@ from aihwkit.simulator.digital_low_precision.range_estimators import RangeEstima
 if TYPE_CHECKING:
     from aihwkit.simulator.configs.configs import MappableRPU
     from aihwkit.simulator.configs import QuantizedTorchInferenceRPUConfig
+
+
+class _TileArrayCombine(Function):
+    """Combine tile outputs along output chunks and sum across input chunks.
+
+    In backward, splits ``grad_output`` once per output chunk and makes each
+    slice contiguous once so every tile sharing that output chunk reuses the
+    same contiguous tensor in both backward and update.
+    """
+
+    # pylint: disable=arguments-differ,abstract-method
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        last_dim: int,
+        n_in: int,
+        out_sizes: Tuple[int, ...],
+        *tile_outputs: Tensor,
+    ) -> Tensor:
+        ctx.last_dim = last_dim
+        ctx.n_in = n_in
+        ctx.out_sizes = out_sizes
+        n_out = len(out_sizes)
+        if n_out == 1:
+            result = tile_outputs[0] + tile_outputs[1] if n_in > 1 else tile_outputs[0]
+            for idx in range(2, n_in):
+                result.add_(tile_outputs[idx])
+            return result
+
+        result = cat(tile_outputs[:n_out], last_dim)
+        for idx in range(1, n_in):
+            start = idx * n_out
+            result.add_(cat(tile_outputs[start : start + n_out], last_dim))
+        return result
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: Tensor) -> Tuple[Optional[Tensor], ...]:
+        n_in = ctx.n_in
+        out_sizes = ctx.out_sizes
+        if len(out_sizes) == 1:
+            grad = grad_output.contiguous()
+            return (None, None, None) + (grad,) * n_in
+        grad_splits = tuple(
+            g.contiguous() for g in split(grad_output, out_sizes, dim=ctx.last_dim)
+        )
+        return (None, None, None) + grad_splits * n_in
 
 
 class TileModuleArray(Module, TileModuleBase):
@@ -152,33 +199,34 @@ class TileModuleArray(Module, TileModuleBase):
             return weight, self.bias.data
         return weight, None
 
+    def _forward_tiles(self, x_input: Tensor, tensor_view: Optional[Tuple] = None) -> Tensor:
+        """Run all tiles in the array and combine their outputs."""
+        if self.analog_tile_count == 1:
+            analog_tile = self.array[0][0]  # pylint: disable=unsubscriptable-object
+            return analog_tile(x_input)
+
+        last_dim = x_input.ndim - 1
+        splits = split(x_input, self.in_sizes, dim=last_dim)
+        tile_outputs: List[Tensor] = []
+        for x, in_tiles in zip(splits, self.array):
+            # only one copy for all tiles with this input, for their forward and update
+            x = x.contiguous()
+            for analog_tile in in_tiles:
+                tile_outputs.append(analog_tile(x, tensor_view=tensor_view))
+
+        return _TileArrayCombine.apply(
+            last_dim, len(self.in_sizes), tuple(self.out_sizes), *tile_outputs
+        )
+
     def forward(self, x_input: Tensor, tensor_view: Optional[Tuple] = None) -> Tensor:
         """Compute the forward pass."""
         # pylint: disable=arguments-differ,arguments-renamed
 
-        if self.analog_tile_count == 1:
-            analog_tile = self.array[0][0]  # pylint: disable=unsubscriptable-object
-            result = analog_tile(x_input)
-        else:
-            # mapped version
-            last_dim = x_input.ndim - 1
-            splits = split(x_input, self.in_sizes, dim=last_dim)
-            result = None
-            for idx, (x, in_tiles) in enumerate(zip(splits, self.array)):
-                out_result = []
-                # only one copy for all tiles with this input, for their forward and update
-                x = x.contiguous()
-
-                for analog_tile in in_tiles:
-                    out_result.append(analog_tile(x, tensor_view=tensor_view))
-
-                if idx == 0:
-                    result = cat(out_result, last_dim)
-                else:
-                    result.add_(cat(out_result, last_dim))
+        result = self._forward_tiles(x_input, tensor_view=tensor_view)
 
         if self.bias is not None:
             if tensor_view is None:
+                analog_tile = self.array[0][0]  # pylint: disable=unsubscriptable-object
                 tensor_view = analog_tile.get_tensor_view(result.dim())
             return result + self.bias.view(*tensor_view)
         return result
@@ -263,30 +311,12 @@ class QuantizedTileModuleArray(TileModuleArray):
         # pylint: disable=arguments-differ,arguments-renamed,too-many-branches
 
         # Create the final result. In tall splits, perform the intermediate accumulation
-        if self.analog_tile_count == 1:
-            analog_tile = self.array[0][0]  # pylint: disable=unsubscriptable-object
-            result = analog_tile(x_input)
-        else:
-            # mapped version
-            last_dim = x_input.ndim - 1
-            splits = split(x_input, self.in_sizes, dim=last_dim)
-            result = None
-            for idx, (x, in_tiles) in enumerate(zip(splits, self.array)):
-                out_result = []
-                # only one copy for all tiles with this input, for their forward and update
-                x = x.contiguous()
-
-                for analog_tile in in_tiles:
-                    out_result.append(analog_tile(x, tensor_view=tensor_view))
-
-                if idx == 0:
-                    result = cat(out_result, last_dim)
-                else:
-                    result.add_(cat(out_result, last_dim))
+        result = self._forward_tiles(x_input, tensor_view=tensor_view)
 
         # Add the bias
         if self.bias is not None:
             if tensor_view is None:
+                analog_tile = self.array[0][0]  # pylint: disable=unsubscriptable-object
                 tensor_view = analog_tile.get_tensor_view(result.dim())
             if self.bias_quantizer is None:
                 result += self.bias.view(*tensor_view)

@@ -76,6 +76,7 @@ public:
 
     swap(a.dev_switching_probs_, b.dev_switching_probs_);
     swap(a.dev_weight_output_signals_, b.dev_weight_output_signals_);
+    swap(a.precomputed_weight_output_signals_, b.precomputed_weight_output_signals_);
     swap(a.dev_weight_output_in_chopper_, b.dev_weight_output_in_chopper_);
     swap(a.dev_weight_output_out_chopper_, b.dev_weight_output_out_chopper_);
 
@@ -117,6 +118,9 @@ public:
                : ((getNumWeightOutputs() + getInSize() - 1) / getInSize() + 1) * x_size_ * d_size_;
   };
   int getBatchStart() const;
+  inline int getNextBatchStart() const {
+    return par_.every > 0 ? (int)(cwo_counter_ % (uint64_t)par_.every) : 0;
+  };
   int getValStart() const;
   int getNumWeightOutputs() const;
   inline int getNWOCounter() const { return nwo_counter_; };
@@ -146,6 +150,9 @@ public:
   };
 
   inline uint32_t *getWeightOutputSignalsData() const {
+    if (precomputed_weight_output_signals_ != nullptr) {
+      return precomputed_weight_output_signals_;
+    }
     return dev_weight_output_signals_ ? dev_weight_output_signals_->getData() : nullptr;
   };
 
@@ -168,6 +175,7 @@ private:
   bool flexible_in_size_ = false;
 
   chop_t *x_chopper_in_ = nullptr;
+  uint32_t *precomputed_weight_output_signals_ = nullptr;
   chop_t *x_chopper_out_ = nullptr;
   chop_t *d_chopper_in_ = nullptr;
   chop_t *d_chopper_out_ = nullptr;

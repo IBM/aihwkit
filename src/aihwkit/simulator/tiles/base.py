@@ -649,6 +649,10 @@ class SimulatorTileWrapper:
         """
         # Caution: all attributes of the tile will be saved.
         current_dict = self.__dict__.copy()
+        current_dict.pop("_cached_lr_state", None)
+        current_dict.pop("_post_update_rpu_config", None)
+        current_dict.pop("_requires_diffusion", None)
+        current_dict.pop("_requires_decay", None)
 
         if getattr(self, "ignore_analog_state", False):
             return current_dict

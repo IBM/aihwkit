@@ -102,6 +102,21 @@ public:
   void dumpExtra(RPU::state_t &extra, const std::string prefix) override;
   void loadExtra(const RPU::state_t &extra, const std::string prefix, bool strict) override;
 
+  bool getWeightOutputSignalParams(
+      int m_batch,
+      const PulsedUpdateMetaParameter<T> &up,
+      int &wo_batch_start,
+      int &wo_every) const override {
+    UNUSED(m_batch);
+    UNUSED(up);
+    if (!cwo_ || !cwo_->getPar().isEnabled() || cwo_->getEvery() <= 0) {
+      return false;
+    }
+    wo_every = cwo_->getEvery();
+    wo_batch_start = cwo_->getNextBatchStart();
+    return true;
+  };
+
 protected:
   void reduceToWeights(CudaContextPtr c, T *dev_weights) override;
   int getTransferEvery(

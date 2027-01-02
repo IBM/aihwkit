@@ -719,6 +719,136 @@ TYPED_TEST(IteratorTestFixture, IndexReaderSliceOutputIteratorTrans) {
   CUDA_TIMING_DESTROY;
 }
 
+// Verify Stage 4: FastDiv strength-reduced Conv2D iterators on prime and ResNet-like shapes,
+// including non-zero operator+ offsets.
+TYPED_TEST(IteratorTestFixture, FastDivPrimeAndResNetShapes) {
+  using T = TypeParam;
+  struct Shape {
+    int N;
+    int m;
+    int size;
+    int orig_size;
+    int offset;
+  };
+  const std::vector<Shape> shapes = {
+      {1, 1, 1, 3, 0},
+      {17, 49, 147, 576, 13},
+      {32, 196, 64, 384, 71},
+      {7, 13, 29, 97, 5},
+  };
+
+  std::default_random_engine generator{5151};
+  for (const auto &sh : shapes) {
+    const int unfolded = sh.m * sh.size;
+    const int total = unfolded * sh.N;
+    const int count = total - sh.offset;
+    std::uniform_real_distribution<float> fdist(-2.0f, 2.0f);
+    std::uniform_int_distribution<int> idist(0, sh.orig_size + 1);
+
+    std::vector<T> orig(sh.orig_size * sh.N);
+    for (auto &v : orig) {
+      v = (T)fdist(generator);
+    }
+    std::vector<int> idx(unfolded);
+    for (auto &v : idx) {
+      v = idist(generator);
+    }
+    std::vector<T> src(total);
+    for (auto &v : src) {
+      v = (T)fdist(generator);
+    }
+
+    CudaArray<T> dev_orig(this->context, orig);
+    CudaArray<int> dev_idx(this->context, idx);
+    CudaArray<T> dev_src(this->context, src);
+    CudaArray<T> dev_out(this->context, count);
+    this->context->synchronize();
+
+    // 1. IndexReaderInputIterator (with offset)
+    {
+      IndexReaderInputIterator<T> it(
+          dev_orig.getDataConst(), dev_idx.getDataConst(), sh.orig_size, unfolded);
+      math::copyWithIterator(this->context, dev_out.getData(), it + sh.offset, count);
+      std::vector<T> got = dev_out.cpu();
+      for (int j = 0; j < count; j++) {
+        const int i = j + sh.offset;
+        const int d_idx = idx[i % unfolded];
+        const T ref = d_idx <= 1 ? (T)d_idx : orig[(d_idx - 2) + (i / unfolded) * sh.orig_size];
+        ASSERT_FLOAT_EQ(got[j], ref) << "IndexReaderInput j=" << j;
+      }
+    }
+
+    // 2. IndexReaderTransInputIterator (with offset)
+    {
+      const int L = sh.m * sh.N;
+      IndexReaderTransInputIterator<T> it(
+          dev_orig.getDataConst(), dev_idx.getDataConst(), sh.orig_size, sh.m, unfolded, L);
+      math::copyWithIterator(this->context, dev_out.getData(), it + sh.offset, count);
+      std::vector<T> got = dev_out.cpu();
+      for (int j = 0; j < count; j++) {
+        const int idx_val = j + sh.offset;
+        const int i = (idx_val % L) / sh.m * unfolded + (idx_val % sh.m) + idx_val / L * sh.m;
+        const int d_idx = idx[i % unfolded];
+        const T ref = d_idx <= 1 ? (T)d_idx : orig[(d_idx - 2) + (i / unfolded) * sh.orig_size];
+        ASSERT_FLOAT_EQ(got[j], ref) << "IndexReaderTransInput j=" << j;
+      }
+    }
+
+    // 3. PermuterTransInputIterator (with offset)
+    {
+      const int L = sh.m * sh.N;
+      PermuterTransInputIterator<T> it(dev_src.getDataConst(), sh.m, unfolded, L);
+      math::copyWithIterator(this->context, dev_out.getData(), it + sh.offset, count);
+      std::vector<T> got = dev_out.cpu();
+      for (int j = 0; j < count; j++) {
+        const int idx_val = j + sh.offset;
+        const int i = (idx_val % L) / sh.m * unfolded + (idx_val % sh.m) + idx_val / L * sh.m;
+        ASSERT_FLOAT_EQ(got[j], src[i]) << "PermuterTransInput j=" << j;
+      }
+    }
+
+    // 4. PermuterTransOutputIterator (full scatter)
+    {
+      const int L = sh.m * sh.N;
+      CudaArray<T> dev_perm(this->context, total);
+      dev_perm.setConst((T)0.0);
+      PermuterTransOutputIterator<T> out_it(dev_perm.getData(), sh.m, unfolded, L);
+      math::copyWithIterator(this->context, out_it, dev_src.getDataConst(), total);
+      std::vector<T> got = dev_perm.cpu();
+      std::vector<T> ref(total, (T)0.0);
+      for (int idx_val = 0; idx_val < total; idx_val++) {
+        const int i = (idx_val % L) / sh.m * unfolded + (idx_val % sh.m) + idx_val / L * sh.m;
+        ref[i] = src[idx_val];
+      }
+      for (int i = 0; i < total; i++) {
+        ASSERT_FLOAT_EQ(got[i], ref[i]) << "PermuterTransOutput i=" << i;
+      }
+    }
+
+    // 5. IndexReaderTransOutputIterator (full atomicAdd scatter)
+    {
+      const int L = sh.m * sh.N;
+      CudaArray<T> dev_acc(this->context, sh.orig_size * sh.N);
+      dev_acc.setConst((T)0.0);
+      IndexReaderTransOutputIterator<T> out_it(
+          dev_acc.getData(), dev_idx.getDataConst(), sh.orig_size, sh.m, unfolded, L);
+      math::copyWithIterator(this->context, out_it, dev_src.getDataConst(), total);
+      std::vector<T> got = dev_acc.cpu();
+      std::vector<double> ref(sh.orig_size * sh.N, 0.0);
+      for (int idx_val = 0; idx_val < total; idx_val++) {
+        const int i = (idx_val % L) / sh.m * unfolded + (idx_val % sh.m) + idx_val / L * sh.m;
+        const int d_idx = idx[i % unfolded] - 2;
+        if (d_idx >= 0) {
+          ref[d_idx + (i / unfolded) * sh.orig_size] += (double)src[idx_val];
+        }
+      }
+      for (int i = 0; i < sh.orig_size * sh.N; i++) {
+        ASSERT_NEAR((double)got[i], ref[i], 1e-3) << "IndexReaderTransOutput i=" << i;
+      }
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {

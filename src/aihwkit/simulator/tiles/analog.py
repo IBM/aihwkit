@@ -332,7 +332,10 @@ class AnalogTileWithoutPeriphery(TileModule, BaseTile, RPUCudaSimulatorTileWrapp
             learning_rate: the desired learning rate.
         """
         if learning_rate is not None:
-            self.tile.set_learning_rate(learning_rate)
+            cached = getattr(self, "_cached_lr_state", None)
+            if cached is None or cached[0] is not self.tile or cached[1] != learning_rate:
+                self.tile.set_learning_rate(learning_rate)
+                self._cached_lr_state = (self.tile, learning_rate)
 
     def get_learning_rate(self) -> float:
         """Return the tile learning rate.

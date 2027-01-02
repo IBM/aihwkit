@@ -1421,7 +1421,11 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
             learning_rate: the desired learning rate.
         """
         if learning_rate is not None:
-            self.tile.set_learning_rate(learning_rate * self.mapping_lr_scale)
+            scaled_lr = learning_rate * self.mapping_lr_scale
+            cached = getattr(self, "_cached_lr_state", None)
+            if cached is None or cached[0] is not self.tile or cached[1] != scaled_lr:
+                self.tile.set_learning_rate(scaled_lr)
+                self._cached_lr_state = (self.tile, scaled_lr)
 
     def get_learning_rate(self) -> float:
         """Return the tile learning rate.

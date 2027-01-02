@@ -946,6 +946,22 @@ __device__ __forceinline__ void getCountsSimpleLoop<uint64_t>(
   }
 }
 
+template <typename count_t>
+__device__ __forceinline__ void zeroCountsSimpleLoop(count_t *, int, int) {}
+
+template <>
+__device__ __forceinline__ void zeroCountsSimpleLoop<uint32_t>(uint32_t *c, int nK32, int sz) {
+  *c = 0u;
+  if (nK32 > 1) {
+    int offset = 0;
+    PRAGMA(unroll)
+    for (int i = 1; i < nK32; i++) {
+      offset += sz;
+      *(c + offset) = 0u;
+    }
+  }
+}
+
 #define GET_COUNTS_SIMPLE_LOOP_BATCH(                                                              \
     PROB, SIZE, COUNTS, SCALEPROB, SPROB_VALUES, EYE_START, TRANS, OUTTRANS, TIDSTART, TIDEND,     \
     TIDN)                                                                                          \
@@ -958,7 +974,14 @@ __device__ __forceinline__ void getCountsSimpleLoop<uint64_t>(
           int batch_idx = (tid - TIDSTART + i_stride);                                             \
           if (batch_idx < m_batch) {                                                               \
             int K = getK<update_bl_management>(K_values, batch_idx, Kplus1);                       \
+            int i_xd = (batch_idx + EYE_START) % sz;                                               \
+            int idx = batch_idx * sz + i_xd;                                                       \
             if (K == 0) {                                                                          \
+              if constexpr (std::is_same<count_t, uint32_t>::value) {                              \
+                count_t *c = &COUNTS[getCountsIdx<false, OUTTRANS, count_t>(                       \
+                    idx, sz, m_batch, counts_offset, 0, 0, nB)];                                   \
+                zeroCountsSimpleLoop(c, nK32, sz);                                                 \
+              }                                                                                    \
               continue;                                                                            \
             }                                                                                      \
             T sprob = SprobGetter<update_management || update_bl_management, T>::get(              \
@@ -966,10 +989,13 @@ __device__ __forceinline__ void getCountsSimpleLoop<uint64_t>(
             T value = sprob;                                                                       \
             DISCRETIZE_VALUE_STOCH_LAZY;                                                           \
             if (value == (T)0.0) {                                                                 \
+              if constexpr (std::is_same<count_t, uint32_t>::value) {                              \
+                count_t *c = &COUNTS[getCountsIdx<false, OUTTRANS, count_t>(                       \
+                    idx, sz, m_batch, counts_offset, K, 0, nB)];                                   \
+                zeroCountsSimpleLoop(c, nK32, sz);                                                 \
+              }                                                                                    \
               continue;                                                                            \
             }                                                                                      \
-            int i_xd = (batch_idx + EYE_START) % sz;                                               \
-            int idx = batch_idx * sz + i_xd;                                                       \
             kagg_t Kc = getKc<update_bl_management, count_t>(Kc_values, batch_idx, Kplus1);        \
             count_t *c = &COUNTS[getCountsIdx<false, OUTTRANS, count_t>(                           \
                 idx, sz, m_batch, counts_offset, K, Kc, nB)];                                      \
@@ -991,6 +1017,11 @@ __device__ __forceinline__ void getCountsSimpleLoop<uint64_t>(
             int K = getK<update_bl_management>(K_values, batch_idx, Kplus1);                       \
             if ((K == 0) || (value == (T)0.0)) {                                                   \
               NUMBER_OF_ZEROS_COMPUTE;                                                             \
+              if constexpr (std::is_same<count_t, uint32_t>::value) {                              \
+                count_t *c = &COUNTS[getCountsIdx<TRANS, OUTTRANS, count_t>(                       \
+                    idx, sz, m_batch, counts_offset, K, 0, nB)];                                   \
+                zeroCountsSimpleLoop(c, nK32, sz);                                                 \
+              }                                                                                    \
               continue;                                                                            \
             }                                                                                      \
             T sprob = SprobGetter<update_management || update_bl_management, T>::get(              \
@@ -1001,6 +1032,11 @@ __device__ __forceinline__ void getCountsSimpleLoop<uint64_t>(
             DISCRETIZE_VALUE_STOCH_LAZY;                                                           \
             NUMBER_OF_ZEROS_COMPUTE;                                                               \
             if (value == (T)0.0) {                                                                 \
+              if constexpr (std::is_same<count_t, uint32_t>::value) {                              \
+                count_t *c = &COUNTS[getCountsIdx<TRANS, OUTTRANS, count_t>(                       \
+                    idx, sz, m_batch, counts_offset, K, 0, nB)];                                   \
+                zeroCountsSimpleLoop(c, nK32, sz);                                                 \
+              }                                                                                    \
               continue;                                                                            \
             }                                                                                      \
             kagg_t Kc = getKc<update_bl_management, count_t>(Kc_values, batch_idx, Kplus1);        \
@@ -1550,7 +1586,8 @@ template <typename T> void BitLineMaker<T>::copyDCountsBo64ToHost(uint64_t *dest
 };
 
 template <typename T>
-void BitLineMaker<T>::initializeBLBuffers(int m_batch, int BL, int use_bo64, bool implicit_pulses) {
+void BitLineMaker<T>::initializeBLBuffers(
+    int m_batch, int BL, int use_bo64, bool implicit_pulses, int bo64_nB) {
 
   buffer_m_batch_ = m_batch;
   buffer_BL_ = BL;
@@ -1559,6 +1596,7 @@ void BitLineMaker<T>::initializeBLBuffers(int m_batch, int BL, int use_bo64, boo
   if (format_ == BLMOutputFormat::FP) {
     dev_d_ = RPU::make_unique<CudaArray<T>>(context_, d_size_ * m_batch);
     dev_x_ = RPU::make_unique<CudaArray<T>>(context_, x_size_ * m_batch);
+    buffer_nB_ = 0;
 
   } else {
     int nK32 = BL / 32 + 1; // equivalent to ((BL+1) + 31)/32
@@ -1572,8 +1610,11 @@ void BitLineMaker<T>::initializeBLBuffers(int m_batch, int BL, int use_bo64, boo
         RPU_INFO("nk32 " << nK32 << ", BL " << BL);
         RPU_FATAL("BL>31 is not supported for BO64");
       }
+      buffer_nB_ = bo64_nB > 0 ? bo64_nB : MAX((m_batch * BL + 31) / 32, 1);
       dev_counts_bo64_ =
-          RPU::make_unique<CudaArray<uint64_t>>(context_, (x_size_ + d_size_) * m_batch);
+          RPU::make_unique<CudaArray<uint64_t>>(context_, (x_size_ + d_size_) * buffer_nB_);
+    } else {
+      buffer_nB_ = 0;
     }
   }
 
@@ -2060,7 +2101,10 @@ void BitLineMaker<T>::makeCounts(
     const bool d_trans,
     const bool out_trans,
     const int use_bo64,
-    const bool implicit_pulses) {
+    const bool implicit_pulses,
+    const bool one_hot_kernel,
+    const int wo_batch_start,
+    const int wo_every) {
   // use_bo64==1 : direct bo64
   // use_bo64==2 : translate into bo64
 
@@ -2113,9 +2157,14 @@ void BitLineMaker<T>::makeCounts(
 
   cudaStream_t s = this->context_->getStream();
 
-  if (format_ != getFormat(use_bo64, implicit_pulses) || (buffer_BL_ / 32 < current_BL_ / 32) ||
-      (buffer_m_batch_ < m_batch)) {
-    initializeBLBuffers(m_batch, current_BL_, use_bo64, implicit_pulses);
+  const bool format_changed = format_ != getFormat(use_bo64, implicit_pulses);
+  const int req_nB = (use_bo64 > 0) ? MAX((m_batch * current_BL_ + 31) / 32, 1) : 0;
+  if (format_changed || (buffer_BL_ / 32 < current_BL_ / 32) || (buffer_m_batch_ < m_batch) ||
+      ((use_bo64 > 0) && (buffer_nB_ < req_nB))) {
+    const int alloc_m_batch = format_changed ? m_batch : MAX(buffer_m_batch_, m_batch);
+    const int alloc_BL = format_changed ? current_BL_ : MAX(buffer_BL_, current_BL_);
+    const int alloc_nB = format_changed ? req_nB : MAX(buffer_nB_, req_nB);
+    initializeBLBuffers(alloc_m_batch, alloc_BL, use_bo64, implicit_pulses, alloc_nB);
   }
 
   if ((use_bo64 > 0) && !out_trans) {
@@ -2130,16 +2179,21 @@ void BitLineMaker<T>::makeCounts(
       umh_ = RPU::make_unique<UpdateManagementHelper<T>>(context_, x_size_, d_size_);
     }
     if (um_if) {
+      const int eff_wo_every = (use_bo64 > 0 && current_ublm_) ? wo_every : 0;
+      const bool need_kc_and_sum = (use_bo64 > 0) || !one_hot_kernel;
       umh_->computeKandScaleValues(
           x_in, d_in, weight_granularity, lr, current_um_, current_ublm_, m_batch, x_trans, d_trans,
-          current_BL_, up.um_reg_scale, up.um_grad_scale, B, A, dev_d_noz);
+          current_BL_, up.um_reg_scale, up.um_grad_scale, B, A, dev_d_noz, wo_batch_start,
+          eff_wo_every, need_kc_and_sum);
 
       x_sprob_values = umh_->getXSprobData();
       d_sprob_values = umh_->getDSprobData();
       K_values = umh_->getKValueData();
 
-      // always compute in this case (expected by CWO)
-      umh_->computeKc(m_batch);
+      if (use_bo64 > 0) {
+        // needed by BO64 / CWO
+        umh_->computeKc(m_batch);
+      }
     }
   }
 
@@ -2205,8 +2259,17 @@ void BitLineMaker<T>::makeCounts(
 
     if (use_bo64 == 1) {
 
-      // need to set buffers to zero
-      dev_counts_bo64_->setConst(0);
+      // Only zero the active BO64 slice (at most req_nB words per x/d element).
+      if (req_nB >= buffer_nB_) {
+        CUDA_CALL(cudaMemsetAsync(
+            dev_counts_bo64_->getData(), 0, (size_t)dev_counts_bo64_->getSize() * sizeof(uint64_t),
+            s));
+      } else {
+        CUDA_CALL(cudaMemsetAsync(
+            getXCountsBo64Data(), 0, (size_t)x_size_ * (size_t)req_nB * sizeof(uint64_t), s));
+        CUDA_CALL(cudaMemsetAsync(
+            getDCountsBo64Data(), 0, (size_t)d_size_ * (size_t)req_nB * sizeof(uint64_t), s));
+      }
 
       kagg_t *Kc_values = nullptr;
       kagg_t *Kn = nullptr;
@@ -2223,8 +2286,19 @@ void BitLineMaker<T>::makeCounts(
            d_sprob_values, K_values, Kc_values, Kn, x_eye_start, d_eye_start));
     } else {
 
-      // need to set buffers to zero for zero short-cut
-      dev_counts_->setConst(0);
+      // Dense UI32 writes every output slot (including zeros). Only off-hot entries of one-hot
+      // inputs need pre-zeroing when a non-one-hot consumer may read them.
+      if (!one_hot_kernel && (x_eye_start >= 0 || d_eye_start >= 0)) {
+        const size_t nK32 = (size_t)(current_BL_ / 32 + 1);
+        if (x_eye_start >= 0) {
+          CUDA_CALL(cudaMemsetAsync(
+              getXCountsData(), 0, (size_t)x_size_ * nK32 * (size_t)m_batch * sizeof(uint32_t), s));
+        }
+        if (d_eye_start >= 0) {
+          CUDA_CALL(cudaMemsetAsync(
+              getDCountsData(), 0, (size_t)d_size_ * nK32 * (size_t)m_batch * sizeof(uint32_t), s));
+        }
+      }
 
       RPU_BLM_SWITCH_TRANS_TEMPLATE_UM(
           x_trans, d_trans, out_trans, current_um_, current_ublm_,
@@ -2279,7 +2353,8 @@ template class BitLineMaker<half_t>;
 #define RPU_BLM_ITER_TEMPLATE(NUM_T, XITERT, DITERT)                                               \
   template void BitLineMaker<NUM_T>::makeCounts(                                                   \
       XITERT, DITERT, const PulsedUpdateMetaParameter<NUM_T> &, const NUM_T, const NUM_T,          \
-      const int, const bool, const bool, const bool, const int, const bool);
+      const int, const bool, const bool, const bool, const int, const bool, const bool, const int, \
+      const int);
 
 #define TRANS(TRANS_VALUE, NUM_T) TRANS_VALUE, NUM_T
 

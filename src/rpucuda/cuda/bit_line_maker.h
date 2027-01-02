@@ -44,7 +44,10 @@ public:
       const bool d_trans = false,
       const bool out_trans = false,
       const int use_bo64 = 0,
-      const bool implicit_pulses = false);
+      const bool implicit_pulses = false,
+      const bool one_hot_kernel = false,
+      const int wo_batch_start = 0,
+      const int wo_every = 0);
 
   inline int usesBo64() const {
     return (format_ == BLMOutputFormat::BO64 || format_ == BLMOutputFormat::UI32BO64);
@@ -94,7 +97,8 @@ public:
 
   void getFPCounts(T *x_counts, T *d_counts);
   inline T getCurrentLR() const { return current_lr_; };
-  void initializeBLBuffers(int m_batch, int BL, int use_bo64, bool implicit_pulses);
+  void initializeBLBuffers(
+      int m_batch, int BL, int use_bo64, bool implicit_pulses, int bo64_nB = 0);
 
   // helper for debug
   void getCountsDebug(uint32_t *x_counts, uint32_t *d_counts);
@@ -141,6 +145,7 @@ private:
   int current_BL_ = 0;
   T current_lr_ = 0;
   int buffer_m_batch_ = 0;
+  int buffer_nB_ = 0;
   int current_m_batch_ = 0;
   bool current_out_trans_ = false;
   bool current_ublm_ = false;

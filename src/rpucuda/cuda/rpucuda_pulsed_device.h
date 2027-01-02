@@ -120,6 +120,18 @@ public:
     RPU_FATAL("Needs implementation");
   };
 
+  virtual bool getWeightOutputSignalParams(
+      int m_batch,
+      const PulsedUpdateMetaParameter<T> &up,
+      int &wo_batch_start,
+      int &wo_every) const {
+    UNUSED(m_batch);
+    UNUSED(up);
+    wo_batch_start = 0;
+    wo_every = 0;
+    return false;
+  };
+
   PulsedRPUDeviceCudaBase<T> *clone() const override { RPU_FATAL("Needs implementation"); };
 
   /* Called for devices that are part of a vector device, which does not support the update kernels

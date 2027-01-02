@@ -32,7 +32,20 @@ public:
       const T um_grad_scale,
       const T x_scaleprob = (T)-1.0,
       const T d_scaleprob = (T)-1.0,
-      uint32_t *zero_value = nullptr); // is set to zero (if given)
+      uint32_t *zero_value = nullptr, // is set to zero (if given)
+      const int wo_batch_start = 0,
+      const int wo_every = 0,
+      const bool need_kc_and_sum = true);
+
+  inline uint32_t *getPrecomputedWOSignalsData(
+      int m_batch, int wo_batch_start, int wo_every, int signals_size) const {
+    if (wo_signals_every_ > 0 && wo_signals_m_batch_ == m_batch &&
+        wo_signals_batch_start_ == wo_batch_start && wo_signals_every_ == wo_every &&
+        wo_signals_size_ == signals_size && dev_wo_signals_ != nullptr) {
+      return dev_wo_signals_->getData();
+    }
+    return nullptr;
+  };
 
   void computeKcBlock(int m_batch);
   void computeKc(int m_batch);
@@ -92,6 +105,10 @@ private:
   int nthreads_ = 0;
   // batch size for which Kc and the sums have been computed together with the current K values
   int single_block_m_batch_ = 0;
+  int wo_signals_m_batch_ = 0;
+  int wo_signals_batch_start_ = 0;
+  int wo_signals_every_ = 0;
+  int wo_signals_size_ = 0;
 
   std::unique_ptr<Maximizer<T>> x_maximizer_ = nullptr;
   std::unique_ptr<Maximizer<T>> d_maximizer_ = nullptr;
@@ -106,6 +123,7 @@ private:
   std::unique_ptr<CudaArray<kagg_t>> dev_Kc_block_aggregate_ = nullptr;
   std::unique_ptr<CudaArray<char>> dev_sumabsmax_temp_storage_ = nullptr;
   std::unique_ptr<CudaArray<T>> dev_sumabsmax_value_ = nullptr;
+  std::unique_ptr<CudaArray<uint32_t>> dev_wo_signals_ = nullptr;
 };
 
 namespace test_helper {

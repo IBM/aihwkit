@@ -13,6 +13,7 @@
 #include "rpucuda.h"
 #include "rpucuda_pulsed.h"
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/util/SmallVector.h>
 
 #define CHECK_CUDA(x)                                                                              \
   TORCH_CHECK(                                                                                     \
@@ -180,7 +181,7 @@ void declare_rpu_tiles_cuda(py::module &m, std::string type_name_add, bool add_u
             }
 
             // Build the buffers.
-            std::vector<int64_t> dims(x_input.sizes().begin(), x_input.sizes().end());
+            c10::SmallVector<int64_t, 8> dims(x_input.sizes().begin(), x_input.sizes().end());
             if (d_trans) {
               dims[0] = out_size;
             } else {
@@ -258,7 +259,7 @@ void declare_rpu_tiles_cuda(py::module &m, std::string type_name_add, bool add_u
             }
 
             // Build the buffers.
-            std::vector<int64_t> dims(d_input.sizes().begin(), d_input.sizes().end());
+            c10::SmallVector<int64_t, 8> dims(d_input.sizes().begin(), d_input.sizes().end());
             if (x_trans) {
               dims[0] = out_size;
             } else {

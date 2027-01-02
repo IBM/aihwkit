@@ -81,6 +81,9 @@ class AnalogFunction(Function):
         if ctx.shared_weights is not None:
             analog_tile.ensure_shared_weights(ctx.shared_weights)
 
+        if not grad_output.is_contiguous():
+            grad_output = grad_output.contiguous()
+
         # Call the backward function in the tile instance.
         if use_indexed:
             grad_input = analog_tile.backward_indexed(grad_output, ctx)

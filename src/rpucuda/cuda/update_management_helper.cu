@@ -570,6 +570,112 @@ __global__ void kernelUMGetAbsMax(
   }
 }
 
+/* Fused transposed AbsMax for both x and d in a single launch (blockIdx.z == 0 -> x, 1 -> d).
+   Eliminates a second kernel launch for Conv2D (x_trans && d_trans) updates. */
+template <typename T, typename XInputIteratorT, typename DInputIteratorT>
+__global__ void kernelUMGetAbsMaxTrans(
+    T *x_amax_values,
+    T *d_amax_values,
+    XInputIteratorT x_in,
+    DInputIteratorT d_in,
+    const int x_size,
+    const int d_size,
+    const int m_batch) {
+
+  const int midx = blockDim.x * blockIdx.x + threadIdx.x;
+  if (midx >= m_batch) {
+    return;
+  }
+
+  T local_max = (T)0.0;
+  if (blockIdx.z == 0) {
+    const int total_size = x_size * m_batch;
+    for (int idx = midx; idx < total_size; idx += m_batch) {
+      T value = (T)x_in[idx];
+      value = (value >= (T)0.0) ? value : -value;
+      if (value > local_max) {
+        local_max = value;
+      }
+    }
+    x_amax_values[midx] = local_max;
+  } else {
+    const int total_size = d_size * m_batch;
+    for (int idx = midx; idx < total_size; idx += m_batch) {
+      T value = (T)d_in[idx];
+      value = (value >= (T)0.0) ? value : -value;
+      if (value > local_max) {
+        local_max = value;
+      }
+    }
+    d_amax_values[midx] = local_max;
+  }
+}
+
+/* Fused AbsMax + Scale/K/Sprob for one-hot (x_eye XOR d_eye) updates when Kc/sum_abs_max are not
+   needed (e.g., UI32 transfer writes). Replaces kernelUMGetAbsMax + kernelUMGetScaleAndKValues. */
+template <typename T, typename XInputIteratorT, typename DInputIteratorT>
+__global__ void kernelUMOneHotScaleAndK(
+    T *x_amax_values,
+    T *d_amax_values,
+    T *scale_values,
+    T *x_sprob_values,
+    T *d_sprob_values,
+    int *K_values,
+    XInputIteratorT x_in,
+    DInputIteratorT d_in,
+    const int x_size,
+    const int d_size,
+    const int m_batch,
+    const int n_lanes,
+    const bool x_eye,
+    const bool um,
+    const bool ublm,
+    const T weight_granularity,
+    const T lr,
+    const int Kmax,
+    const T um_grad_scale,
+    const T x_scaleprob_in,
+    const T d_scaleprob_in) {
+
+  extern __shared__ float warp_max_values[]; // one value for each warp
+
+  const int n_groups = blockDim.x / n_lanes;
+  const int group = threadIdx.x / n_lanes;
+  const bool first_lane = threadIdx.x == group * n_lanes;
+  const T abs_lr = fabs(lr);
+  const int stride = n_groups * gridDim.x;
+
+  for (int start = n_groups * blockIdx.x; start < m_batch; start += stride) {
+    const int i_batch = start + group;
+    float max_value = 0.0f;
+    if (i_batch < m_batch) {
+      max_value = x_eye ? laneAbsMax<T>(d_in, i_batch * d_size, d_size, n_lanes)
+                        : laneAbsMax<T>(x_in, i_batch * x_size, x_size, n_lanes);
+    }
+    max_value = groupMax(max_value, n_lanes, warp_max_values);
+
+    if (first_lane && i_batch < m_batch) {
+      const T x_val = x_eye ? (T)1.0 : (T)max_value;
+      const T d_val = x_eye ? (T)max_value : (T)1.0;
+      x_amax_values[i_batch] = x_val;
+      d_amax_values[i_batch] = d_val;
+      int K = Kmax;
+      T scale = (T)1.0;
+      T x_sp = (T)0.0;
+      T d_sp = (T)0.0;
+      getScaleAndKSprob<T>(
+          scale, K, x_sp, d_sp, x_val, d_val, um, ublm, weight_granularity, abs_lr, Kmax,
+          um_grad_scale, x_scaleprob_in, d_scaleprob_in);
+      scale_values[i_batch] = scale;
+      x_sprob_values[i_batch] = x_sp;
+      d_sprob_values[i_batch] = d_sp;
+      if (ublm) {
+        K_values[i_batch] = K;
+      }
+    }
+  }
+}
+
 /* Same, but additionally computes the cumulative sum of the K values and the sums of the maximal
    values (for the auto scale). Saves the launch of 4 small kernels. Needs to be launched with a
    single block of size `thread_block_size`. */
@@ -592,7 +698,11 @@ __global__ void kernelUMGetScaleAndKcValuesSingleBlock(
     const int Kmax,
     const T um_grad_scale,
     const T x_scaleprob_in,
-    const T d_scaleprob_in) {
+    const T d_scaleprob_in,
+    uint32_t *wo_signals = nullptr,
+    const int wo_signals_size = 0,
+    const int wo_batch_start = 0,
+    const int wo_every = 0) {
 
   // half precision would not be enough for the sums
   using sum_t = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
@@ -601,6 +711,13 @@ __global__ void kernelUMGetScaleAndKcValuesSingleBlock(
 
   __shared__ typename BlockScanK::TempStorage scan_storage;
   __shared__ typename BlockReduceSum::TempStorage reduce_storage;
+
+  if (wo_signals != nullptr) {
+    for (int i = threadIdx.x; i < wo_signals_size; i += thread_block_size) {
+      wo_signals[i] = 0u;
+    }
+    __syncthreads();
+  }
 
   const T abs_lr = fabs(lr);
   sum_t x_sum = 0;
@@ -639,7 +756,13 @@ __global__ void kernelUMGetScaleAndKcValuesSingleBlock(
     BlockScanK(scan_storage).InclusiveSum(K_or_zero, Kc, block_aggregate);
 
     if (idx < m_batch) {
-      Kc_values[idx + 1] = Kc_offset + Kc;
+      const kagg_t Kc_next = Kc_offset + Kc;
+      Kc_values[idx + 1] = Kc_next;
+      if (wo_signals != nullptr && wo_every > 0 && Kc_next > 0 &&
+          ((idx + wo_batch_start + 1) % wo_every) == 0) {
+        const kagg_t Kc_end = Kc_next - 1;
+        atomicOr(&wo_signals[Kc_end >> 5], (uint32_t)0x00000001 << (Kc_end & 0x1f));
+      }
     }
     Kc_offset += block_aggregate;
     __syncthreads(); // storage is used again
@@ -941,8 +1064,12 @@ void UpdateManagementHelper<T>::computeKandScaleValues(
     const T um_grad_scale,
     const T x_scaleprob,
     const T d_scaleprob,
-    uint32_t *zero_value) {
+    uint32_t *zero_value,
+    const int wo_batch_start,
+    const int wo_every,
+    const bool need_kc_and_sum) {
 
+  wo_signals_every_ = 0;
   if ((!update_management) && (!update_bl_management)) {
     return;
   } else {
@@ -950,6 +1077,31 @@ void UpdateManagementHelper<T>::computeKandScaleValues(
     // get max values
     const bool x_eye = EyeIterHelper<T, XInputIteratorT>::isFastEye(x_in, x_size_, x_trans);
     const bool d_eye = EyeIterHelper<T, DInputIteratorT>::isFastEye(d_in, d_size_, d_trans);
+
+    // initilize if necessary
+    if (buffer_m_batch_ < m_batch) {
+      this->initializeBuffers(m_batch);
+    }
+
+    if (!need_kc_and_sum && zero_value == nullptr && wo_every == 0 &&
+        std::is_same<T, float>::value && (x_eye != d_eye) && (x_eye || !x_trans || m_batch == 1) &&
+        (d_eye || !d_trans || m_batch == 1)) {
+      const int active_size = x_eye ? d_size_ : x_size_;
+      const int n_lanes = getAbsMaxLanes(active_size, nthreads_);
+      const int n_groups = nthreads_ / n_lanes;
+      const int nblocks =
+          MIN((m_batch + n_groups - 1) / n_groups, MAX(context_->getSMCount() * 4, 1));
+      kernelUMOneHotScaleAndK<T, XInputIteratorT, DInputIteratorT>
+          <<<nblocks, nthreads_, (nthreads_ / 32) * sizeof(float), context_->getStream()>>>(
+              x_maximizer_->initializeMaxValues(m_batch),
+              d_maximizer_->initializeMaxValues(m_batch), dev_scale_values_->getData(),
+              dev_x_sprob_values_->getData(), dev_d_sprob_values_->getData(),
+              dev_K_values_->getData(), x_in, d_in, x_size_, d_size_, m_batch, n_lanes, x_eye,
+              update_management, update_bl_management, weight_granularity, lr, Kmax, um_grad_scale,
+              x_scaleprob, d_scaleprob);
+      single_block_m_batch_ = 0;
+      return;
+    }
 
     if (std::is_same<T, float>::value && (x_eye || !x_trans || m_batch == 1) &&
         (d_eye || !d_trans || m_batch == 1)) {
@@ -964,26 +1116,43 @@ void UpdateManagementHelper<T>::computeKandScaleValues(
               x_maximizer_->initializeMaxValues(m_batch),
               d_maximizer_->initializeMaxValues(m_batch), x_in, d_in, x_size_, d_size_, m_batch,
               n_lanes, x_eye, d_eye);
+    } else if (x_trans && d_trans && !x_eye && !d_eye && m_batch >= 256) {
+      const int nthreads_trans = 256;
+      const int blocks_x = (m_batch + nthreads_trans - 1) / nthreads_trans;
+      const dim3 grid(blocks_x, 1, 2);
+      kernelUMGetAbsMaxTrans<T, XInputIteratorT, DInputIteratorT>
+          <<<grid, nthreads_trans, 0, context_->getStream()>>>(
+              x_maximizer_->initializeMaxValues(m_batch),
+              d_maximizer_->initializeMaxValues(m_batch), x_in, d_in, x_size_, d_size_, m_batch);
     } else {
       x_maximizer_->compute(x_in, m_batch, x_trans);
       d_maximizer_->compute(d_in, m_batch, d_trans);
     }
 
-    // initilize if necessary
-    if (buffer_m_batch_ < m_batch) {
-      this->initializeBuffers(m_batch);
-    }
-
     // compute
     if (m_batch <= RPU_UMH_SINGLE_BLOCK_MAX_BATCH) {
       const int nthreads = RPU_UMH_SINGLE_BLOCK_NTHREADS;
+      uint32_t *wo_signals_ptr = nullptr;
+      int wo_signals_size = 0;
+      if (update_bl_management && wo_every > 0) {
+        wo_signals_size = getBo64Batch(m_batch, Kmax);
+        if (wo_signals_size > 0) {
+          RPU_GET_CUDA_BUFFER(context_, uint32_t, dev_wo_signals_, wo_signals_size);
+          wo_signals_ptr = dev_wo_signals_->getData();
+          wo_signals_m_batch_ = m_batch;
+          wo_signals_batch_start_ = wo_batch_start;
+          wo_signals_every_ = wo_every;
+          wo_signals_size_ = wo_signals_size;
+        }
+      }
       kernelUMGetScaleAndKcValuesSingleBlock<T, nthreads>
           <<<1, nthreads, 0, context_->getStream()>>>(
               dev_scale_values_->getData(), dev_x_sprob_values_->getData(),
               dev_d_sprob_values_->getData(), dev_K_values_->getData(), dev_Kc_values_->getData(),
               dev_sumabsmax_value_->getData(), zero_value, x_maximizer_->getMaxValues(),
               d_maximizer_->getMaxValues(), m_batch, update_management, update_bl_management,
-              weight_granularity, lr, Kmax, um_grad_scale, x_scaleprob, d_scaleprob);
+              weight_granularity, lr, Kmax, um_grad_scale, x_scaleprob, d_scaleprob, wo_signals_ptr,
+              wo_signals_size, wo_batch_start, wo_every);
       single_block_m_batch_ = m_batch;
     } else {
       int nblocks = context_->getNBlocks(m_batch, nthreads_);
@@ -1003,7 +1172,8 @@ void UpdateManagementHelper<T>::computeKandScaleValues(
 #define RPU_UMH_ITER_TEMPLATE(NUM_T, XITERT, DITERT)                                               \
   template void UpdateManagementHelper<NUM_T>::computeKandScaleValues(                             \
       XITERT, DITERT, const NUM_T, const NUM_T, const bool, const bool, const int, const bool,     \
-      const bool, const int, const NUM_T, const NUM_T, const NUM_T, const NUM_T, uint32_t *);
+      const bool, const int, const NUM_T, const NUM_T, const NUM_T, const NUM_T, uint32_t *,       \
+      const int, const int, const bool);
 
 #define TRANSFLOAT(TRANS) TRANS, float
 

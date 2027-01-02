@@ -41,14 +41,18 @@ template <typename T> void CudaBuffer<T>::print(size_t size) const {
   std::cout << std::endl;
 }
 
+static constexpr size_t kRetainMaxBytes = 512 * 1024;
+
 template <typename T> T *CudaBuffer<T>::get(CudaContextPtr c, size_t size) {
   mutex_.lock(); // need to be explicitely released to avoid multi-threading issues
 
   const size_t n_bytes = size * sizeof(T);
-  if (!buffer_ || buffer_->n_bytes < n_bytes || c->getGPUId() != buffer_->data.device().index()) {
+  const cudaStream_t cur_stream = c->getStream();
+  if (!buffer_ || buffer_->n_bytes < n_bytes || c->getGPUId() != buffer_->data.device().index() ||
+      torch_stream_ != cur_stream) {
     // Build the buffers.
-    if (buffer_ && torch_stream_ != c->getStream()) {
-      c->synchronize(); // the old buffer might still be used (see release)
+    if (buffer_ && torch_stream_ != cur_stream) {
+      CUDA_CALL(cudaStreamSynchronize(torch_stream_)); // the old buffer might still be used
     }
     buffer_ = nullptr; // before the allocation, so that the memory can be used again
 
@@ -62,7 +66,7 @@ template <typename T> T *CudaBuffer<T>::get(CudaContextPtr c, size_t size) {
     buffer_ = std::make_shared<TorchBuffer>(
         TorchBuffer{c10::cuda::CUDACachingAllocator::get()->allocate(n_bytes), n_bytes});
     torch_stream_ = c10::cuda::getCurrentCUDAStream(c->getGPUId()).stream();
-    if (torch_stream_ != c->getStream()) {
+    if (torch_stream_ != cur_stream) {
       // earlier work of torch on its own stream might still use the memory
       CUDA_CALL(cudaStreamSynchronize(torch_stream_));
     }
@@ -71,23 +75,23 @@ template <typename T> T *CudaBuffer<T>::get(CudaContextPtr c, size_t size) {
   return static_cast<T *>(buffer_->data.get());
 }
 
-// copy constructor
-template <typename T> CudaBuffer<T>::CudaBuffer(const CudaBuffer<T> &other) {
-  if (other.buffer_) {
-    buffer_ = other.buffer_;
-    torch_stream_ = other.torch_stream_;
-  }
-}
+// copy constructor (scratch buffer is not shared across copied contexts)
+template <typename T> CudaBuffer<T>::CudaBuffer(const CudaBuffer<T> &other) { (void)other; }
 
 template <typename T> void CudaBuffer<T>::release() {
-  // explicitly delete to save memory (memory is cached in torch)
   if (tmp_context_ != nullptr) {
     // Torch gives the memory only to later work on the stream it was allocated for. Thus, no need
     // to wait for the work that still uses the buffer if it is on the same stream.
-    if (tmp_context_->getStream() != torch_stream_) {
+    const bool same_stream = (tmp_context_->getStream() == torch_stream_);
+    if (!same_stream) {
       tmp_context_->synchronize();
     }
-    buffer_ = nullptr;
+    // Retain small same-stream scratch buffers to avoid repeated
+    // CUDACachingAllocator allocate/free + CUDAGuard + shared_ptr overhead
+    // on every tile forward/backward/update call.
+    if (!same_stream || !buffer_ || buffer_->n_bytes > kRetainMaxBytes) {
+      buffer_ = nullptr;
+    }
     tmp_context_ = nullptr;
   }
   mutex_.unlock();
@@ -98,7 +102,7 @@ template <typename T> CudaBuffer<T> &CudaBuffer<T>::operator=(const CudaBuffer &
   CudaBuffer tmp(other);
   swap(*this, tmp);
   if (tmp.tmp_context_ != nullptr) {
-    tmp_context_->synchronize();
+    tmp.tmp_context_->synchronize();
   }
   return *this;
 }

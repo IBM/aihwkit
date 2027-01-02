@@ -697,6 +697,11 @@ void CudaContext::setExternalStream(cudaStream_t s) {
 #endif
 
     enforceDeviceId();
+    if (stream_id_ == 0 && s == streams_[0] &&
+        shared_stream_id_ < (int)shared_streams_.size() &&
+        shared_streams_[shared_stream_id_] == s) {
+      return;
+    }
     if (s != streams_[stream_id_]) {
       if (stream_id_ != 0) {
         this->synchronizeDevice();

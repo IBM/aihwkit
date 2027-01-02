@@ -228,39 +228,6 @@ T TransferRPUDeviceCuda<T>::getPulseCountLearningRate(
 }
 
 namespace {
-inline float hostRint(float x) { return std::rint(x); }
-#ifdef RPU_USE_DOUBLE
-inline double hostRint(double x) { return std::rint(x); }
-#endif
-#ifdef RPU_USE_FP16
-inline half_t hostRint(half_t x) { return (half_t)std::rint((float)x); }
-#endif
-
-template <typename T>
-inline T
-applyTransferInputScalar(T value, const T inp_res, const T inp_bound, const T inp_asymmetry) {
-  if (inp_res > (T)0.0) {
-    value /= inp_res;
-    value = inp_res * hostRint(value);
-  }
-  value = (value > inp_bound) ? inp_bound : value;
-  value = (value < -inp_bound) ? -inp_bound : value;
-  if (inp_asymmetry != (T)0.0 && value < (T)0.0) {
-    value *= ((T)1.0 - inp_asymmetry);
-  }
-  return value;
-}
-
-template <typename T> bool canUseDirectDiagRead(const IOMetaParameter<T> &io) {
-  if (io.isPerfect()) {
-    return true;
-  }
-  return (io.noise_management == NoiseManagementType::None) &&
-         (io.bound_management == BoundManagementType::None) && (io.inp_noise == (T)0.0) &&
-         (!io.inp_sto_round || io.inp_res <= (T)0.0) && (io.mv_type == AnalogMVType::OnePass) &&
-         (io.w_noise <= (T)0.0) && (io.ir_drop <= (T)0.0) && (io.w_read_asymmetry_dtod <= (T)0.0) &&
-         !io.hasVoltageOffsets() && !io.hasNLCalibration() && (io.out_noise_std <= (T)0.0);
-}
 
 // Fused O(out_size * n_vec) direct diagonal readout replacing:
 //   kernelInputManagementBatch<DiagInputIterator> (O(n_vec^2)) + cuBLAS SGEMM + OutputManagement
@@ -344,21 +311,16 @@ void TransferRPUDeviceCuda<T>::readWeightOutputs(
   bool in_size_flexible = cwo.getFlexibleInSize();
   DEBUG_CALL(cwo.print());
 
-  if (in_size_flexible && canUseDirectDiagRead(par.transfer_io)) {
+  if (in_size_flexible && detail::canUseDirectDiagRead(par.transfer_io)) {
     const auto &io = par.transfer_io;
     const int out_size = par.transfer_columns ? this->d_size_ : this->x_size_;
     const int total_size = out_size * n_vec;
     const T *output_weights = cwo.getWeightOutputData();
     const chop_t *wo_chopper_data = cwo.getWeightOutputInChopperData();
-    const T out_scale = alpha * io.out_scale;
-    const T in_pos =
-        io.isPerfect()
-            ? (T)1.0
-            : applyTransferInputScalar<T>((T)1.0, io.inp_res, io.inp_bound, io.inp_asymmetry);
-    const T in_neg =
-        io.isPerfect()
-            ? (T)-1.0
-            : applyTransferInputScalar<T>((T)-1.0, io.inp_res, io.inp_bound, io.inp_asymmetry);
+    const auto rp = detail::makeDirectDiagReadParams(io, par.transfer_columns, alpha);
+    const T out_scale = rp.out_scale;
+    const T in_pos = rp.in_pos;
+    const T in_neg = rp.in_neg;
 
     const int nthreads = this->context_->getNThreads(total_size);
     const int nblocks = this->context_->getNStrideBlocks(total_size, nthreads);

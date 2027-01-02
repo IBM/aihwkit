@@ -315,6 +315,122 @@ TEST_P(RPUDeviceCudaTestFixture, CUDAvsCPU) {
   }
 }
 
+// Verify Stage 3: fused kernelBufferedTransferDirect matches CPU BufferedTransferRPUDevice
+// across transfer_columns in {true, false}, perfect and non-perfect IO, and multi-wrap batches.
+TEST(BufferedTransferDirectDiagTest, DirectMatchesCPU) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+
+  const int x_size = 13;
+  const int d_size = 17;
+
+  struct Case {
+    bool transfer_columns;
+    bool is_perfect;
+  };
+  const std::vector<Case> cases = {
+      {true, true},
+      {false, true},
+      {true, false},
+      {false, false},
+  };
+
+  for (const auto &tc : cases) {
+    ConstantStepRPUDeviceMetaParameter<num_t> dp_cs;
+    dp_cs.dw_min = 0.05;
+    dp_cs.dw_min_std = 0.0;
+    dp_cs.dw_min_dtod = 0.0;
+    dp_cs.up_down = 0.0;
+    dp_cs.up_down_dtod = 0.0;
+    dp_cs.w_max = 5.0;
+    dp_cs.w_min = -5.0;
+    dp_cs.w_max_dtod = 0.0;
+    dp_cs.w_min_dtod = 0.0;
+
+    BufferedTransferRPUDeviceMetaParameter<num_t> dp_bt(dp_cs, 2);
+    dp_bt.gamma = 0.0;
+    dp_bt.transfer_columns = tc.transfer_columns;
+    dp_bt.transfer_every = 1;
+    dp_bt.units_in_mbatch = false;
+    dp_bt.scale_transfer_lr = false;
+    dp_bt.n_reads_per_transfer = 1;
+    dp_bt.with_reset_prob = 0.0;
+    dp_bt.random_selection = false;
+    dp_bt.thres_scale = 0.25;
+    dp_bt.step = 1.0;
+    dp_bt.transfer_lr = 0.4;
+    dp_bt.transfer_up.pulse_type = PulseType::None;
+    dp_bt.transfer_up.desired_BL = 1;
+    dp_bt.transfer_io.is_perfect = tc.is_perfect;
+    dp_bt.transfer_io.out_noise = 0.0;
+    dp_bt.transfer_io.inp_noise = 0.0;
+    dp_bt.transfer_io.inp_sto_round = false;
+    dp_bt.transfer_io.out_sto_round = false;
+    dp_bt.transfer_io.noise_management = NoiseManagementType::None;
+    dp_bt.transfer_io.bound_management = BoundManagementType::None;
+    if (!tc.is_perfect) {
+      dp_bt.transfer_io.inp_bound = 0.8;
+      dp_bt.transfer_io.inp_res = 1.0 / 127.0;
+      dp_bt.transfer_io.inp_asymmetry = 0.04;
+      dp_bt.transfer_io.out_bound = 0.9;
+      dp_bt.transfer_io.out_res = 1.0 / 127.0;
+      dp_bt.transfer_io.out_asymmetry = -0.03;
+      dp_bt.transfer_io.out_scale = 0.7;
+    }
+
+    PulsedMetaParameter<num_t> p;
+    p.up.pulse_type = PulseType::DeterministicImplicit;
+    p.up.x_res_implicit = 1.0 / 101.0;
+    p.up.d_res_implicit = 1.0 / 101.0;
+    p.up.desired_BL = 15;
+    p.up.update_management = true;
+    p.up.update_bl_management = true;
+
+    RPUPulsed<num_t> rpu_cpu(x_size, d_size);
+    rpu_cpu.populateParameter(&p, &dp_bt);
+    std::vector<num_t> w_init(x_size * d_size, (num_t)0.0);
+    rpu_cpu.setWeights(w_init.data());
+    rpu_cpu.setLearningRate(0.5);
+
+    RPUCudaPulsed<num_t> rpu_gpu(context, rpu_cpu);
+    rpu_gpu.setLearningRate(0.5);
+    context->synchronize();
+
+    std::default_random_engine generator{6262};
+    std::uniform_real_distribution<float> udist(-0.9f, 0.9f);
+
+    for (int m_batch : {1, 15, 73, 29}) {
+      std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+      for (auto &v : x) {
+        v = (num_t)udist(generator);
+      }
+      for (auto &v : d) {
+        v = (num_t)udist(generator);
+      }
+      CudaArray<num_t> dev_x(context, x), dev_d(context, d);
+      context->synchronize();
+
+      rpu_cpu.update(x.data(), d.data(), false, m_batch);
+      rpu_gpu.update(dev_x.getData(), dev_d.getData(), false, m_batch);
+      context->synchronize();
+    }
+
+    std::vector<num_t> w_cpu(x_size * d_size), w_gpu(x_size * d_size);
+    rpu_cpu.getWeights(w_cpu.data());
+    rpu_gpu.getWeights(w_gpu.data());
+    context->synchronize();
+
+    double w_sum = 0.0;
+    for (int i = 0; i < x_size * d_size; i++) {
+      w_sum += std::fabs((double)w_gpu[i]);
+      ASSERT_NEAR(w_gpu[i], w_cpu[i], 1e-4)
+          << "mismatch at " << i << " transfer_columns=" << tc.transfer_columns
+          << " is_perfect=" << tc.is_perfect;
+    }
+    ASSERT_GT(w_sum, 0.0);
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {

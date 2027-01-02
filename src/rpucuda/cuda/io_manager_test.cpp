@@ -983,6 +983,73 @@ TEST(NoiseManagerEdgeCasesTest, AbsMaxNPSumTrans2DVariableBatch) {
   }
 }
 
+// Verify Stage 4: fused kernelInputManagementAbsMaxTrans (input_trans && m_batch >= 256)
+// matches non-transposed InputOutputManager for both BoundManagement::None and Iterative.
+TEST(NoiseManagerEdgeCasesTest, FusedTransposedInputManagementAbsMax) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr c = &context_container;
+
+  std::default_random_engine generator{4242};
+  std::uniform_real_distribution<float> udist(-1.4f, 1.4f);
+
+  const int in_size = 73;
+  const int out_size = 41;
+
+  for (BoundManagementType bm : {BoundManagementType::None, BoundManagementType::Iterative}) {
+    for (int m_b : {256, 313, 1024}) {
+      IOMetaParameter<num_t> io;
+      io.noise_management = NoiseManagementType::AbsMax;
+      io.bound_management = bm;
+      io.inp_bound = 0.9;
+      io.out_bound = 10.0;
+      io.inp_res = 1.0 / 127.0;
+      io.out_res = -1.0;
+      io.inp_noise = 0.0;
+      io.out_noise = 0.0;
+      io.inp_sto_round = false;
+      io.out_sto_round = false;
+      io.inp_asymmetry = 0.03;
+
+      std::vector<num_t> x(in_size * m_b), x_trans(in_size * m_b);
+      for (int b = 0; b < m_b; b++) {
+        // Include all-zero batches and varying scales
+        const float scale = (b % 19 == 0) ? 0.0f : (0.2f + fabsf(udist(generator)));
+        for (int i = 0; i < in_size; i++) {
+          const num_t v = (num_t)(scale * udist(generator));
+          x[b * in_size + i] = v;
+          x_trans[i * m_b + b] = v;
+        }
+      }
+
+      CudaArray<num_t> dev_x(c, x), dev_x_trans(c, x_trans);
+      c->synchronize();
+
+      InputOutputManager<num_t> iom_ref(c, in_size, out_size);
+      InputOutputManager<num_t> iom_trans(c, in_size, out_size);
+
+      iom_ref.initWithInput(dev_x.getDataConst(), io, in_size, m_b, false);
+      iom_ref.applyToInput(dev_x.getDataConst());
+      std::vector<num_t> ref_out(in_size * m_b);
+      iom_ref.copyTempArrayToHost(ref_out.data());
+      iom_ref.releaseBuffer();
+
+      iom_trans.initWithInput(dev_x_trans.getDataConst(), io, in_size, m_b, true);
+      iom_trans.applyToInput(dev_x_trans.getDataConst());
+      std::vector<num_t> trans_out(in_size * m_b);
+      iom_trans.copyTempArrayToHost(trans_out.data());
+      iom_trans.releaseBuffer();
+      c->synchronize();
+
+      for (int b = 0; b < m_b; b++) {
+        for (int i = 0; i < in_size; i++) {
+          ASSERT_NEAR(trans_out[i * m_b + b], ref_out[b * in_size + i], 1e-5)
+              << "bm=" << (int)bm << " m_b=" << m_b << " b=" << b << " i=" << i;
+        }
+      }
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {

@@ -505,11 +505,11 @@ TEST_P(BitLineMakerParTestFixture, BO64Direct) {
   num_t dw_min = 0.001;
   num_t lr = 0.01;
 
-  uint64_t *x_counts_bo64 = new uint64_t[x_size * m_batch];
-  uint64_t *d_counts_bo64 = new uint64_t[d_size * m_batch];
+  uint64_t *x_counts_bo64 = new uint64_t[x_size * m_batch]();
+  uint64_t *d_counts_bo64 = new uint64_t[d_size * m_batch]();
 
-  uint64_t *x_counts_bo64_ref = new uint64_t[x_size * m_batch];
-  uint64_t *d_counts_bo64_ref = new uint64_t[d_size * m_batch];
+  uint64_t *x_counts_bo64_ref = new uint64_t[x_size * m_batch]();
+  uint64_t *d_counts_bo64_ref = new uint64_t[d_size * m_batch]();
 
   int *nx = new int[x_size * m_batch * 64];
   int *nd = new int[d_size * m_batch * 64];
@@ -900,6 +900,151 @@ TEST(BitLineMakerEdgeCasesTest, BO64NegativeZeroPulseSignConsistency) {
     std::vector<num_t> weights, weights_output, weights_batch;
     EXPECT_NO_THROW(blm.getAccCountsDebug(
         nullptr, weights, weights_output, weights_batch, up, dw_min, false, false));
+  }
+}
+
+// Verify Stage 1: tight BO64 buffer sizing/memset across growing & shrinking (m_batch, BL)
+// and zero-memset UI32 dense + one-hot reuse without stale bits.
+TEST(BitLineMakerEdgeCasesTest, TightBO64AndZeroMemsetUI32Reuse) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+
+  const int x_size = 19;
+  const int d_size = 23;
+  const num_t dw_min = 0.01;
+  const num_t lr = 1.0;
+
+  // 1. BO64 buffer reuse across varying (m_batch, BL) with both fixed and UBLM modes.
+  for (bool um_ublm : {false, true}) {
+    BitLineMaker<num_t> blm_reuse(context, x_size, d_size);
+    const std::vector<std::pair<int, int>> shapes = {
+        {64, 5}, {19, 10}, {128, 3}, {17, 1}, {96, 15}};
+    for (const auto &sh : shapes) {
+      const int m_batch = sh.first;
+      const int BL = sh.second;
+      BitLineMaker<num_t> blm_fresh(context, x_size, d_size);
+
+      PulsedUpdateMetaParameter<num_t> up;
+      up.pulse_type = PulseType::StochasticCompressed;
+      up.desired_BL = BL;
+      up.fixed_BL = true;
+      up.update_management = um_ublm;
+      up.update_bl_management = um_ublm;
+
+      std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+      for (int b = 0; b < m_batch; b++) {
+        for (int i = 0; i < x_size; i++) {
+          const int v = (i * 3 + b * 7) % 3 - 1;
+          x[b * x_size + i] = (num_t)(2.0 * v);
+        }
+        for (int i = 0; i < d_size; i++) {
+          const int v = (i * 5 + b * 11) % 3 - 1;
+          d[b * d_size + i] = (num_t)(2.0 * v);
+        }
+        // Guarantee non-zero max per batch
+        x[b * x_size] = (num_t)2.0;
+        d[b * d_size] = (num_t)-2.0;
+      }
+
+      CudaArray<num_t> dev_x(context, x);
+      CudaArray<num_t> dev_d(context, d);
+      context->synchronize();
+
+      blm_reuse.makeCounts(
+          dev_x.getDataConst(), dev_d.getDataConst(), up, dw_min, lr, m_batch, false, false, true,
+          1, false);
+      blm_fresh.makeCounts(
+          dev_x.getDataConst(), dev_d.getDataConst(), up, dw_min, lr, m_batch, false, false, true,
+          1, false);
+      context->synchronize();
+
+      std::vector<num_t> w_reuse, wo_reuse, wb_reuse;
+      std::vector<num_t> w_fresh, wo_fresh, wb_fresh;
+      blm_reuse.getAccCountsDebug(nullptr, w_reuse, wo_reuse, wb_reuse, up, dw_min, false, false);
+      blm_fresh.getAccCountsDebug(nullptr, w_fresh, wo_fresh, wb_fresh, up, dw_min, false, false);
+
+      ASSERT_EQ(w_reuse.size(), w_fresh.size());
+      int n_diff = 0;
+      for (size_t i = 0; i < w_reuse.size(); i++) {
+        if (fabsf((float)(w_reuse[i] - w_fresh[i])) > 1e-4f) {
+          n_diff++;
+        }
+      }
+      ASSERT_LE(n_diff, um_ublm ? 2 : 0)
+          << "um_ublm=" << um_ublm << " m_batch=" << m_batch << " BL=" << BL;
+    }
+  }
+
+  // 2. UI32 zero-memset reuse: saturate counts with non-zero inputs, then reuse the same BLM
+  // with all-zero inputs and sparse zero batches (both dense and one-hot).
+  for (bool out_trans : {false, true}) {
+    for (int BL : {7, 37}) {
+      BitLineMaker<num_t> blm(context, x_size, d_size);
+      const int m_batch = 17;
+      const int nK32 = BL / 32 + 1;
+
+      PulsedUpdateMetaParameter<num_t> up;
+      up.pulse_type = PulseType::StochasticCompressed;
+      up.desired_BL = BL;
+      up.fixed_BL = true;
+      up.update_management = true;
+      up.update_bl_management = true;
+
+      std::vector<num_t> x_sat(x_size * m_batch, (num_t)2.0);
+      std::vector<num_t> d_sat(d_size * m_batch, (num_t)-2.0);
+      std::vector<num_t> x_zero(x_size * m_batch, (num_t)0.0);
+      std::vector<num_t> d_zero(d_size * m_batch, (num_t)0.0);
+
+      CudaArray<num_t> dev_x_sat(context, x_sat);
+      CudaArray<num_t> dev_d_sat(context, d_sat);
+      CudaArray<num_t> dev_x_zero(context, x_zero);
+      CudaArray<num_t> dev_d_zero(context, d_zero);
+      context->synchronize();
+
+      // Call 1: saturate all words
+      blm.makeCounts(
+          dev_x_sat.getDataConst(), dev_d_sat.getDataConst(), up, dw_min, lr, m_batch, false, false,
+          out_trans, 0, false);
+      // Call 2: all-zero dense inputs must overwrite every word to 0 without pre-memset
+      blm.makeCounts(
+          dev_x_zero.getDataConst(), dev_d_zero.getDataConst(), up, dw_min, lr, m_batch, false,
+          false, out_trans, 0, false);
+      context->synchronize();
+
+      std::vector<uint32_t> xc(x_size * nK32 * m_batch, 1u);
+      std::vector<uint32_t> dc(d_size * nK32 * m_batch, 1u);
+      blm.getCountsDebug(xc.data(), dc.data());
+      for (uint32_t v : xc) {
+        ASSERT_EQ(v, 0u) << "stale dense x count, out_trans=" << out_trans << " BL=" << BL;
+      }
+      for (uint32_t v : dc) {
+        ASSERT_EQ(v, 0u) << "stale dense d count, out_trans=" << out_trans << " BL=" << BL;
+      }
+
+      // Call 3: saturate again, then test one-hot EyeInputIterator with one_hot_kernel=true
+      blm.makeCounts(
+          dev_x_sat.getDataConst(), dev_d_sat.getDataConst(), up, dw_min, lr, m_batch, false, false,
+          out_trans, 0, false);
+      EyeInputIterator<num_t> eye_x(x_size, 0);
+      blm.makeCounts(
+          eye_x, dev_d_zero.getDataConst(), up, dw_min, lr, m_batch, false, false, out_trans, 0,
+          false, true, 0, 0);
+      context->synchronize();
+
+      blm.getCountsDebug(xc.data(), dc.data());
+      for (uint32_t v : dc) {
+        ASSERT_EQ(v, 0u) << "stale one-hot d count, out_trans=" << out_trans << " BL=" << BL;
+      }
+      // For one-hot X with one_hot_kernel=true, the hot slot (b % x_size) must be written to 0
+      // when K == 0.
+      for (int b = 0; b < m_batch; b++) {
+        const int hot = b % x_size;
+        for (int k = 0; k < nK32; k++) {
+          ASSERT_EQ(xc[hot + x_size * (k + nK32 * b)], 0u)
+              << "stale one-hot x hot slot, out_trans=" << out_trans << " BL=" << BL << " b=" << b;
+        }
+      }
+    }
   }
 }
 

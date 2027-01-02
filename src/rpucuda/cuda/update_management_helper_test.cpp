@@ -373,6 +373,178 @@ TYPED_TEST(UMHTestFixture, PrecomputedSprobAllModes) {
   }
 }
 
+// Verify Stage 2 (fused single-block WO signals, including K == 0 edge case),
+// Stage 3 (fused kernelUMOneHotScaleAndK), and Stage 4 (fused kernelUMGetAbsMaxTrans).
+TYPED_TEST(UMHTestFixture, FusedWOSignalsAndOneHotAndTransAbsMax) {
+  using T = TypeParam;
+  CudaContext context_container{-1, false};
+  CudaContextPtr c = &context_container;
+
+  const int x_size = 33;
+  const int d_size = 27;
+  const int BL = 19;
+  const T dw_min = 0.002;
+  const T lr = 0.02;
+
+  std::default_random_engine generator{2026};
+  std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+
+  // 1. Fused single-block WO signals (including K_values[0] == 0 edge case).
+  {
+    UpdateManagementHelper<T> umh(c, x_size, d_size);
+    for (int m_batch : {1, 37, 300}) {
+      for (int wo_every : {1, 3, 17}) {
+        for (int wo_batch_start : {0, 2, 16}) {
+          std::vector<T> x(x_size * m_batch), d(d_size * m_batch);
+          for (int b = 0; b < m_batch; b++) {
+            // Make b == 0 and every 5th batch all-zero so K == 0 / Kc_next == 0 is exercised
+            const float s = (b == 0 || b % 5 == 0) ? 0.0f : (0.5f + fabsf(udist(generator)));
+            for (int i = 0; i < x_size; i++) {
+              x[b * x_size + i] = (T)(s * udist(generator));
+            }
+            for (int i = 0; i < d_size; i++) {
+              d[b * d_size + i] = (T)(2.0f * s * udist(generator));
+            }
+          }
+          CudaArray<T> cu_x(c, x), cu_d(c, d);
+          c->synchronize();
+
+          umh.computeKandScaleValues(
+              cu_x.getDataConst(), cu_d.getDataConst(), dw_min, lr, true, true, m_batch, false,
+              false, BL, (T)1.0, (T)1.0, (T)-1.0, (T)-1.0, nullptr, wo_batch_start, wo_every, true);
+          c->synchronize();
+
+          const int signals_size = umh.getBo64Batch(m_batch, BL);
+          const uint32_t *dev_wo =
+              umh.getPrecomputedWOSignalsData(m_batch, wo_batch_start, wo_every, signals_size);
+          ASSERT_NE(dev_wo, nullptr);
+
+          CudaArray<uint32_t> tmp_wo(c, signals_size);
+          tmp_wo.assignFromDevice(dev_wo);
+          std::vector<uint32_t> got_wo = tmp_wo.cpu();
+
+          CudaArray<kagg_t> tmp_kc(c, m_batch + 1);
+          tmp_kc.assignFromDevice(umh.getKcValueData());
+          std::vector<kagg_t> kc = tmp_kc.cpu();
+
+          std::vector<uint32_t> ref_wo(signals_size, 0u);
+          for (int b = 0; b < m_batch; b++) {
+            const kagg_t kc_next = kc[b + 1];
+            if (kc_next > 0 && ((b + wo_batch_start + 1) % wo_every) == 0) {
+              const kagg_t kc_end = kc_next - 1;
+              ref_wo[kc_end >> 5] |= (uint32_t)1u << (kc_end & 0x1f);
+            }
+          }
+          ASSERT_EQ(got_wo, ref_wo)
+              << "m_batch=" << m_batch << " every=" << wo_every << " start=" << wo_batch_start;
+        }
+      }
+    }
+  }
+
+  // 2. Fused one-hot Scale+K kernel (need_kc_and_sum = false) vs non-fused (need_kc_and_sum = true)
+  {
+    UpdateManagementHelper<T> umh_fast(c, x_size, d_size);
+    UpdateManagementHelper<T> umh_ref(c, x_size, d_size);
+    for (int m_batch : {1, 37, 300}) {
+      std::vector<T> x(x_size * m_batch), d(d_size * m_batch);
+      for (int b = 0; b < m_batch; b++) {
+        const float s = (b % 7 == 0) ? 0.0f : (0.5f + fabsf(udist(generator)));
+        for (int i = 0; i < x_size; i++) {
+          x[b * x_size + i] = (T)(s * udist(generator));
+        }
+        for (int i = 0; i < d_size; i++) {
+          d[b * d_size + i] = (T)(3.0f * s * udist(generator));
+        }
+      }
+      CudaArray<T> cu_x(c, x), cu_d(c, d);
+      c->synchronize();
+
+      for (bool x_is_eye : {true, false}) {
+        if (x_is_eye) {
+          EyeInputIterator<T> eye(x_size, 0);
+          umh_fast.computeKandScaleValues(
+              eye, cu_d.getDataConst(), dw_min, lr, true, true, m_batch, false, false, BL, (T)1.0,
+              (T)1.0, (T)-1.0, (T)-1.0, nullptr, 0, 0, false);
+          umh_ref.computeKandScaleValues(
+              eye, cu_d.getDataConst(), dw_min, lr, true, true, m_batch, false, false, BL, (T)1.0,
+              (T)1.0, (T)-1.0, (T)-1.0, nullptr, 0, 0, true);
+        } else {
+          EyeInputIterator<T> eye(d_size, 0);
+          umh_fast.computeKandScaleValues(
+              cu_x.getDataConst(), eye, dw_min, lr, true, true, m_batch, false, false, BL, (T)1.0,
+              (T)1.0, (T)-1.0, (T)-1.0, nullptr, 0, 0, false);
+          umh_ref.computeKandScaleValues(
+              cu_x.getDataConst(), eye, dw_min, lr, true, true, m_batch, false, false, BL, (T)1.0,
+              (T)1.0, (T)-1.0, (T)-1.0, nullptr, 0, 0, true);
+        }
+        c->synchronize();
+
+        std::vector<T> xs_f(m_batch), ds_f(m_batch), xs_r(m_batch), ds_r(m_batch);
+        std::vector<int> k_f(m_batch), k_r(m_batch);
+        umh_fast.getXSprobValues(xs_f.data());
+        umh_fast.getDSprobValues(ds_f.data());
+        umh_fast.getKValues(k_f.data());
+        umh_ref.getXSprobValues(xs_r.data());
+        umh_ref.getDSprobValues(ds_r.data());
+        umh_ref.getKValues(k_r.data());
+        c->synchronize();
+
+        for (int b = 0; b < m_batch; b++) {
+          ASSERT_EQ(k_f[b], k_r[b]) << "x_is_eye=" << x_is_eye << " m_batch=" << m_batch << " b=" << b;
+          ASSERT_NEAR(xs_f[b], xs_r[b], 1e-5 * MAX((float)xs_r[b], 1.0f));
+          ASSERT_NEAR(ds_f[b], ds_r[b], 1e-5 * MAX((float)ds_r[b], 1.0f));
+        }
+      }
+    }
+  }
+
+  // 3. Fused transposed AbsMax (x_trans && d_trans && m_batch >= 256) vs non-transposed
+  {
+    UpdateManagementHelper<T> umh_trans(c, x_size, d_size);
+    UpdateManagementHelper<T> umh_ref(c, x_size, d_size);
+    for (int m_batch : {256, 313, 1024}) {
+      std::vector<T> x(x_size * m_batch), x_t(x_size * m_batch);
+      std::vector<T> d(d_size * m_batch), d_t(d_size * m_batch);
+      for (int b = 0; b < m_batch; b++) {
+        const float s = (b % 11 == 0) ? 0.0f : (0.3f + fabsf(udist(generator)));
+        for (int i = 0; i < x_size; i++) {
+          const T v = (T)(s * udist(generator));
+          x[b * x_size + i] = v;
+          x_t[i * m_batch + b] = v;
+        }
+        for (int i = 0; i < d_size; i++) {
+          const T v = (T)(2.5f * s * udist(generator));
+          d[b * d_size + i] = v;
+          d_t[i * m_batch + b] = v;
+        }
+      }
+      CudaArray<T> cu_x(c, x), cu_xt(c, x_t), cu_d(c, d), cu_dt(c, d_t);
+      c->synchronize();
+
+      umh_trans.computeKandScaleValues(
+          cu_xt.getDataConst(), cu_dt.getDataConst(), dw_min, lr, true, true, m_batch, true, true,
+          BL, (T)1.0, (T)1.0);
+      umh_ref.computeKandScaleValues(
+          cu_x.getDataConst(), cu_d.getDataConst(), dw_min, lr, true, true, m_batch, false, false,
+          BL, (T)1.0, (T)1.0);
+      c->synchronize();
+
+      std::vector<T> xm_t(m_batch), dm_t(m_batch), xm_r(m_batch), dm_r(m_batch);
+      umh_trans.getXMaxValues(xm_t.data());
+      umh_trans.getDMaxValues(dm_t.data());
+      umh_ref.getXMaxValues(xm_r.data());
+      umh_ref.getDMaxValues(dm_r.data());
+      c->synchronize();
+
+      for (int b = 0; b < m_batch; b++) {
+        ASSERT_FLOAT_EQ(xm_t[b], xm_r[b]) << "m_batch=" << m_batch << " b=" << b;
+        ASSERT_FLOAT_EQ(dm_t[b], dm_r[b]) << "m_batch=" << m_batch << " b=" << b;
+      }
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {

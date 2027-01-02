@@ -502,6 +502,95 @@ __global__ void kernelInputManagementAbsMax(
   }
 }
 
+/* Transposed version of kernelInputManagementAbsMax (m_batch is the contiguous inner dimension).
+   Each thread processes one or more columns (strided over m_batch) so both reads and writes are
+   coalesced, eliminating separate Maximize + Memset + Memcpy + InputBoundManagement calls on
+   Conv2D forward/backward passes. */
+template <typename T, typename InputIteratorT, bool bound_management>
+__global__ void kernelInputManagementAbsMaxTrans(
+    T *output,
+    InputIteratorT input,
+    const int size_in,
+    const int m_batch_in,
+    T *nm_scale_values,   // will be set
+    T *scale_values,      // will be set [only bound management]
+    int *exceeded_values, // will be set to zero [only bound management]
+    int *any_exceeded,    // will be set to zero [only bound management]
+    const T nm_thres,
+    const T bound_lower,
+    const T bound_upper,
+    const T resolution,
+    const bool sto_round,
+    const T inp_noise_std,
+    const T asymmetry,
+    curandState *random_states) {
+
+  const int size = size_in;
+  const int m_batch = m_batch_in;
+  const int total_size = size * m_batch;
+
+  const T std = inp_noise_std;
+  const T res = resolution;
+  const bool sr = sto_round && (res > (T)0.0);
+  const bool stoch_if = sr || std > (T)0.0;
+  const T bu = bound_upper;
+  const T bl = bound_lower;
+
+  const int tid = blockDim.x * blockIdx.x + threadIdx.x;
+  const int total_threads = blockDim.x * gridDim.x;
+
+  T stoch_value;
+  curandState local_state;
+  if (stoch_if && tid < m_batch) {
+    local_state = random_states[tid];
+  }
+
+  if (bound_management && tid == 0) {
+    *any_exceeded = 0;
+  }
+
+  for (int midx = tid; midx < m_batch; midx += total_threads) {
+    T local_scale = (T)0.0;
+    for (int idx = midx; idx < total_size; idx += m_batch) {
+      T v = input[idx];
+      v = (v >= (T)0.0) ? v : -v;
+      if (v > local_scale) {
+        local_scale = v;
+      }
+    }
+
+    if (nm_thres > (T)0.0 && local_scale > nm_thres) {
+      local_scale = nm_thres;
+    }
+
+    nm_scale_values[midx] = local_scale;
+    if (bound_management) {
+      scale_values[midx] = local_scale;
+      exceeded_values[midx] = 0;
+    }
+
+    for (int idx = midx; idx < total_size; idx += m_batch) {
+      T value = input[idx];
+
+      APPLY_INPUT_NOISE_MANAGMENT(local_scale);
+
+      DISCRETIZE_VALUE_STOCH;
+
+      ADD_NOISE;
+
+      BOUND_CHECK;
+
+      APPLY_ASYMMETRY;
+
+      output[idx] = value;
+    }
+  }
+
+  if (stoch_if && tid < m_batch) {
+    random_states[tid] = local_state;
+  }
+}
+
 /*********************************************************************************/
 /*Output management: single batch */
 template <typename T, typename OutputIteratorT, bool noise_management>
@@ -856,7 +945,8 @@ void InputOutputManager<T>::initWithInput(
   if (is_absmax && io.isPerfect()) {
     // scales are not used
   } else if (
-      is_absmax && std::is_same<T, float>::value && (!input_trans || m_batch == 1) &&
+      is_absmax && std::is_same<T, float>::value &&
+      (!input_trans || m_batch == 1 || m_batch >= 256) &&
       !EyeIterHelper<T, InputIteratorT>::isFastEye(dev_input, in_size, input_trans)) {
     // will be computed together with the input in applyToInput
     temp_absmax_scale_values_ = this->noise_manager_->initializeAbsMax(m_batch);
@@ -886,6 +976,31 @@ void InputOutputManager<T>::applyToInputWithAbsMax(InputIteratorT dev_input) {
 
   const int m_batch = temp_m_batch_;
   const bool bm = io_->bound_management != BoundManagementType::None;
+
+  if (temp_trans_ && m_batch > 1) {
+    const int nthreads_trans = 256;
+    const int max_blocks = context_->getSMCount() * (context_->maxThreadsPerBlock() / nthreads_trans);
+    const int nblocks = MIN((m_batch + nthreads_trans - 1) / nthreads_trans, max_blocks);
+    curandState *random_states = (io_->inp_sto_round || io_->inp_noise > (T)0.0)
+                                     ? context_->getRandomStates(MIN(nblocks * nthreads_trans, m_batch))
+                                     : nullptr;
+#define ARGS_TRANS                                                                                 \
+  (temp_input_applied_, dev_input, temp_in_size_, m_batch, temp_absmax_scale_values_,              \
+   bm ? dev_scale_values_->getData() : nullptr, bm ? dev_bound_exceeded_->getData() : nullptr,     \
+   bm ? dev_any_exceeded_->getData() : nullptr, io_->nm_thres, -io_->inp_bound, io_->inp_bound,    \
+   io_->inp_res, io_->inp_sto_round, io_->inp_noise, io_->inp_asymmetry, random_states)
+
+    if (bm) {
+      kernelInputManagementAbsMaxTrans<T, InputIteratorT, true>
+          <<<nblocks, nthreads_trans, 0, context_->getStream()>>> ARGS_TRANS;
+    } else {
+      kernelInputManagementAbsMaxTrans<T, InputIteratorT, false>
+          <<<nblocks, nthreads_trans, 0, context_->getStream()>>> ARGS_TRANS;
+    }
+#undef ARGS_TRANS
+    temp_absmax_scale_values_ = nullptr; // computed
+    return;
+  }
 
   const int n_lanes = getAbsMaxLanes(temp_in_size_, nthreads_);
   const int n_groups = nthreads_ / n_lanes;

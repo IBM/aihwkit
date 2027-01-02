@@ -549,7 +549,7 @@ public:
   explicit CudaHostValues(CudaContextPtr c, int n) : size_(n), context_(c) {
     context_->enforceDeviceId();
     CUDA_CALL(cudaMallocHost((void **)&values_, n * sizeof(T)));
-    CUDA_CALL(cudaEventCreate(&event_));
+    CUDA_CALL(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming));
   };
   ~CudaHostValues() {
     cudaEventSynchronize(event_);

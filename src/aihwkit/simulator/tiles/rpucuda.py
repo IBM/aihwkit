@@ -493,7 +493,13 @@ class RPUCudaSimulatorTileWrapper(SimulatorTileWrapper):
             not be performed.
         """
 
-        if self.rpu_config.device.requires_diffusion():
+        if getattr(self, "_post_update_rpu_config", None) is not self.rpu_config:
+            device_cfg = self.rpu_config.device
+            self._requires_diffusion = device_cfg.requires_diffusion()
+            self._requires_decay = device_cfg.requires_decay()
+            self._post_update_rpu_config = self.rpu_config
+
+        if self._requires_diffusion:
             self.tile.diffuse_weights()
-        if self.rpu_config.device.requires_decay():
+        if self._requires_decay:
             self.tile.decay_weights()
