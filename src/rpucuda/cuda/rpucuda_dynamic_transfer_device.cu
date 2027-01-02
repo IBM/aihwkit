@@ -167,9 +167,16 @@ void DynamicTransferRPUDeviceCuda<T>::populateFrom(const AbstractRPUDevice<T> &r
   par.checkSupported();
 
   int size = this->x_size_ * this->d_size_;
-  dev_running_mean_ =
-      RPU::make_unique<CudaArray<T>>(this->context_, size, rpu_device.getRunningMean());
-  dev_past_mean_ = RPU::make_unique<CudaArray<T>>(this->context_, size, rpu_device.getPastMean());
+  dev_running_mean_ = RPU::make_unique<CudaArray<T>>(this->context_, size);
+  dev_past_mean_ = RPU::make_unique<CudaArray<T>>(this->context_, size);
+  if (par.transfer_columns) {
+    // d_major (out-size major), matching BufferedTransferRPUDeviceCuda and getHiddenWeights
+    dev_running_mean_->assignTranspose(rpu_device.getRunningMean(), this->d_size_, this->x_size_);
+    dev_past_mean_->assignTranspose(rpu_device.getPastMean(), this->d_size_, this->x_size_);
+  } else {
+    dev_running_mean_->assign(rpu_device.getRunningMean());
+    dev_past_mean_->assign(rpu_device.getPastMean());
+  }
 
   feedback_data_ = rpu_device.getFeedbackData();
   feedback_data_idx_ = rpu_device.getFeedbackIdx();
@@ -206,8 +213,13 @@ void DynamicTransferRPUDeviceCuda<T>::setDeviceParameterFrom(
   ChoppedTransferRPUDeviceCuda<T>::setDeviceParameterFrom(rpu_device_in, dev_weights);
 
   // feedback, choppers and transfer counters are kept
-  dev_running_mean_->assign(rpu_device.getRunningMean());
-  dev_past_mean_->assign(rpu_device.getPastMean());
+  if (getPar().transfer_columns) {
+    dev_running_mean_->assignTranspose(rpu_device.getRunningMean(), this->d_size_, this->x_size_);
+    dev_past_mean_->assignTranspose(rpu_device.getPastMean(), this->d_size_, this->x_size_);
+  } else {
+    dev_running_mean_->assign(rpu_device.getRunningMean());
+    dev_past_mean_->assign(rpu_device.getPastMean());
+  }
   this->context_->synchronize();
 }
 
