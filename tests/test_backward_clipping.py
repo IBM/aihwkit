@@ -11,11 +11,16 @@
 from typing import Any
 
 from pytest import fixture, mark, skip
-from torch import Tensor, allclose, equal, manual_seed, nn, rand, randn, where, zeros_like
+from torch import Tensor, allclose, clamp, equal, manual_seed, nn, rand, randn, where, zeros_like
 
 from aihwkit.nn import AnalogConv2d, AnalogLinear
 from aihwkit.optim import AnalogSGD
-from aihwkit.simulator.configs import ConstantStepDevice, SingleRPUConfig
+from aihwkit.simulator.configs import (
+    ConstantStepDevice,
+    InferenceRPUConfig,
+    SingleRPUConfig,
+    TorchInferenceRPUConfig,
+)
 from aihwkit.simulator.parameters.enums import BoundManagementType, NoiseManagementType
 from aihwkit.simulator.rpu_base import cuda
 
@@ -120,3 +125,207 @@ def test_update_does_not_change_inputs(device: str, n_forward: int) -> None:
     expected = -0.01 * sum(x_input.sum(dim=0) for x_input in copies).cpu()
     change = (layer.get_weights()[0] - weight).cpu()
     assert allclose(change, expected.expand(3, 4), atol=0.03)
+
+
+@mark.parametrize("mode", ["is_perfect", "abs_max_nm"])
+def test_no_spurious_out_bound_clipping(device: str, mode: str) -> None:
+    """is_perfect and noise-managed forwards must not clip gradients at raw out_bound."""
+    manual_seed(7)
+    rpu_config = create_rpu_config(0.0, False)
+    rpu_config.forward.out_bound = 0.5
+    if mode == "is_perfect":
+        rpu_config.forward.is_perfect = True
+    else:
+        rpu_config.forward.noise_management = NoiseManagementType.ABS_MAX
+        rpu_config.forward.bound_management = BoundManagementType.NONE
+        rpu_config.forward.out_bound = 12.0  # normalized |z| << 12, but raw |y| >> 12
+
+    layer = AnalogLinear(6, 5, bias=False, rpu_config=rpu_config).to(device)
+    weight = 0.5 * (2 * rand(5, 6) - 1)
+    layer.set_weights(weight)
+
+    # Large inputs ensure |y| >> out_bound even though no output saturation occurs
+    x_input = (30.0 * randn(16, 6, device=device)).requires_grad_(True)
+    d_input = randn(16, 5, device=device)
+    out = layer(x_input)
+    assert out.detach().abs().max().item() > rpu_config.forward.out_bound
+    out.backward(d_input)
+
+    expected = d_input @ layer.get_weights()[0].to(device)
+    assert allclose(x_input.grad, expected, atol=1e-4)
+
+
+def test_inference_tile_input_and_output_bound_grads(device: str) -> None:
+    """InferenceTile x.grad and weight.grad match autograd for inp_bound and out_bound."""
+    manual_seed(42)
+    rpu_config = InferenceRPUConfig()
+    rpu_config.forward.is_perfect = False
+    rpu_config.forward.inp_res = -1
+    rpu_config.forward.out_res = -1
+    rpu_config.forward.out_noise = 0.0
+    rpu_config.forward.inp_bound = 0.8
+    rpu_config.forward.out_bound = 0.6
+    rpu_config.forward.noise_management = NoiseManagementType.NONE
+    rpu_config.forward.bound_management = BoundManagementType.NONE
+    rpu_config.backward.is_perfect = True
+
+    layer = AnalogLinear(6, 5, bias=False, rpu_config=rpu_config).to(device)
+    weight = (0.6 * (2 * rand(5, 6) - 1)).to(device)
+    layer.set_weights(weight)
+
+    x_input = (1.5 * randn(24, 6, device=device)).requires_grad_(True)
+    d_input = randn(24, 5, device=device)
+    layer(x_input).backward(d_input)
+
+    x_ref = x_input.detach().clone().requires_grad_(True)
+    w_ref = layer.get_weights()[0].to(device).detach().clone().requires_grad_(True)
+    x_clamped = where(
+        x_ref.abs() <= 0.8, x_ref, clamp(x_ref, -0.8, 0.8).detach()
+    )
+    y_raw = x_clamped @ w_ref.t()
+    y_clamped = where(
+        y_raw.abs() < 0.999 * 0.6, y_raw, clamp(y_raw, -0.6, 0.6).detach()
+    )
+    y_clamped.backward(d_input)
+
+    assert allclose(x_input.grad, x_ref.grad, atol=1e-5)
+    sw_grad = layer.analog_module.shared_weights.grad
+    w_grad = sw_grad.t() if device == "cuda" else sw_grad
+    assert allclose(w_grad, w_ref.grad, atol=1e-5)
+
+
+def test_input_range_weight_and_input_grads_and_manage_output_clipping(device: str) -> None:
+    """input_range scales weight.grad properly, zeroes clipped x.grad, and uses output numel."""
+    manual_seed(99)
+    rpu_config = InferenceRPUConfig()
+    rpu_config.forward.is_perfect = False
+    rpu_config.forward.inp_res = -1
+    rpu_config.forward.out_res = -1
+    rpu_config.forward.out_noise = 0.0
+    rpu_config.forward.inp_bound = 1.0
+    rpu_config.forward.out_bound = 0.4
+    rpu_config.forward.noise_management = NoiseManagementType.NONE
+    rpu_config.forward.bound_management = BoundManagementType.NONE
+    rpu_config.backward.is_perfect = True
+    rpu_config.pre_post.input_range.enable = True
+    rpu_config.pre_post.input_range.init_from_data = 0
+    rpu_config.pre_post.input_range.init_value = 2.5
+    rpu_config.pre_post.input_range.decay = 0.0
+    rpu_config.pre_post.input_range.gradient_relative = False
+    rpu_config.pre_post.input_range.manage_output_clipping = True
+    rpu_config.pre_post.input_range.output_min_percentage = 0.99
+
+    # Rectangular layer (in_size=4 != out_size=12) exercises zero_grad_msk.numel()
+    # vs d_output.numel()
+    layer = AnalogLinear(4, 12, bias=False, rpu_config=rpu_config).to(device)
+    weight = (0.7 * (2 * rand(12, 4) - 1)).to(device)
+    layer.set_weights(weight)
+
+    x_input = (3.5 * randn(16, 4, device=device)).requires_grad_(True)
+    d_input = randn(16, 12, device=device)
+    layer(x_input).backward(d_input)
+
+    r = 2.5
+    w_ref = layer.get_weights()[0].to(device).detach().clone().requires_grad_(True)
+    x_ref = x_input.detach().clone().requires_grad_(True)
+    x_clamped = clamp(x_ref, -r, r)
+    y_tile = (x_clamped / r) @ w_ref.t()
+    out_clipped = y_tile.abs() >= 0.999 * 0.4
+    assert out_clipped.any() and not out_clipped.all()
+    d_masked = where(out_clipped, zeros_like(d_input), d_input)
+    (y_tile * r).backward(d_masked)
+
+    assert allclose(x_input.grad, x_ref.grad, atol=1e-5)
+    sw_grad = layer.analog_module.shared_weights.grad
+    w_grad = sw_grad.t() if device == "cuda" else sw_grad
+    assert allclose(w_grad, w_ref.grad, atol=1e-5)
+
+    # Verify input_range.grad uses zero_grad_msk.numel() (16*12), not d_output.numel() (16*4)
+    d_out_unmasked = d_masked @ w_ref.detach()
+    expected_ir_grad = (
+        clamp((x_input.detach() >= r) * d_out_unmasked, min=None, max=0.0).sum()
+        - clamp((x_input.detach() <= -r) * d_out_unmasked, min=0.0, max=None).sum()
+    )
+    out_pct = 1.0 - out_clipped.count_nonzero().item() / out_clipped.numel()
+    assert out_pct < 0.99
+    expected_ir_grad -= (1.0 - out_pct) * r
+    assert allclose(
+        layer.analog_module.input_range.grad.squeeze(), expected_ir_grad, atol=1e-4
+    )
+
+
+@mark.parametrize("use_input_range", [False, True])
+@mark.parametrize("inp_res", [-1, 2**8 - 2])
+def test_matches_torch_inference_tile_bounds(
+    device: str, use_input_range: bool, inp_res: int
+) -> None:
+    """InferenceTile (perfect backward) matches TorchInferenceTile STE bounds gradients.
+
+    TorchInferenceTile uses PyTorch autograd with straight-through quantization and exact
+    input/output bound clamping. When RPUCuda InferenceTile uses perfect backward, forward
+    outputs, x.grad, weight.grad, and input_range.grad should match TorchInferenceTile.
+    """
+    manual_seed(1234)
+
+    def configure(rpu_config: Any) -> Any:
+        rpu_config.forward.is_perfect = False
+        rpu_config.forward.out_noise = 0.0
+        rpu_config.forward.inp_res = inp_res
+        rpu_config.forward.out_res = -1
+        rpu_config.forward.inp_sto_round = False
+        rpu_config.forward.out_sto_round = False
+        rpu_config.forward.inp_bound = 1.0 if use_input_range else 0.8
+        # Avoid mixing autograd d(clamp*r)/dr on TorchInferenceTile when input_range is on
+        rpu_config.forward.out_bound = 1e6 if use_input_range else 0.6
+        rpu_config.forward.noise_management = NoiseManagementType.NONE
+        rpu_config.forward.bound_management = BoundManagementType.NONE
+        rpu_config.backward.is_perfect = True
+        if use_input_range:
+            rpu_config.pre_post.input_range.enable = True
+            rpu_config.pre_post.input_range.init_from_data = 0
+            rpu_config.pre_post.input_range.init_value = 2.5
+            rpu_config.pre_post.input_range.decay = 0.0
+            rpu_config.pre_post.input_range.manage_output_clipping = False
+        return rpu_config
+
+    layer_rpu = AnalogLinear(8, 6, bias=False, rpu_config=configure(InferenceRPUConfig())).to(
+        device
+    )
+    layer_torch = AnalogLinear(
+        8, 6, bias=False, rpu_config=configure(TorchInferenceRPUConfig())
+    ).to(device)
+
+    weight = 0.6 * (2 * rand(6, 8) - 1)
+    layer_rpu.set_weights(weight)
+    layer_torch.set_weights(weight)
+
+    scale = 3.5 if use_input_range else 1.5
+    x_base = scale * randn(24, 8, device=device)
+    d_input = randn(24, 6, device=device)
+
+    x_rpu = x_base.clone().requires_grad_(True)
+    x_torch = x_base.clone().requires_grad_(True)
+
+    out_rpu = layer_rpu(x_rpu)
+    out_torch = layer_torch(x_torch)
+    assert allclose(out_rpu.detach(), out_torch.detach(), atol=1e-5)
+
+    out_rpu.backward(d_input)
+    out_torch.backward(d_input)
+
+    assert allclose(x_rpu.grad, x_torch.grad, atol=1e-4)
+
+    sw_grad = layer_rpu.analog_module.shared_weights.grad
+    w_grad_rpu = sw_grad.t() if device == "cuda" else sw_grad
+    w_grad_torch = layer_torch.analog_module.tile.weight.grad
+    # Quantized inputs (inp_res > 0) differ slightly between Torch STE (uses quantized x in dL/dW)
+    # and RPUCuda pre_update (uses unquantized clamped x in dL/dW).
+    w_atol = 1e-1 if inp_res > 0 else 1e-4
+    assert allclose(w_grad_rpu, w_grad_torch, atol=w_atol)
+
+    if use_input_range:
+        assert allclose(
+            layer_rpu.analog_module.input_range.grad,
+            layer_torch.analog_module.input_range.grad,
+            atol=1e-4,
+        )

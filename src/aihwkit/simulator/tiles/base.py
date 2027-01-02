@@ -600,6 +600,12 @@ class SimulatorTileWrapper:
         """
         return None
 
+    def get_forward_inp_bound(self) -> Optional[float]:
+        """Helper for getting the input bound to correct the
+        gradients using the AnalogFunction.
+        """
+        return None
+
     def set_verbosity_level(self, verbose: int) -> None:
         """Set the verbosity level.
 

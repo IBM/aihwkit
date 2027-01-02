@@ -16,6 +16,7 @@ from torch.autograd import no_grad
 
 from aihwkit.exceptions import CudaError
 from aihwkit.simulator.parameters.base import RPUConfigGeneric
+from aihwkit.simulator.parameters.enums import BoundManagementType, NoiseManagementType
 from aihwkit.simulator.rpu_base import cuda, tiles
 from aihwkit.simulator.tiles.base import SimulatorTileWrapper
 from aihwkit.exceptions import ArgumentError
@@ -120,8 +121,30 @@ class RPUCudaSimulatorTileWrapper(SimulatorTileWrapper):
         """Helper for getting the output bound to correct the
         gradients using the AnalogFunction.
         """
-        if hasattr(self.rpu_config, "forward") and self.rpu_config.forward.out_bound > 0:
-            return self.rpu_config.forward.out_scale * self.rpu_config.forward.out_bound * 0.999
+        if hasattr(self.rpu_config, "forward"):
+            fwd = self.rpu_config.forward
+            if (
+                not fwd.is_perfect
+                and fwd.out_bound > 0
+                and fwd.noise_management == NoiseManagementType.NONE
+                and fwd.bound_management == BoundManagementType.NONE
+            ):
+                return fwd.out_scale * fwd.out_bound * 0.999
+        return None
+
+    def get_forward_inp_bound(self) -> Optional[float]:
+        """Helper for getting the input bound to correct the
+        gradients using the AnalogFunction.
+        """
+        if hasattr(self.rpu_config, "forward"):
+            fwd = self.rpu_config.forward
+            if (
+                not fwd.is_perfect
+                and fwd.inp_bound > 0
+                and fwd.noise_management == NoiseManagementType.NONE
+                and fwd.bound_management == BoundManagementType.NONE
+            ):
+                return fwd.inp_bound
         return None
 
     @no_grad()

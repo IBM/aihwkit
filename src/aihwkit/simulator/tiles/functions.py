@@ -84,6 +84,12 @@ class AnalogFunction(Function):
         if not grad_output.is_contiguous():
             grad_output = grad_output.contiguous()
 
+        # Apply forward output-bound gradient mask once so both grad_input and weight update
+        # zero out saturated output channels.
+        if hasattr(analog_tile, "apply_out_bound_mask"):
+            grad_output = analog_tile.apply_out_bound_mask(grad_output, ctx)
+            ctx._out_bound_masked = True
+
         # Call the backward function in the tile instance.
         if use_indexed:
             grad_input = analog_tile.backward_indexed(grad_output, ctx)
@@ -93,6 +99,15 @@ class AnalogFunction(Function):
         if analog_ctx.use_torch_update:
             if runtime.offload_input:
                 input_ = input_.to(analog_tile.device)
+
+            inp_bound = analog_tile.get_forward_inp_bound()
+            if inp_bound is not None:
+                input_range = getattr(analog_tile, "input_range", None)
+                if input_range is None:
+                    input_ = input_.clamp(-inp_bound, inp_bound)
+                elif inp_bound < 1.0:
+                    eff_bound = abs(input_range.item()) * inp_bound
+                    input_ = input_.clamp(-eff_bound, eff_bound)
 
             # Grad computed directly (for inference training)
             shared_weights_grad = empty_like(ctx.shared_weights)

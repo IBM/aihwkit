@@ -84,8 +84,9 @@ def test_divided_layer_copies_inputs_once(device: str) -> None:
         # the same memory for all tiles with this input, and for the update
         assert x_tile.data_ptr() == tensors[3 * i_in]["forward"][0].data_ptr()
         assert x_tile.data_ptr() == tile_tensors["update"][0].data_ptr()
-        # the same memory for all tiles with this output chunk in update (no per-tile grad copies)
-        assert d_tile.data_ptr() == tensors[i_out]["update"][1].data_ptr()
+        # the same memory for all tiles with this output chunk, and shared with update
+        assert d_bwd.data_ptr() == tensors[i_out]["backward"][0].data_ptr()
+        assert d_tile.data_ptr() == d_bwd.data_ptr()
     assert not allclose(layer.get_weights()[0], weight)
 
 
@@ -94,7 +95,6 @@ def test_divided_layer_single_output_chunk_no_grad_copy(device: str) -> None:
     manual_seed(2)
     rpu_config = SingleRPUConfig(device=ConstantStepDevice())
     rpu_config.forward.is_perfect = True
-    rpu_config.forward.out_bound = -1.0  # disable pre_backward output-bound mask allocation
     rpu_config.mapping.max_input_size = 6
     rpu_config.mapping.max_output_size = 10
     layer = AnalogLinear(12, 8, bias=True, rpu_config=rpu_config).to(device)
