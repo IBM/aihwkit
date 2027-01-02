@@ -1035,13 +1035,16 @@ TEST(BitLineMakerEdgeCasesTest, TightBO64AndZeroMemsetUI32Reuse) {
       for (uint32_t v : dc) {
         ASSERT_EQ(v, 0u) << "stale one-hot d count, out_trans=" << out_trans << " BL=" << BL;
       }
-      // For one-hot X with one_hot_kernel=true, the hot slot (b % x_size) must be written to 0
-      // when K == 0.
+      // For one-hot X with d == 0, UBLM sets dummy K = 1 with x_sprob = sqrt(lr / dw_min) >= 1,
+      // so the hot slot writes exactly 1 positive pulse (0b10 = 2u) in word k == 0 and 0u in
+      // higher words (overwriting the saturated Call-1 bits without a pre-memset).
       for (int b = 0; b < m_batch; b++) {
         const int hot = b % x_size;
         for (int k = 0; k < nK32; k++) {
-          ASSERT_EQ(xc[hot + x_size * (k + nK32 * b)], 0u)
-              << "stale one-hot x hot slot, out_trans=" << out_trans << " BL=" << BL << " b=" << b;
+          const uint32_t expected = (k == 0) ? 2u : 0u;
+          ASSERT_EQ(xc[hot + x_size * (k + nK32 * b)], expected)
+              << "stale one-hot x hot slot, out_trans=" << out_trans << " BL=" << BL << " b=" << b
+              << " k=" << k;
         }
       }
     }
