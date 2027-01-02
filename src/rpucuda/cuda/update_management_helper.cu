@@ -931,45 +931,54 @@ void UpdateManagementHelper<T>::translateTransToBatchOrder64(
 }
 
 template <typename T>
-void UpdateManagementHelper<T>::preparePrecomputedOneHotUM(
+bool UpdateManagementHelper<T>::tryPreparePrecomputedOneHotUM(
+    const PulsedUpdateMetaParameter<T> &up,
     int m_batch,
     bool x_eye,
-    bool um,
-    bool ublm,
     T weight_granularity,
     T lr,
-    int Kmax,
-    T um_grad_scale,
-    T x_scaleprob,
-    T d_scaleprob,
-    T *&x_amax_out,
-    T *&d_amax_out,
-    T *&scale_out,
-    T *&x_sprob_out,
-    T *&d_sprob_out,
-    int *&K_out) {
+    OneHotUMParams<T> &out) {
+  if (!std::is_same<T, float>::value || (!up.update_management && !up.update_bl_management) ||
+      up.d_sparsity || m_batch <= 0) {
+    return false;
+  }
+
+  int current_BL = 0;
+  T A = (T)0.0;
+  T B = (T)0.0;
+  up.calculateBlAB(current_BL, A, B, lr, weight_granularity);
+
   if (buffer_m_batch_ < m_batch) {
     this->initializeBuffers(m_batch);
   }
-  x_amax_out = x_maximizer_->initializeMaxValues(m_batch);
-  d_amax_out = d_maximizer_->initializeMaxValues(m_batch);
-  scale_out = dev_scale_values_->getData();
-  x_sprob_out = dev_x_sprob_values_->getData();
-  d_sprob_out = dev_d_sprob_values_->getData();
-  K_out = dev_K_values_->getData();
+  out.x_amax = x_maximizer_->initializeMaxValues(m_batch);
+  out.d_amax = d_maximizer_->initializeMaxValues(m_batch);
+  out.scale = dev_scale_values_->getData();
+  out.x_sprob = dev_x_sprob_values_->getData();
+  out.d_sprob = dev_d_sprob_values_->getData();
+  out.K_values = dev_K_values_->getData();
+  out.um = up.update_management;
+  out.ublm = up.update_bl_management;
+  out.weight_granularity = weight_granularity;
+  out.abs_lr = (T)fabsf((float)lr);
+  out.Kmax = current_BL;
+  out.um_grad_scale = up.um_grad_scale;
+  out.x_scaleprob = B;
+  out.d_scaleprob = A;
   single_block_m_batch_ = 0;
 
   precomputed_one_hot_.valid = true;
   precomputed_one_hot_.m_batch = m_batch;
   precomputed_one_hot_.x_eye = x_eye;
-  precomputed_one_hot_.um = um;
-  precomputed_one_hot_.ublm = ublm;
+  precomputed_one_hot_.um = up.update_management;
+  precomputed_one_hot_.ublm = up.update_bl_management;
   precomputed_one_hot_.weight_granularity = weight_granularity;
   precomputed_one_hot_.lr = lr;
-  precomputed_one_hot_.Kmax = Kmax;
-  precomputed_one_hot_.um_grad_scale = um_grad_scale;
-  precomputed_one_hot_.x_scaleprob = x_scaleprob;
-  precomputed_one_hot_.d_scaleprob = d_scaleprob;
+  precomputed_one_hot_.Kmax = current_BL;
+  precomputed_one_hot_.um_grad_scale = up.um_grad_scale;
+  precomputed_one_hot_.x_scaleprob = B;
+  precomputed_one_hot_.d_scaleprob = A;
+  return true;
 }
 
 template <typename T>

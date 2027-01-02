@@ -663,6 +663,103 @@ TEST(ChoppedTransferModesTest, BO64ChopperModesZeroWOBatchesAndAutoScale) {
   }
 }
 
+// Verify gamma > 0 (W = gamma*(c_d⊗c_x)*A + C) matches CPU across non-square shapes,
+// transfer_columns in {true, false}, active chopper flips, and zero-WO batches (n_wo == 0).
+TEST(ChoppedTransferModesTest, GammaPositiveChopperCorrectionAndZeroWOBatch) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+
+  const int x_size = 7;
+  const int d_size = 5;
+  const int size = x_size * d_size;
+
+  for (bool transfer_columns : {true, false}) {
+    SCOPED_TRACE("transfer_columns=" + std::to_string(transfer_columns));
+
+    ConstantStepRPUDeviceMetaParameter<num_t> dp_cs;
+    dp_cs.dw_min = 0.05;
+    dp_cs.dw_min_dtod = 0.0;
+    dp_cs.dw_min_std = 0.0;
+    dp_cs.up_down_dtod = 0.0;
+    dp_cs.w_max = 10.0;
+    dp_cs.w_min = -10.0;
+    dp_cs.w_max_dtod = 0.0;
+    dp_cs.w_min_dtod = 0.0;
+
+    ChoppedTransferRPUDeviceMetaParameter<num_t> dp(dp_cs, 2);
+    dp.gamma = 0.25;
+    dp.transfer_columns = transfer_columns;
+    dp.transfer_every = 11;
+    dp.units_in_mbatch = false;
+    dp.in_chop_prob = 0.5;
+    dp.in_chop_random = false;
+    dp.out_chop_prob = 0.0;
+    dp.auto_scale = false;
+    dp.fast_lr = 0.5;
+    dp.scale_fast_lr = false;
+    dp.transfer_lr = 0.5;
+    dp.scale_transfer_lr = false;
+    dp.buffer_granularity = 0.7;
+    dp.transfer_io.is_perfect = true;
+    dp.transfer_up.pulse_type = PulseType::None;
+    dp.transfer_up.desired_BL = 1;
+
+    PulsedMetaParameter<num_t> p;
+    p.up.pulse_type = PulseType::DeterministicImplicit;
+    p.up.x_res_implicit = 1.0 / 101.0;
+    p.up.d_res_implicit = 1.0 / 101.0;
+    p.up.desired_BL = 20;
+    p.up.update_management = true;
+    p.up.update_bl_management = true;
+
+    std::vector<num_t> w_init(size, (num_t)0.0);
+    RPUPulsed<num_t> rpu(x_size, d_size);
+    rpu.populateParameter(&p, &dp);
+    rpu.setWeights(w_init.data());
+    rpu.setLearningRate(0.2);
+
+    RPUCudaPulsed<num_t> rpucuda(context, rpu);
+    rpucuda.setLearningRate(0.2);
+    context->synchronize();
+
+    std::default_random_engine gen{505};
+    std::uniform_real_distribution<float> udist(-0.9f, 0.9f);
+
+    // Check W after every batch, including consecutive zero-WO batches (3, 4) and multi-WO batches.
+    int step = 0;
+    for (int m_batch : {3, 4, 5, 15, 2, 20, 3}) {
+      std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+      for (auto &v : x) {
+        v = (num_t)udist(gen);
+      }
+      for (auto &v : d) {
+        v = (num_t)udist(gen);
+      }
+      CudaArray<num_t> dev_x(context, x);
+      CudaArray<num_t> dev_d(context, d);
+      context->synchronize();
+
+      rpu.update(x.data(), d.data(), false, m_batch, false, false);
+      rpucuda.update(dev_x.getData(), dev_d.getData(), false, m_batch, false, false);
+      context->synchronize();
+
+      std::vector<num_t> w_cpu(size), w_gpu(size);
+      rpu.getWeights(w_cpu.data());
+      rpucuda.getWeights(w_gpu.data());
+      context->synchronize();
+
+      double abs_sum = 0.0;
+      for (int i = 0; i < size; i++) {
+        ASSERT_NEAR(w_cpu[i], w_gpu[i], 1e-4)
+            << "W mismatch at step " << step << " (m_batch=" << m_batch << ") idx=" << i;
+        abs_sum += std::fabs((double)w_gpu[i]);
+      }
+      ASSERT_GT(abs_sum, 0.0) << "W stayed zero at step " << step;
+      step++;
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {

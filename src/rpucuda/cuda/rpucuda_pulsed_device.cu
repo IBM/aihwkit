@@ -27,7 +27,7 @@ PulsedRPUDeviceCuda<T>::PulsedRPUDeviceCuda(CudaContextPtr c, int x_size, int d_
 template <typename T> void PulsedRPUDeviceCuda<T>::initialize() {
 
   dev_4params_ = RPU::make_unique<CudaArray<param_t>>(this->context_, 4 * this->size_);
-  dev_decay_scale_ = RPU::make_unique<CudaArray<T>>(this->context_, this->size_);
+  dev_decay_scale_ = nullptr; // on the fly (lazy)
   dev_diffusion_rate_ = nullptr; // on the fly
   dev_reset_bias_ = nullptr;
   dev_persistent_weights_ = nullptr;
@@ -43,7 +43,11 @@ PulsedRPUDeviceCuda<T>::PulsedRPUDeviceCuda(const PulsedRPUDeviceCuda<T> &other)
   initialize();
 
   dev_4params_->assign(*other.dev_4params_);
-  dev_decay_scale_->assign(*other.dev_decay_scale_);
+
+  if (other.dev_decay_scale_ != nullptr) {
+    dev_decay_scale_ = RPU::make_unique<CudaArray<T>>(this->context_, this->size_);
+    dev_decay_scale_->assign(*other.dev_decay_scale_);
+  }
 
   if (other.dev_diffusion_rate_ != nullptr) {
     dev_diffusion_rate_ = RPU::make_unique<CudaArray<T>>(this->context_, this->size_);
@@ -137,17 +141,21 @@ void PulsedRPUDeviceCuda<T>::copyParametersFrom(const PulsedRPUDevice<T> &rpu_de
   T *su = rpu_device.getScaleUp()[0];
   T *sd = rpu_device.getScaleDown()[0];
 
-  // copy RPU to device variables
-  param_t *tmp = new param_t[4 * size];
-  T *tmp_ds = new T[size];
-  T *tmp_df = new T[size];
-  T *tmp_rb = new T[size];
-  T *tmp_pw = new T[size];
+  T *ds = rpu_device.getDecayScale() ? rpu_device.getDecayScale()[0] : nullptr;
+  T *df = rpu_device.getDiffusionRate() ? rpu_device.getDiffusionRate()[0] : nullptr;
+  T *rb = rpu_device.getResetBias() ? rpu_device.getResetBias()[0] : nullptr;
+  T *pw = (getPar().usesPersistentWeight() && rpu_device.getPersistentWeights())
+              ? rpu_device.getPersistentWeights()[0]
+              : nullptr;
 
-  T *ds = rpu_device.getDecayScale()[0];
-  T *df = rpu_device.getDiffusionRate()[0];
-  T *rb = rpu_device.getResetBias()[0];
-  T *pw = rpu_device.getPersistentWeights()[0];
+  // copy RPU to device variables (only allocate host transpose buffers for active optional arrays)
+  param_t *tmp = new param_t[4 * size];
+  T *tmp_ds = ds ? new T[size] : nullptr;
+  T *tmp_df = df ? new T[size] : nullptr;
+  T *tmp_rb = rb ? new T[size] : nullptr;
+  T *tmp_pw = pw ? new T[size] : nullptr;
+
+  bool with_decay = false;
   bool with_diffusion = false;
   bool with_reset_bias = false;
 
@@ -163,24 +171,42 @@ void PulsedRPUDeviceCuda<T>::copyParametersFrom(const PulsedRPUDevice<T> &rpu_de
       tmp[k + 2] = mx[l];
       tmp[k + 3] = su[l];
 
-      tmp_ds[l_t] = ds[l];
-      tmp_df[l_t] = df[l];
-      tmp_rb[l_t] = rb[l];
-      tmp_pw[l_t] = pw[l];
-
-      if (df[l] != (T)0.0) {
-        with_diffusion = true;
+      if (tmp_ds) {
+        tmp_ds[l_t] = ds[l];
+        if (ds[l] != (T)1.0) {
+          with_decay = true;
+        }
       }
-      if (rb[l] != (T)0.0) {
-        with_reset_bias = true;
+      if (tmp_df) {
+        tmp_df[l_t] = df[l];
+        if (df[l] != (T)0.0) {
+          with_diffusion = true;
+        }
+      }
+      if (tmp_rb) {
+        tmp_rb[l_t] = rb[l];
+        if (rb[l] != (T)0.0) {
+          with_reset_bias = true;
+        }
+      }
+      if (tmp_pw) {
+        tmp_pw[l_t] = pw[l];
       }
     }
   }
 
   dev_4params_->assign(tmp);
-  dev_decay_scale_->assign(tmp_ds);
 
-  // other parameters (on the fly)
+  // other parameters (lazy on the fly)
+  if (with_decay) {
+    if (dev_decay_scale_ == nullptr) {
+      dev_decay_scale_ = RPU::make_unique<CudaArray<T>>(this->context_, size);
+    }
+    dev_decay_scale_->assign(tmp_ds);
+  } else {
+    dev_decay_scale_ = nullptr;
+  }
+
   if (with_diffusion) {
     if (dev_diffusion_rate_ == nullptr) {
       dev_diffusion_rate_ = RPU::make_unique<CudaArray<T>>(this->context_, size);
@@ -203,7 +229,11 @@ void PulsedRPUDeviceCuda<T>::copyParametersFrom(const PulsedRPUDevice<T> &rpu_de
     if (dev_persistent_weights_ == nullptr) {
       dev_persistent_weights_ = RPU::make_unique<CudaArray<T>>(this->context_, size);
     }
-    dev_persistent_weights_->assign(tmp_pw);
+    if (tmp_pw) {
+      dev_persistent_weights_->assign(tmp_pw);
+    } else {
+      dev_persistent_weights_->setConst((T)0.0);
+    }
   } else {
     dev_persistent_weights_ = nullptr;
   }
@@ -255,10 +285,16 @@ template <typename T>
 void PulsedRPUDeviceCuda<T>::decayWeights(T *weights, T alpha, bool bias_no_decay) {
 
   T *w = getPar().usesPersistentWeight() ? dev_persistent_weights_->getData() : weights;
+  const int decay_size = bias_no_decay ? MAX(this->size_ - this->d_size_, 0) : this->size_;
+
+  if (dev_decay_scale_ == nullptr) {
+    RPU::math::elemsat<T>(this->context_, w, decay_size, dev_4params_->getData());
+    applyUpdateWriteNoise(weights);
+    return;
+  }
 
   RPU::math::elemscalealpha<T>(
-      this->context_, w, bias_no_decay ? MAX(this->size_ - this->d_size_, 0) : this->size_,
-      dev_decay_scale_->getData(), dev_4params_->getData(), alpha,
+      this->context_, w, decay_size, dev_decay_scale_->getData(), dev_4params_->getData(), alpha,
       dev_reset_bias_ != nullptr ? dev_reset_bias_->getData() : nullptr);
 
   applyUpdateWriteNoise(weights);
@@ -267,10 +303,16 @@ void PulsedRPUDeviceCuda<T>::decayWeights(T *weights, T alpha, bool bias_no_deca
 template <typename T> void PulsedRPUDeviceCuda<T>::decayWeights(T *weights, bool bias_no_decay) {
 
   T *w = getPar().usesPersistentWeight() ? dev_persistent_weights_->getData() : weights;
+  const int decay_size = bias_no_decay ? MAX(this->size_ - this->d_size_, 0) : this->size_;
+
+  if (dev_decay_scale_ == nullptr) {
+    RPU::math::elemsat<T>(this->context_, w, decay_size, dev_4params_->getData());
+    applyUpdateWriteNoise(weights);
+    return;
+  }
 
   RPU::math::elemscale<T>(
-      this->context_, w, bias_no_decay ? MAX(this->size_ - this->d_size_, 0) : this->size_,
-      dev_decay_scale_->getData(), dev_4params_->getData(),
+      this->context_, w, decay_size, dev_decay_scale_->getData(), dev_4params_->getData(),
       dev_reset_bias_ != nullptr ? dev_reset_bias_->getData() : nullptr);
 
   applyUpdateWriteNoise(weights);

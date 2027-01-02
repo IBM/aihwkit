@@ -291,6 +291,10 @@ public:
 
 protected:
   void populate(const PulsedRPUDeviceMetaParameter<T> &par, RealWorldRNG<T> *rng);
+  T **ensureDecayScale();
+  T **ensureDiffusionRate();
+  T **ensureResetBias();
+  T **ensurePersistentWeights();
 
   T **w_max_bound_ = nullptr;
   T **w_min_bound_ = nullptr;

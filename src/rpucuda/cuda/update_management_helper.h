@@ -8,6 +8,7 @@
 
 #include "cuda_util.h"
 #include "maximizer.h"
+#include "rpu_pulsed_meta_parameter.h"
 #ifdef __CUDACC__
 #include "cuda_fp16_util.h"
 #endif
@@ -92,6 +93,23 @@ __device__ __forceinline__ void getScaleAndKSprob(
 }
 #endif
 
+template <typename T> struct OneHotUMParams {
+  T *x_amax = nullptr;
+  T *d_amax = nullptr;
+  T *scale = nullptr;
+  T *x_sprob = nullptr;
+  T *d_sprob = nullptr;
+  int *K_values = nullptr;
+  bool um = false;
+  bool ublm = false;
+  T weight_granularity = (T)0.0;
+  T abs_lr = (T)0.0;
+  int Kmax = 0;
+  T um_grad_scale = (T)0.0;
+  T x_scaleprob = (T)0.0;
+  T d_scaleprob = (T)0.0;
+};
+
 template <typename T> class UpdateManagementHelper {
 
 public:
@@ -118,23 +136,16 @@ public:
       const int wo_every = 0,
       const bool need_kc_and_sum = true);
 
-  void preparePrecomputedOneHotUM(
+  // Centralized eligibility & setup for callers (e.g. TTv1 fused readout) that compute
+  // one-hot UM/UBLM values inline before invoking computeKandScaleValues().
+  // All UM-mode checks live here so adding new UM types stays localized to UpdateManagementHelper.
+  bool tryPreparePrecomputedOneHotUM(
+      const PulsedUpdateMetaParameter<T> &up,
       int m_batch,
       bool x_eye,
-      bool um,
-      bool ublm,
       T weight_granularity,
       T lr,
-      int Kmax,
-      T um_grad_scale,
-      T x_scaleprob,
-      T d_scaleprob,
-      T *&x_amax_out,
-      T *&d_amax_out,
-      T *&scale_out,
-      T *&x_sprob_out,
-      T *&d_sprob_out,
-      int *&K_out);
+      OneHotUMParams<T> &out);
 
   inline uint32_t *getPrecomputedWOSignalsData(
       int m_batch, int wo_batch_start, int wo_every, int signals_size) const {

@@ -542,15 +542,18 @@ void ChoppedTransferRPUDevice<T>::reduceToWeights(T **weights) const {
   // the read path (readAndUpdate): +1 when the two choppers agree, -1 when
   // they differ (i.e. c_d[i] * c_x[j] expressed as an XOR of the flags).
 
-  T *A = *this->weights_vec_[0];
-  int size = this->x_size_ * this->d_size_;
+  const auto &d_chopper = (par.transfer_columns) ? out_chopper_ : in_chopper_;
+  const auto &x_chopper = (par.transfer_columns) ? in_chopper_ : out_chopper_;
+  T **A = this->weights_vec_[0];
 
-  // Layout: W[x_idx * d_size + d_idx] (column-major, d as inner dimension)
-  for (int idx = 0; idx < size; idx++) {
-    int d_idx = idx % this->d_size_;
-    int x_idx = idx / this->d_size_;
-    T chop = (in_chopper_[x_idx] != out_chopper_[d_idx]) ? (T)-1.0 : (T)1.0;
-    weights[0][idx] += gamma * (chop - (T)1.0) * A[idx];
+  // CPU weights are row-major: weights[d_idx][x_idx]
+  for (int i = 0; i < this->d_size_; ++i) {
+    const bool dc = d_chopper[i];
+    PRAGMA_SIMD
+    for (int j = 0; j < this->x_size_; ++j) {
+      T chop = (x_chopper[j] != dc) ? (T)-1.0 : (T)1.0;
+      weights[i][j] += gamma * (chop - (T)1.0) * A[i][j];
+    }
   }
 }
 

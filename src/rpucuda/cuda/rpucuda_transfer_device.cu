@@ -317,12 +317,7 @@ __global__ void kernelDirectDiagRead(
 template <typename T, bool transfer_columns, bool is_perfect>
 __global__ void kernelDirectDiagReadWithUM(
     T *out_vec,
-    T *x_amax_values,
-    T *d_amax_values,
-    T *scale_values,
-    T *x_sprob_values,
-    T *d_sprob_values,
-    int *K_values,
+    const OneHotUMParams<T> um_par,
     const T *output_weights,
     const int out_size,
     const int n_vec,
@@ -334,14 +329,6 @@ __global__ void kernelDirectDiagReadWithUM(
     const bool out_sto_round,
     const T out_scale,
     const T out_asymmetry,
-    const bool um,
-    const bool ublm,
-    const T weight_granularity,
-    const T abs_lr,
-    const int Kmax,
-    const T um_grad_scale,
-    const T x_scaleprob_in,
-    const T d_scaleprob_in,
     curandState *random_states) {
 
   extern __shared__ float warp_max_values[]; // one value for each warp
@@ -406,20 +393,20 @@ __global__ void kernelDirectDiagReadWithUM(
     if (first_lane && i_vec < n_vec) {
       const T x_val = transfer_columns ? (T)1.0 : (T)max_value;
       const T d_val = transfer_columns ? (T)max_value : (T)1.0;
-      x_amax_values[i_vec] = x_val;
-      d_amax_values[i_vec] = d_val;
-      int K = Kmax;
+      um_par.x_amax[i_vec] = x_val;
+      um_par.d_amax[i_vec] = d_val;
+      int K = um_par.Kmax;
       T scale = (T)1.0;
       T x_sp = (T)0.0;
       T d_sp = (T)0.0;
       getScaleAndKSprob<T>(
-          scale, K, x_sp, d_sp, x_val, d_val, um, ublm, weight_granularity, abs_lr, Kmax,
-          um_grad_scale, x_scaleprob_in, d_scaleprob_in);
-      scale_values[i_vec] = scale;
-      x_sprob_values[i_vec] = x_sp;
-      d_sprob_values[i_vec] = d_sp;
-      if (ublm) {
-        K_values[i_vec] = K;
+          scale, K, x_sp, d_sp, x_val, d_val, um_par.um, um_par.ublm, um_par.weight_granularity,
+          um_par.abs_lr, um_par.Kmax, um_par.um_grad_scale, um_par.x_scaleprob, um_par.d_scaleprob);
+      um_par.scale[i_vec] = scale;
+      um_par.x_sprob[i_vec] = x_sp;
+      um_par.d_sprob[i_vec] = d_sp;
+      if (um_par.ublm) {
+        um_par.K_values[i_vec] = K;
       }
     }
   }
@@ -732,34 +719,22 @@ void TransferRPUDeviceCuda<T>::readAndUpdateWeightOutputs(
   bool fused_um = false;
   if constexpr (std::is_same<T, float>::value) {
     auto *to_dev = this->rpucuda_device_vec_[1].get();
-    const bool can_fuse_um =
-        (up.update_management || up.update_bl_management) && !up.d_sparsity &&
+    const bool can_direct_read =
         cwo.getFlexibleInSize() && (cwo.getPar().in_chop_prob <= (T)0.0) &&
         detail::canUseDirectDiagRead(par.transfer_io) &&
         (dynamic_cast<const PulsedRPUDeviceCuda<T> *>(to_dev) != nullptr) &&
         !transfer_pwu_->checkForFPUpdate(to_dev, up) && (up.pulse_type != PulseType::NoneWithDevice);
 
-    if (can_fuse_um) {
-      fused_um = true;
+    OneHotUMParams<T> um_par;
+    if (can_direct_read) {
       auto *to_pulsed = static_cast<PulsedRPUDeviceCudaBase<T> *>(to_dev);
       const T pc_lr = to_pulsed->getPulseCountLearningRate(abs_lr, n_vec, up);
       const T weight_granularity = to_pulsed->getWeightGranularity();
-      int current_BL = 0;
-      T A = (T)0.0;
-      T B = (T)0.0;
-      up.calculateBlAB(current_BL, A, B, pc_lr, weight_granularity);
+      fused_um = transfer_pwu_->getBlm()->getOrCreateUmh()->tryPreparePrecomputedOneHotUM(
+          up, n_vec, par.transfer_columns, weight_granularity, pc_lr, um_par);
+    }
 
-      T *x_amax = nullptr;
-      T *d_amax = nullptr;
-      T *scale = nullptr;
-      T *x_sprob = nullptr;
-      T *d_sprob = nullptr;
-      int *K_values = nullptr;
-      transfer_pwu_->getBlm()->getOrCreateUmh()->preparePrecomputedOneHotUM(
-          n_vec, par.transfer_columns, up.update_management, up.update_bl_management,
-          weight_granularity, pc_lr, current_BL, up.um_grad_scale, B, A, x_amax, d_amax, scale,
-          x_sprob, d_sprob, K_values);
-
+    if (fused_um) {
       const auto &io = par.transfer_io;
       const auto rp = detail::makeDirectDiagReadParams(io, par.transfer_columns, (T)-1.0);
       const int nthreads = RPU_THREADS_PER_BLOCK_UPDATE;
@@ -776,12 +751,10 @@ void TransferRPUDeviceCuda<T>::readAndUpdateWeightOutputs(
 
 #define RPU_LAUNCH_DIRECT_DIAG_UM(TCOLS, IS_PERF)                                                  \
   kernelDirectDiagReadWithUM<T, TCOLS, IS_PERF><<<nblocks, nthreads, shared_mem, s>>>(             \
-      out_vec, x_amax, d_amax, scale, x_sprob, d_sprob, K_values, cwo.getWeightOutputData(),       \
-      out_size, n_vec, n_lanes, rp.in_pos, (IS_PERF) ? (T)0.0 : io.out_noise,                      \
-      (IS_PERF) ? (T)0.0 : io.out_bound, (IS_PERF) ? (T)0.0 : io.out_res,                          \
-      (IS_PERF) ? false : io.out_sto_round, rp.out_scale, (IS_PERF) ? (T)0.0 : io.out_asymmetry,   \
-      up.update_management, up.update_bl_management, weight_granularity, fabsf(pc_lr), current_BL, \
-      up.um_grad_scale, B, A, (IS_PERF) ? nullptr : states)
+      out_vec, um_par, cwo.getWeightOutputData(), out_size, n_vec, n_lanes, rp.in_pos,             \
+      (IS_PERF) ? (T)0.0 : io.out_noise, (IS_PERF) ? (T)0.0 : io.out_bound,                        \
+      (IS_PERF) ? (T)0.0 : io.out_res, (IS_PERF) ? false : io.out_sto_round, rp.out_scale,         \
+      (IS_PERF) ? (T)0.0 : io.out_asymmetry, (IS_PERF) ? nullptr : states)
 
       if (io.isPerfect()) {
         if (par.transfer_columns) {

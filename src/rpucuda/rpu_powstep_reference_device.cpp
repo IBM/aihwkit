@@ -32,11 +32,18 @@ void PowStepReferenceRPUDevice<T>::populate(
   T up_bias = up_down > (T)0.0 ? (T)0.0 : up_down;
   T down_bias = up_down > (T)0.0 ? -up_down : (T)0.0;
 
+  const bool has_gain_std = gain_std != (T)0.0;
+  const bool has_up_down_std = up_down_std != (T)0.0;
+  const bool has_ref_std = par.reference_std != (T)0.0;
+  if (par.subtract_symmetry_point) {
+    this->ensureResetBias();
+  }
+
   for (int i = 0; i < this->d_size_; ++i) {
     for (int j = 0; j < this->x_size_; ++j) {
 
-      T gain = (T)1.0 + gain_std * rng->sampleGauss();
-      T r = up_down_std * rng->sampleGauss();
+      T gain = has_gain_std ? ((T)1.0 + gain_std * rng->sampleGauss()) : (T)1.0;
+      T r = has_up_down_std ? (up_down_std * rng->sampleGauss()) : (T)0.0;
 
       w_gamma_up_[i][j] = (up_bias + gain + r) * gamma;
       w_gamma_down_[i][j] = (down_bias + gain - r) * gamma;
@@ -47,7 +54,9 @@ void PowStepReferenceRPUDevice<T>::populate(
       }
 
       // reference
-      w_reference_[i][j] = par.reference_mean + par.reference_std * rng->sampleGauss();
+      w_reference_[i][j] =
+          has_ref_std ? (par.reference_mean + par.reference_std * rng->sampleGauss())
+                      : par.reference_mean;
 
       if (par.subtract_symmetry_point &&
           (this->w_max_bound_[i][j] > (T)0.0 && this->w_min_bound_[i][j] < (T)0.0)) {
@@ -103,12 +112,12 @@ template <typename T> void PowStepReferenceRPUDevice<T>::printDP(int x_count, in
       std::cout << w_gamma_down_[i][j] << ",";
       std::cout << w_reference_[i][j] << ">]";
       std::cout.precision(10);
-      std::cout << this->w_decay_scale_[i][j] << ", ";
+      std::cout << (this->w_decay_scale_ ? this->w_decay_scale_[i][j] : (T)1.0) << ", ";
       std::cout.precision(6);
-      std::cout << this->w_diffusion_rate_[i][j] << ", ";
-      std::cout << this->w_reset_bias_[i][j];
+      std::cout << (this->w_diffusion_rate_ ? this->w_diffusion_rate_[i][j] : (T)0.0) << ", ";
+      std::cout << (this->w_reset_bias_ ? this->w_reset_bias_[i][j] : (T)0.0);
       if (persist_if) {
-        std::cout << ", " << this->w_persistent_[i][j];
+        std::cout << ", " << (this->w_persistent_ ? this->w_persistent_[i][j] : (T)0.0);
       }
       std::cout << "]";
     }

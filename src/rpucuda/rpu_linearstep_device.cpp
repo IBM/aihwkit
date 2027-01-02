@@ -28,13 +28,19 @@ void LinearStepRPUDevice<T>::populate(
     RPU_FATAL("Only mulitplicative noise supported with reverse up/down!");
   }
 
+  const bool has_up_dtod = par.ls_decrease_up_dtod != (T)0.0;
+  const bool has_down_dtod = par.ls_decrease_down_dtod != (T)0.0;
+
   for (int i = 0; i < this->d_size_; ++i) {
 
     for (int j = 0; j < this->x_size_; ++j) {
 
-      T diff_slope_at_bound_up = par.ls_decrease_up + par.ls_decrease_up_dtod * rng->sampleGauss();
+      T diff_slope_at_bound_up =
+          has_up_dtod ? (par.ls_decrease_up + par.ls_decrease_up_dtod * rng->sampleGauss())
+                      : par.ls_decrease_up;
       T diff_slope_at_bound_down =
-          par.ls_decrease_down + par.ls_decrease_down_dtod * rng->sampleGauss();
+          has_down_dtod ? (par.ls_decrease_down + par.ls_decrease_down_dtod * rng->sampleGauss())
+                        : par.ls_decrease_down;
 
       if (!par.ls_allow_increasing_slope) {
         /* we force the number to be positive when requested [RRAM]*/
@@ -95,12 +101,12 @@ template <typename T> void LinearStepRPUDevice<T>::printDP(int x_count, int d_co
       std::cout << w_slope_up_[i][j] << ",";
       std::cout << w_slope_down_[i][j] << ">]";
       std::cout.precision(10);
-      std::cout << this->w_decay_scale_[i][j] << ", ";
+      std::cout << (this->w_decay_scale_ ? this->w_decay_scale_[i][j] : (T)1.0) << ", ";
       std::cout.precision(6);
-      std::cout << this->w_diffusion_rate_[i][j] << ", ";
-      std::cout << this->w_reset_bias_[i][j];
+      std::cout << (this->w_diffusion_rate_ ? this->w_diffusion_rate_[i][j] : (T)0.0) << ", ";
+      std::cout << (this->w_reset_bias_ ? this->w_reset_bias_[i][j] : (T)0.0);
       if (persist_if) {
-        std::cout << ", " << this->w_persistent_[i][j];
+        std::cout << ", " << (this->w_persistent_ ? this->w_persistent_[i][j] : (T)0.0);
       }
       std::cout << "]";
     }

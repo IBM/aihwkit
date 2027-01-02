@@ -710,6 +710,190 @@ TEST(RPUDeviceResetTest, ConsecutiveResets) {
   }
 }
 
+// Verify lazy optional CPU/GPU parameter arrays (decay_scale, diffusion_rate, reset_bias),
+// user setDeviceParameter -> CUDA propagation, and fast RealWorldRNG determinism/statistics.
+TEST(RPUDeviceLazyParamsAndRNGTest, SetGetDeviceParameterPropagationAndLazyDecay) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+
+  const int x_size = 16;
+  const int d_size = 12;
+  const int size = x_size * d_size;
+
+  // 1. Tile constructed with lifetime=0, diffusion=0, reset=0, write_noise=0 (all optional arrays lazy)
+  PulsedMetaParameter<num_t> p;
+  ConstantStepRPUDeviceMetaParameter<num_t> dp;
+  dp.w_max = 1.0;
+  dp.w_min = -1.0;
+  dp.w_max_dtod = 0.0;
+  dp.w_min_dtod = 0.0;
+  dp.dw_min = 0.05;
+  dp.dw_min_dtod = 0.0;
+  dp.up_down_dtod = 0.0;
+  dp.lifetime = 0.0;
+  dp.diffusion = 0.0;
+  dp.reset = 0.0;
+  dp.reset_dtod = 0.0;
+  dp.write_noise_std = 0.0;
+
+  RPUPulsed<num_t> cpu_layer(x_size, d_size);
+  cpu_layer.populateParameter(&p, &dp);
+  std::vector<num_t> w_init(size, (num_t)0.8);
+  cpu_layer.setWeights(w_init.data());
+
+  RPUCudaPulsed<num_t> cuda_layer(context, cpu_layer);
+  context->synchronize();
+
+  // decayWeights / diffuseWeights with lazy nullptr arrays should be safe no-op (within bounds)
+  cpu_layer.decayWeights(false);
+  cuda_layer.decayWeights(false);
+  cpu_layer.diffuseWeights();
+  cuda_layer.diffuseWeights();
+  context->synchronize();
+
+  std::vector<num_t> w_cpu(size), w_gpu(size);
+  cpu_layer.getWeights(w_cpu.data());
+  cuda_layer.getWeights(w_gpu.data());
+  for (int i = 0; i < size; i++) {
+    ASSERT_NEAR(w_cpu[i], (num_t)0.8, TOLERANCE);
+    ASSERT_NEAR(w_gpu[i], (num_t)0.8, TOLERANCE);
+  }
+
+  // 2. User sets custom decay_scales and reset_bias via setDeviceParameter -> must reach CUDA!
+  std::vector<std::string> names;
+  cuda_layer.getDeviceParameterNames(names);
+  std::vector<std::vector<num_t>> params(names.size(), std::vector<num_t>(size));
+  std::vector<num_t *> ptrs(names.size());
+  for (size_t k = 0; k < names.size(); k++) {
+    ptrs[k] = params[k].data();
+  }
+  cuda_layer.getDeviceParameter(ptrs);
+
+  int idx_decay = -1, idx_rb = -1, idx_max = -1;
+  for (size_t k = 0; k < names.size(); k++) {
+    if (names[k] == "decay_scales") {
+      idx_decay = (int)k;
+    } else if (names[k] == "reset_bias") {
+      idx_rb = (int)k;
+    } else if (names[k] == "max_bound") {
+      idx_max = (int)k;
+    }
+  }
+  ASSERT_GE(idx_decay, 0);
+  ASSERT_GE(idx_rb, 0);
+  ASSERT_GE(idx_max, 0);
+
+  // Initial defaults from lazy arrays
+  for (int i = 0; i < size; i++) {
+    ASSERT_FLOAT_EQ(params[idx_decay][i], (num_t)1.0);
+    ASSERT_FLOAT_EQ(params[idx_rb][i], (num_t)0.0);
+  }
+
+  // Mutate decay_scales to 0.5, reset_bias to 0.2, max_bound to 0.9
+  for (int i = 0; i < size; i++) {
+    params[idx_decay][i] = (num_t)0.5;
+    params[idx_rb][i] = (num_t)0.2;
+    params[idx_max][i] = (num_t)0.9;
+  }
+  cpu_layer.setDeviceParameter(ptrs);
+  cuda_layer.setDeviceParameter(ptrs);
+  context->synchronize();
+
+  // Verify round-trip readback
+  std::vector<std::vector<num_t>> readback(names.size(), std::vector<num_t>(size));
+  std::vector<num_t *> rb_ptrs(names.size());
+  for (size_t k = 0; k < names.size(); k++) {
+    rb_ptrs[k] = readback[k].data();
+  }
+  cuda_layer.getDeviceParameter(rb_ptrs);
+  for (int i = 0; i < size; i++) {
+    ASSERT_FLOAT_EQ(readback[idx_decay][i], (num_t)0.5);
+    ASSERT_FLOAT_EQ(readback[idx_rb][i], (num_t)0.2);
+    ASSERT_FLOAT_EQ(readback[idx_max][i], (num_t)0.9);
+  }
+
+  // Verify CUDA decayWeights applies (0.8 - 0.2) * 0.5 + 0.2 = 0.5 and matches CPU
+  cpu_layer.decayWeights(false);
+  cuda_layer.decayWeights(false);
+  context->synchronize();
+  cpu_layer.getWeights(w_cpu.data());
+  cuda_layer.getWeights(w_gpu.data());
+  for (int i = 0; i < size; i++) {
+    ASSERT_NEAR(w_cpu[i], (num_t)0.5, TOLERANCE);
+    ASSERT_NEAR(w_gpu[i], (num_t)0.5, TOLERANCE);
+  }
+
+  // Verify copy constructor preserves lazy-allocated dev_decay_scale_
+  RPUCudaPulsed<num_t> cuda_copy(cuda_layer);
+  cuda_copy.decayWeights(false);
+  context->synchronize();
+  std::vector<num_t> w_copy(size);
+  cuda_copy.getWeights(w_copy.data());
+  for (int i = 0; i < size; i++) {
+    ASSERT_NEAR(w_copy[i], (num_t)0.35, TOLERANCE); // (0.5 - 0.2) * 0.5 + 0.2 = 0.35
+  }
+
+  // 3. Reset decay_scales back to 1.0 and reset_bias to 0.0 -> frees lazy arrays cleanly
+  for (int i = 0; i < size; i++) {
+    params[idx_decay][i] = (num_t)1.0;
+    params[idx_rb][i] = (num_t)0.0;
+  }
+  cuda_layer.setDeviceParameter(ptrs);
+  cuda_layer.decayWeights(false);
+  context->synchronize();
+  cuda_layer.getWeights(w_gpu.data());
+  for (int i = 0; i < size; i++) {
+    ASSERT_NEAR(w_gpu[i], (num_t)0.5, TOLERANCE);
+  }
+
+  // 4. Verify fast RealWorldRNG construction_seed determinism + Gaussian distribution statistics
+  SoftBoundsReferenceRPUDeviceMetaParameter<num_t> sbr;
+  sbr.w_max = 1.0;
+  sbr.w_min = -1.0;
+  sbr.w_max_dtod = 0.3;
+  sbr.w_min_dtod = 0.3;
+  sbr.dw_min = 0.02;
+  sbr.dw_min_dtod = 0.3;
+  sbr.up_down_dtod = 0.3;
+  sbr.subtract_symmetry_point = true;
+  sbr.construction_seed = 42;
+
+  const int stat_x = 128, stat_d = 128, stat_n = stat_x * stat_d;
+  RPUPulsed<num_t> t1(stat_x, stat_d), t2(stat_x, stat_d);
+  t1.populateParameter(&p, &sbr);
+  t2.populateParameter(&p, &sbr);
+
+  std::vector<std::string> sbr_names;
+  t1.getDeviceParameterNames(sbr_names);
+  std::vector<std::vector<num_t>> p1(sbr_names.size(), std::vector<num_t>(stat_n));
+  std::vector<std::vector<num_t>> p2(sbr_names.size(), std::vector<num_t>(stat_n));
+  std::vector<num_t *> ptr1(sbr_names.size()), ptr2(sbr_names.size());
+  for (size_t k = 0; k < sbr_names.size(); k++) {
+    ptr1[k] = p1[k].data();
+    ptr2[k] = p2[k].data();
+  }
+  t1.getDeviceParameter(ptr1);
+  t2.getDeviceParameter(ptr2);
+
+  for (size_t k = 0; k < sbr_names.size(); k++) {
+    for (int i = 0; i < stat_n; i++) {
+      ASSERT_FLOAT_EQ(p1[k][i], p2[k][i]) << "seed determinism failed for " << sbr_names[k];
+    }
+  }
+
+  // Check w_max_bound empirical mean (~1.0) and std (~0.3)
+  double sum = 0.0, sum2 = 0.0;
+  for (int i = 0; i < stat_n; i++) {
+    double v = (double)p1[0][i];
+    sum += v;
+    sum2 += v * v;
+  }
+  double mean = sum / stat_n;
+  double std_emp = std::sqrt(sum2 / stat_n - mean * mean);
+  EXPECT_NEAR(mean, 1.0, 0.03);
+  EXPECT_NEAR(std_emp, 0.3, 0.03);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {

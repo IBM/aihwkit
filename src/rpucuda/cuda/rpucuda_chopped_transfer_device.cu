@@ -377,8 +377,10 @@ void ChoppedTransferRPUDeviceCuda<T>::reduceToWeights(CudaContextPtr context, T 
   }
 
   // Apply chopper correction: replace gamma*A with gamma*(c_d⊗c_x)*A element-wise.
-  chop_t *c_x = cwo_->getXChopperInData();
-  chop_t *c_d = cwo_->getDChopperInData();
+  // Note: after runUpdateKernel (or loadExtra), the live post-update choppers are in
+  // x_chopper_out_ / d_chopper_out_ (which become *_in_ on the next makeWeightOutputChoppers swap).
+  chop_t *c_x = cwo_->getXChopperOutData();
+  chop_t *c_d = cwo_->getDChopperOutData();
   if (c_x == nullptr || c_d == nullptr) {
     // No chopper active — base GEMV result is already correct.
     return;
@@ -712,10 +714,12 @@ void ChoppedTransferRPUDeviceCuda<T>::runUpdateKernel(
   // -- do the transfer
   if (cwo_->getNumWeightOutputs() > 0) {
     transfer(1, 0, up, lr, blm->getCurrentLR());
-
-    // always fully hidden, reduce is no-op anyway
-    this->reduceToWeights(up_context, dev_weights);
   }
+
+  // no-op when fullyHidden() (gamma == 0); ensures W = gamma*(c_d⊗c_x)*A + C reflects
+  // updates to A even on batches with no transfer (n_wo == 0)
+  this->reduceToWeights(up_context, dev_weights);
+
   // will sync
   cwo_->releaseBuffers();
 }

@@ -32,11 +32,14 @@ void PowStepRPUDevice<T>::populate(
   T up_bias = up_down > (T)0.0 ? (T)0.0 : up_down;
   T down_bias = up_down > (T)0.0 ? -up_down : (T)0.0;
 
+  const bool has_gain_std = gain_std != (T)0.0;
+  const bool has_up_down_std = up_down_std != (T)0.0;
+
   for (int i = 0; i < this->d_size_; ++i) {
     for (int j = 0; j < this->x_size_; ++j) {
 
-      T gain = (T)1.0 + gain_std * rng->sampleGauss();
-      T r = up_down_std * rng->sampleGauss();
+      T gain = has_gain_std ? ((T)1.0 + gain_std * rng->sampleGauss()) : (T)1.0;
+      T r = has_up_down_std ? (up_down_std * rng->sampleGauss()) : (T)0.0;
 
       w_gamma_up_[i][j] = (up_bias + gain + r) * gamma;
       w_gamma_down_[i][j] = (down_bias + gain - r) * gamma;
@@ -71,12 +74,12 @@ template <typename T> void PowStepRPUDevice<T>::printDP(int x_count, int d_count
       std::cout << w_gamma_up_[i][j] << ",";
       std::cout << w_gamma_down_[i][j] << ">]";
       std::cout.precision(10);
-      std::cout << this->w_decay_scale_[i][j] << ", ";
+      std::cout << (this->w_decay_scale_ ? this->w_decay_scale_[i][j] : (T)1.0) << ", ";
       std::cout.precision(6);
-      std::cout << this->w_diffusion_rate_[i][j] << ", ";
-      std::cout << this->w_reset_bias_[i][j];
+      std::cout << (this->w_diffusion_rate_ ? this->w_diffusion_rate_[i][j] : (T)0.0) << ", ";
+      std::cout << (this->w_reset_bias_ ? this->w_reset_bias_[i][j] : (T)0.0);
       if (persist_if) {
-        std::cout << ", " << this->w_persistent_[i][j];
+        std::cout << ", " << (this->w_persistent_ ? this->w_persistent_[i][j] : (T)0.0);
       }
       std::cout << "]";
     }

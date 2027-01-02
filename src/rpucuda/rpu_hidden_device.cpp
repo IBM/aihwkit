@@ -49,11 +49,14 @@ void HiddenStepRPUDevice<T>::populate(
   T down_bias = up_down > (T)0.0 ? -up_down : (T)0.0;
   T up_down_std = par.hs_up_down_dtod;
 
-  for (int j = 0; j < this->x_size_; ++j) {
-    for (int i = 0; i < this->d_size_; ++i) {
+  const bool has_dw_min_dtod = par.hs_dw_min_dtod != (T)0.0;
+  const bool has_up_down_dtod = up_down_std != (T)0.0;
 
-      T gain = ((T)1.0 + par.hs_dw_min_dtod * rng->sampleGauss());
-      T r = up_down_std * rng->sampleGauss();
+  for (int i = 0; i < this->d_size_; ++i) {
+    for (int j = 0; j < this->x_size_; ++j) {
+
+      T gain = has_dw_min_dtod ? ((T)1.0 + par.hs_dw_min_dtod * rng->sampleGauss()) : (T)1.0;
+      T r = has_up_down_dtod ? (up_down_std * rng->sampleGauss()) : (T)0.0;
       hs_scale_up_[i][j] = (up_bias + gain + r) * par.hs_dw_min;
       hs_scale_down_[i][j] = (down_bias + gain - r) * par.hs_dw_min;
       hidden_weights_[i][j] = (T)0.0;
