@@ -1,0 +1,4300 @@
+{
+  "environment": {
+    "label": "change25_off",
+    "arguments": {
+      "configs": [
+        "agad",
+        "cttv2",
+        "ttv2",
+        "fp"
+      ],
+      "batch_size": 32,
+      "epochs": 1,
+      "max_steps": null,
+      "learning_rate": 0.05,
+      "dw_min": 0.05,
+      "transfer_every": null,
+      "blocking": false,
+      "procedural_params": "off",
+      "seed": 1,
+      "warmup": 50,
+      "phase_steps": 50,
+      "profile_steps": 5,
+      "top": 8,
+      "data": "data/DATASET",
+      "device": "cuda",
+      "label": "change25_off",
+      "output": "benchmarks_save/resnet18_change25_off.json",
+      "network": "resnet18",
+      "images": 12800,
+      "synthetic": false,
+      "pretrain_epochs": 10,
+      "weights": "resnet18.pth",
+      "tile_size": 0
+    },
+    "commit": "aaa6a0c",
+    "aihwkit": "1.2.0",
+    "torch": "2.14.1+cu132",
+    "cuda": "13.2",
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "python": "3.12.10"
+  },
+  "results": [
+    {
+      "config": "agad",
+      "batch_size": 32,
+      "epochs": [
+        {
+          "step_ms": 19.644295482763223,
+          "train_loss": 2.3837239074707033,
+          "test_error": 88.61
+        }
+      ],
+      "phases_ms": {
+        "forward": 9.519212471786886,
+        "backward": 3.4991780121345073,
+        "update": 8.913961995858699
+      },
+      "update_profile": {
+        "gpu_busy_us": 9346.383837890626,
+        "stages_us": {},
+        "kernels": [
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedWeightOutputFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, true, 1, StoredParamLoader, 0>",
+            "us": 5466.620600000003,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, true, true, true, true, true, unsigned long, IndexReaderTransInputIterator<float>, PermuterTransInputIterator<float> >",
+            "us": 1635.1218000000001,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWOneHotFunctor<float, 0, unsigned int, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, StoredParamLoader, 0>",
+            "us": 374.1616,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans2D<IndexReaderTransInputIterator<float>, float, true>",
+            "us": 339.7606,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelDynamicTransfer<float, false, false>",
+            "us": 329.4511999999999,
+            "calls": 13.0
+          },
+          {
+            "stage": "",
+            "name": "kernelDynamicTransfer<float, true, false>",
+            "us": 223.21620000000007,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "__nv_static_55__5ab3392a_26_rpucuda_transfer_device_cu_f385ae05_750548__ZN3RPU66_GLOBAL__N__5ab3392a_26_rpucuda_transfer_device_cu_f385ae05_75054820kernelDirectDiagReadIfLb1ELb0ELb1EEEvPT_PKS2_PKaiNS_7FastDivEiS2_S2_S2_S2_S2_bS2_S2_P17curandStateXORWOW",
+            "us": 196.0399999999999,
+            "calls": 13.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, false, true, true, unsigned int, EyeInputIterator<float>, float const*>",
+            "us": 158.31920000000008,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMOneHotScaleAndK<float, EyeInputIterator<float>, float const*>",
+            "us": 151.26520000000002,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKcValuesSingleBlock<float, 512>",
+            "us": 135.75759999999997,
+            "calls": 16.0
+          },
+          {
+            "stage": "",
+            "name": "Memset",
+            "us": 121.79919999999997,
+            "calls": 47.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans2D<PermuterTransInputIterator<float>, float, true>",
+            "us": 119.89200000000002,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "Memcpy DtoH",
+            "us": 24.36539999999999,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelCreateWeightOutputSignalsUBLMBO64",
+            "us": 15.833800000000002,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, true, float*, float*, unsigned int, unsigned int, plus<void>, float, float, identity>",
+            "us": 13.849999999999998,
+            "calls": 10.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceSingleTileKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, float*, float*, int, plus<void>, float, float, identity>",
+            "us": 11.2702,
+            "calls": 10.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, plus<void>, NullType, unsigned int, int, false, false, NullType>",
+            "us": 11.136600000000001,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKValues<float>",
+            "us": 6.5732,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanInitKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, int>",
+            "us": 4.237200000000001,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, true, true, unsigned long, float const*, float const*>",
+            "us": 3.8464,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetAbsMax<float, float const*, float const*>",
+            "us": 1.9776,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "multi_tensor_apply_kernel<TensorListMetadata<2>, BinaryOpListAlphaFunctor<float, 2, 2, 0>, plus<float>, float>",
+            "us": 1.888,
+            "calls": 1.0
+          }
+        ],
+        "cuda_api": [
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 8487.545399999999,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 528.0107999999997,
+            "calls": 237.0
+          },
+          {
+            "name": "cudaMemsetAsync",
+            "us": 93.54820000000004,
+            "calls": 42.0
+          },
+          {
+            "name": "cudaMemcpyAsync",
+            "us": 63.40480000000002,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaEventSynchronize",
+            "us": 14.510200000000001,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaMemset2DAsync",
+            "us": 11.792399999999997,
+            "calls": 5.0
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 9.1236,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
+            "us": 7.897800000000002,
+            "calls": 15.0
+          },
+          {
+            "name": "cudaPeekAtLastError",
+            "us": 2.783799999999996,
+            "calls": 60.0
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 2.2445999999999997,
+            "calls": 15.0
+          }
+        ]
+      },
+      "step_profile": {
+        "gpu_busy_us": 20836.848529052735,
+        "kernels": [
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedWeightOutputFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, true, 1, StoredParamLoader, 0>",
+            "us": 5755.1582,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelInputBoundManagementBatch<float, IndexReaderTransInputIterator<float> >",
+            "us": 2734.6133999999993,
+            "calls": 62.6
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputBoundManagementBatch<float, PermuterTransOutputIterator<float> >",
+            "us": 2259.5008000000003,
+            "calls": 62.6
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, true, true, true, true, true, unsigned long, IndexReaderTransInputIterator<float>, PermuterTransInputIterator<float> >",
+            "us": 1628.6783999999993,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputManagementBatch<float, IndexReaderTransOutputIterator<float>, true>",
+            "us": 1237.9021999999998,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nt_align1>",
+            "us": 940.0040000000002,
+            "calls": 16.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans2D<IndexReaderTransInputIterator<float>, float, true>",
+            "us": 641.8120000000002,
+            "calls": 40.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x64_nn",
+            "us": 612.9284000000002,
+            "calls": 11.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_64x64_8x5_nt_align1>",
+            "us": 573.1707999999998,
+            "calls": 14.2
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWOneHotFunctor<float, 0, unsigned int, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, StoredParamLoader, 0>",
+            "us": 380.40100000000007,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nn_align1>",
+            "us": 341.9688,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelDynamicTransfer<float, false, false>",
+            "us": 329.5780000000001,
+            "calls": 13.0
+          },
+          {
+            "stage": "",
+            "name": "kernelDynamicTransfer<float, true, false>",
+            "us": 222.74840000000003,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x32_nt",
+            "us": 205.35940000000005,
+            "calls": 5.6
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateScaleValuesAndInitialize<float>",
+            "us": 197.7308,
+            "calls": 42.6
+          },
+          {
+            "stage": "",
+            "name": "__nv_static_55__5ab3392a_26_rpucuda_transfer_device_cu_f385ae05_750548__ZN3RPU66_GLOBAL__N__5ab3392a_26_rpucuda_transfer_device_cu_f385ae05_75054820kernelDirectDiagReadIfLb1ELb0ELb1EEEvPT_PKS2_PKaiNS_7FastDivEiS2_S2_S2_S2_S2_bS2_S2_P17curandStateXORWOW",
+            "us": 196.0658,
+            "calls": 13.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans2D<PermuterTransInputIterator<float>, float, true>",
+            "us": 182.03680000000003,
+            "calls": 40.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_64x128_8x5_nt_align1>",
+            "us": 164.578,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "Memset",
+            "us": 164.0306,
+            "calls": 119.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, false, true, true, unsigned int, EyeInputIterator<float>, float const*>",
+            "us": 158.81760000000003,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMOneHotScaleAndK<float, EyeInputIterator<float>, float const*>",
+            "us": 150.90779999999998,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, BinaryFunctor<float, float, float, threshold_kernel_impl<float>(TensorIteratorBase&, float, float)::{lambda(float, float)#1}>, array<char*, 3ul>, false>",
+            "us": 139.8038,
+            "calls": 17.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x32_sliced1x4_nt",
+            "us": 135.26600000000002,
+            "calls": 4.2
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKcValuesSingleBlock<float, 512>",
+            "us": 135.073,
+            "calls": 16.0
+          },
+          {
+            "stage": "",
+            "name": "bn_bw_1C11_kernel_new<float, float, float2, 128, true, 1>",
+            "us": 128.76979999999998,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, CUDAFunctor_add<float>, array<char*, 3ul>, false>",
+            "us": 106.36919999999998,
+            "calls": 16.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x128_nt",
+            "us": 97.87660000000001,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelInputManagementBatch<float, PermuterTransInputIterator<float>, true>",
+            "us": 95.053,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_64x32_sliced1x4_nt",
+            "us": 92.04639999999998,
+            "calls": 4.4
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_64x64_nt",
+            "us": 77.9212,
+            "calls": 1.6
+          },
+          {
+            "stage": "",
+            "name": "bn_fw_tr_1C11_singleread<float, 512, true, 1, 2, 0>",
+            "us": 69.06299999999999,
+            "calls": 15.0
+          },
+          {
+            "stage": "",
+            "name": "bn_fw_tr_1C11_kernel_NCHW<float, float, int, 128, true, 1, true>",
+            "us": 65.69719999999998,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "splitKreduce_kernel<32, 16, int, float, float, float, float, false, float, float, float, true, false, false, false>",
+            "us": 57.79320000000001,
+            "calls": 23.6
+          },
+          {
+            "stage": "",
+            "name": "kernelSetConstAlpha<float>",
+            "us": 54.84100000000001,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "bn_bw_1C11_kernel_new<float, float, float2, 32, true, 1>",
+            "us": 54.233999999999995,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x256_8x4_nt_align1>",
+            "us": 52.531600000000005,
+            "calls": 0.4
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, launch_clamp_scalar(TensorIteratorBase&, Scalar, Scalar, ClampLimits)::{lambda()#1}::operator()() {lambda()#7}::operator()() {lambda(float)#1}, array<char*, 2ul>, false>",
+            "us": 51.667799999999986,
+            "calls": 17.0
+          },
+          {
+            "stage": "",
+            "name": "bn_bw_1C11_singleread<float, 512, true, 1, 2, 0>",
+            "us": 49.79979999999999,
+            "calls": 10.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x128_nn",
+            "us": 43.9428,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "Memcpy DtoH",
+            "us": 24.025199999999995,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<2, CUDAFunctorOnSelf_add<long>, array<char*, 2ul>, false>",
+            "us": 22.848400000000012,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "copy_kernel<float>",
+            "us": 20.86999999999999,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_32x128_8x5_nt_align1>",
+            "us": 18.240000000000002,
+            "calls": 3.0
+          },
+          {
+            "stage": "",
+            "name": "kernelCreateWeightOutputSignalsUBLMBO64",
+            "us": 15.584,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, true, float*, float*, unsigned int, unsigned int, plus<void>, float, float, identity>",
+            "us": 13.804599999999994,
+            "calls": 10.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x32_8x5_nt_align1>",
+            "us": 13.498000000000001,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_nt",
+            "us": 13.235800000000001,
+            "calls": 1.8
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x32_nn",
+            "us": 13.203,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_nn",
+            "us": 11.469,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceSingleTileKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, float*, float*, int, plus<void>, float, float, identity>",
+            "us": 11.2006,
+            "calls": 10.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, plus<void>, NullType, unsigned int, int, false, false, NullType>",
+            "us": 11.123000000000003,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_64x32_sliced1x4_nn",
+            "us": 6.9632000000000005,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKValues<float>",
+            "us": 6.516200000000002,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanInitKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, int>",
+            "us": 4.249800000000002,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, true, true, unsigned long, float const*, float const*>",
+            "us": 3.8274,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_tn",
+            "us": 3.5648000000000004,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "reduce_kernel<512, 1, ReduceOp<float, MeanOps<float, float, float, float>, unsigned int, float, 4, 4> >",
+            "us": 3.4688000000000003,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "reduce_kernel<256, 2, ReduceOp<float, func_wrapper_t<float, sum_functor<float, float, float>::operator()(TensorIterator&)::{lambda(float, float)#1}>, unsigned int, float, 4, 4> >",
+            "us": 3.232,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputManagementBatch<float, float*, true>",
+            "us": 3.2066000000000003,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "index_elementwise_kernel<128, 4, gpu_index_kernel<index_kernel_impl<OpaqueType<8> >(TensorIteratorBase&, ArrayRef<long>, ArrayRef<long>)::{lambda(char*, char const*, long)#1}>(TensorIteratorBase&, ArrayRef<long>, ArrayRef<long>, index_kernel_impl<OpaqueType<8> >(TensorIteratorBase&, ArrayRef<long>, ArrayRef<long>)::{lambda(char*, char const*, long)#1} const&, bool)::{lambda(int)#1}>",
+            "us": 2.4064,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "enable_if<!(false), void>::type kernel<int, int, float, float, float, float, false, true, false, false, 9, false, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float>, float> >",
+            "us": 2.4,
+            "calls": 0.4
+          },
+          {
+            "stage": "",
+            "name": "kernelInputManagementAbsMax<float, float const*, true>",
+            "us": 2.3172,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputBoundManagementBatch<float, float*>",
+            "us": 2.0864000000000003,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_gather_kernel<16, long>",
+            "us": 1.9456,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetAbsMax<float, float const*, float const*>",
+            "us": 1.9265999999999999,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "elementwise_kernel<128, 2, gpu_kernel_impl_nocast<BUnaryFunctor<float, float, float, MulFunctor<float> > >(TensorIteratorBase&, BUnaryFunctor<float, float, float, MulFunctor<float> > const&)::{lambda(int)#1}>",
+            "us": 1.8943999999999999,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "multi_tensor_apply_kernel<TensorListMetadata<2>, BinaryOpListAlphaFunctor<float, 2, 2, 0>, plus<float>, float>",
+            "us": 1.7920000000000003,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, FillFunctor<float>, array<char*, 1ul>, false>",
+            "us": 1.7536,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "elementwise_kernel<128, 2, gpu_kernel_impl_nocast<CUDAFunctor_add<float> >(TensorIteratorBase&, CUDAFunctor_add<float> const&)::{lambda(int)#1}>",
+            "us": 1.6834,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "nll_loss_forward_reduce_cuda_kernel_2d<float, float, long>",
+            "us": 1.5744,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelInputManagementAbsMax<float, float const*, false>",
+            "us": 1.5744,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "nll_loss_backward_reduce_cuda_kernel_2d<float, long>",
+            "us": 1.3635999999999997,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "softmax_warp_forward<float, float, float, 4, true, false, 32>",
+            "us": 1.1522000000000001,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "softmax_warp_backward<float, float, float, 4, true, false, 32>",
+            "us": 1.1072000000000002,
+            "calls": 1.0
+          }
+        ],
+        "cuda_api": [
+          {
+            "name": "cudaStreamSynchronize",
+            "us": 13894.100799999997,
+            "calls": 63.6
+          },
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 2037.2158,
+            "calls": 0.2
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 1946.9962,
+            "calls": 691.8
+          },
+          {
+            "name": "cudaMemsetAsync",
+            "us": 176.96680000000006,
+            "calls": 74.0
+          },
+          {
+            "name": "cudaMemset2DAsync",
+            "us": 145.08959999999993,
+            "calls": 45.0
+          },
+          {
+            "name": "cudaMemcpyAsync",
+            "us": 75.55739999999999,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaLaunchKernelExC",
+            "us": 58.3078,
+            "calls": 23.6
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 47.38160000000006,
+            "calls": 76.6
+          },
+          {
+            "name": "cudaFuncSetAttribute",
+            "us": 36.804000000000016,
+            "calls": 25.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessor",
+            "us": 22.184800000000003,
+            "calls": 34.2
+          },
+          {
+            "name": "cudaEventSynchronize",
+            "us": 17.888600000000004,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 13.297799999999995,
+            "calls": 58.6
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
+            "us": 10.722599999999996,
+            "calls": 15.0
+          },
+          {
+            "name": "cudaGetErrorString",
+            "us": 5.802999999999995,
+            "calls": 90.0
+          },
+          {
+            "name": "cudaPeekAtLastError",
+            "us": 3.893199999999999,
+            "calls": 60.0
+          }
+        ],
+        "torch": [
+          {
+            "name": "cudaStreamSynchronize",
+            "us": 13894.100799999982,
+            "calls": 63.6
+          },
+          {
+            "name": "bench_iter",
+            "us": 4171.995799999961,
+            "calls": 0.2
+          },
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 2037.4581999999996,
+            "calls": 0.4
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 1946.9961999999346,
+            "calls": 691.8
+          },
+          {
+            "name": "AnalogFunction",
+            "us": 1751.8658000000032,
+            "calls": 21.0
+          },
+          {
+            "name": "AnalogFunctionBackward",
+            "us": 908.745400000035,
+            "calls": 21.0
+          },
+          {
+            "name": "Optimizer.step#AnalogSGD.step",
+            "us": 891.4474000000064,
+            "calls": 2.0
+          },
+          {
+            "name": "aten::empty",
+            "us": 449.4150000000336,
+            "calls": 222.0
+          },
+          {
+            "name": "aten::cudnn_batch_norm",
+            "us": 288.1455999999634,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::cudnn_batch_norm_backward",
+            "us": 225.9061999999911,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::add_",
+            "us": 220.98059999999978,
+            "calls": 36.0
+          },
+          {
+            "name": "cudaMemsetAsync",
+            "us": 176.96680000003133,
+            "calls": 74.0
+          },
+          {
+            "name": "cudaMemset2DAsync",
+            "us": 145.08959999996233,
+            "calls": 45.0
+          },
+          {
+            "name": "aten::threshold_backward",
+            "us": 115.42779999998638,
+            "calls": 17.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: AnalogFunctionBackward",
+            "us": 101.51439999998911,
+            "calls": 21.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: CudnnBatchNormBackward0",
+            "us": 97.81260000000111,
+            "calls": 20.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: torch::autograd::AccumulateGrad",
+            "us": 97.30839999998643,
+            "calls": 62.0
+          },
+          {
+            "name": "cuLaunchKernel",
+            "us": 90.3512000000007,
+            "calls": 43.6
+          },
+          {
+            "name": "cudaMemcpyAsync",
+            "us": 75.55740000001643,
+            "calls": 21.0
+          },
+          {
+            "name": "aten::relu_",
+            "us": 67.61780000000536,
+            "calls": 17.0
+          },
+          {
+            "name": "Optimizer.zero_grad#AnalogSGD.zero_grad",
+            "us": 58.35159999999924,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaLaunchKernelExC",
+            "us": 58.30780000000582,
+            "calls": 23.6
+          },
+          {
+            "name": "aten::clamp_min_",
+            "us": 55.73540000000653,
+            "calls": 17.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: ReluBackward0",
+            "us": 48.94899999998925,
+            "calls": 17.0
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 47.38160000001128,
+            "calls": 76.6
+          },
+          {
+            "name": "aten::view",
+            "us": 39.89220000002636,
+            "calls": 46.0
+          },
+          {
+            "name": "torch::autograd::AccumulateGrad",
+            "us": 37.87100000000282,
+            "calls": 62.0
+          },
+          {
+            "name": "cudaFuncSetAttribute",
+            "us": 36.803999999997,
+            "calls": 25.0
+          },
+          {
+            "name": "CudnnBatchNormBackward0",
+            "us": 32.894800000002576,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::new_empty",
+            "us": 32.8287999999848,
+            "calls": 40.0
+          },
+          {
+            "name": "ReluBackward0",
+            "us": 32.672600000019884,
+            "calls": 17.0
+          },
+          {
+            "name": "aten::_batch_norm_impl_index",
+            "us": 31.70079999999921,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::index",
+            "us": 24.770800000000055,
+            "calls": 2.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessor",
+            "us": 22.184799999993743,
+            "calls": 34.2
+          },
+          {
+            "name": "autograd::engine::evaluate_function: AddBackward0",
+            "us": 21.727400000001943,
+            "calls": 9.0
+          },
+          {
+            "name": "aten::_foreach_add_",
+            "us": 18.645200000001932,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::div",
+            "us": 18.290200000003825,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaEventSynchronize",
+            "us": 17.888600000000224,
+            "calls": 21.0
+          },
+          {
+            "name": "detach",
+            "us": 17.18040000001165,
+            "calls": 41.0
+          },
+          {
+            "name": "aten::batch_norm",
+            "us": 16.817400000002046,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::detach",
+            "us": 15.880199999989781,
+            "calls": 41.0
+          },
+          {
+            "name": "aten::empty_like",
+            "us": 14.203399999996918,
+            "calls": 21.0
+          },
+          {
+            "name": "aten::nll_loss_backward",
+            "us": 14.190600000003542,
+            "calls": 1.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: NllLossBackward0",
+            "us": 13.409599999995407,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 13.297800000025973,
+            "calls": 58.6
+          },
+          {
+            "name": "Activity Buffer Request",
+            "us": 13.09659999999999,
+            "calls": 0.2
+          },
+          {
+            "name": "aten::fill_",
+            "us": 11.339599999994244,
+            "calls": 2.0
+          },
+          {
+            "name": "aten::sum",
+            "us": 11.228800000000046,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
+            "us": 10.722600000017701,
+            "calls": 15.0
+          },
+          {
+            "name": "aten::mean",
+            "us": 10.700199999998585,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::add",
+            "us": 8.756000000004496,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::_log_softmax_backward_data",
+            "us": 7.944799999992393,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::nll_loss_forward",
+            "us": 7.630600000002596,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::_log_softmax",
+            "us": 6.1134000000005475,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaGetErrorString",
+            "us": 5.803000000004727,
+            "calls": 90.0
+          },
+          {
+            "name": "AddBackward0",
+            "us": 5.077000000006228,
+            "calls": 9.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: MeanBackward1",
+            "us": 4.967800000004354,
+            "calls": 1.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: ViewBackward0",
+            "us": 4.889399999998204,
+            "calls": 2.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: LogSoftmaxBackward0",
+            "us": 4.488399999998,
+            "calls": 1.0
+          },
+          {
+            "name": "NllLossBackward0",
+            "us": 4.001399999999921,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaPeekAtLastError",
+            "us": 3.893200000003344,
+            "calls": 60.0
+          },
+          {
+            "name": "aten::expand",
+            "us": 3.0944000000003142,
+            "calls": 1.0
+          },
+          {
+            "name": "LogSoftmaxBackward0",
+            "us": 3.0898000000041064,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::as_strided",
+            "us": 3.0835999999977046,
+            "calls": 3.0
+          },
+          {
+            "name": "aten::empty_strided",
+            "us": 2.8070000000021538,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::reshape",
+            "us": 2.7763999999892577,
+            "calls": 4.0
+          },
+          {
+            "name": "aten::zero_",
+            "us": 2.5928000000010796,
+            "calls": 1.0
+          },
+          {
+            "name": "MeanBackward1",
+            "us": 2.4741999999954714,
+            "calls": 1.0
+          },
+          {
+            "name": "ViewBackward0",
+            "us": 2.190400000003501,
+            "calls": 2.0
+          },
+          {
+            "name": "aten::cross_entropy_loss",
+            "us": 1.6469999999975697,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::log_softmax",
+            "us": 1.567200000005323,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::adaptive_avg_pool2d",
+            "us": 1.1784000000006927,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::ones_like",
+            "us": 1.1078000000001338,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::nll_loss_nd",
+            "us": 1.043600000002698,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::nll_loss",
+            "us": 0.9699999999975262,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::flatten",
+            "us": 0.8818000000002939,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::to",
+            "us": 0.2485999999964406,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::resize_",
+            "us": 0.2341999999996915,
+            "calls": 1.0
+          }
+        ],
+        "tiles": [
+          {
+            "name": "forward_indexed",
+            "us": 17637.461351696402,
+            "calls": 20.0
+          },
+          {
+            "name": "forward",
+            "us": 39.12811545887962,
+            "calls": 1.0
+          },
+          {
+            "name": "backward",
+            "us": 51.15392414154485,
+            "calls": 1.0
+          },
+          {
+            "name": "backward_indexed",
+            "us": 618.3870753739029,
+            "calls": 20.0
+          },
+          {
+            "name": "update_indexed",
+            "us": 1002.3614348028786,
+            "calls": 20.0
+          },
+          {
+            "name": "update",
+            "us": 29.62473896332085,
+            "calls": 1.0
+          }
+        ]
+      },
+      "init_ms": 1929.0273690130562,
+      "vram_mb": 1017.11872
+    },
+    {
+      "config": "cttv2",
+      "batch_size": 32,
+      "epochs": [
+        {
+          "step_ms": 17.966364488571084,
+          "train_loss": 2.348031768798828,
+          "test_error": 87.03
+        }
+      ],
+      "phases_ms": {
+        "forward": 6.593716505449265,
+        "backward": 3.635909000877291,
+        "update": 8.734925999306142
+      },
+      "update_profile": {
+        "gpu_busy_us": 8658.042608642578,
+        "stages_us": {},
+        "kernels": [
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedWeightOutputFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, true, 1, StoredParamLoader, 0>",
+            "us": 4974.694400000001,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, true, true, true, true, true, unsigned long, IndexReaderTransInputIterator<float>, PermuterTransInputIterator<float> >",
+            "us": 1661.8384,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans2D<IndexReaderTransInputIterator<float>, float, true>",
+            "us": 337.8982,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelChoppedTransfer<float, false, 0>",
+            "us": 258.2119999999999,
+            "calls": 13.0
+          },
+          {
+            "stage": "",
+            "name": "kernelChoppedTransfer<float, true, 1>",
+            "us": 245.61580000000004,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "__nv_static_55__5ab3392a_26_rpucuda_transfer_device_cu_f385ae05_750548__ZN3RPU66_GLOBAL__N__5ab3392a_26_rpucuda_transfer_device_cu_f385ae05_75054820kernelDirectDiagReadIfLb1ELb0ELb1EEEvPT_PKS2_PKaiNS_7FastDivEiS2_S2_S2_S2_S2_bS2_S2_P17curandStateXORWOW",
+            "us": 197.48739999999992,
+            "calls": 13.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWOneHotFunctor<float, 0, unsigned int, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, StoredParamLoader, 0>",
+            "us": 195.60580000000007,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, StoredParamLoader, 0>",
+            "us": 138.37619999999998,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKcValuesSingleBlock<float, 512>",
+            "us": 136.2198,
+            "calls": 16.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, false, false, false, unsigned int, EyeInputIterator<float>, float const*>",
+            "us": 134.926,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "Memset",
+            "us": 123.13119999999995,
+            "calls": 48.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans2D<PermuterTransInputIterator<float>, float, true>",
+            "us": 119.07279999999999,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "gen_sequenced<curandStateXORWOW, float, int, &(float curand_uniform_noargs<curandStateXORWOW>(curandStateXORWOW*, int)), rng_config<curandStateXORWOW, (curandOrdering)101> >",
+            "us": 29.152599999999985,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "Memcpy DtoH",
+            "us": 24.013399999999987,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelCreateWeightOutputSignalsUBLMBO64",
+            "us": 15.8138,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, true, float*, float*, unsigned int, unsigned int, plus<void>, float, float, identity>",
+            "us": 13.875599999999995,
+            "calls": 10.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, false, false, unsigned long, EyeInputIterator<float>, float const*>",
+            "us": 11.3858,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceSingleTileKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, float*, float*, int, plus<void>, float, float, identity>",
+            "us": 11.213,
+            "calls": 10.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, plus<void>, NullType, unsigned int, int, false, false, NullType>",
+            "us": 10.963400000000002,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKValues<float>",
+            "us": 6.572800000000003,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanInitKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, int>",
+            "us": 4.198400000000002,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, true, true, unsigned long, float const*, float const*>",
+            "us": 3.9552,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetAbsMax<float, float const*, float const*>",
+            "us": 1.984,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "multi_tensor_apply_kernel<TensorListMetadata<2>, BinaryOpListAlphaFunctor<float, 2, 2, 0>, plus<float>, float>",
+            "us": 1.8366,
+            "calls": 1.0
+          }
+        ],
+        "cuda_api": [
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 7826.154,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 515.9806,
+            "calls": 237.0
+          },
+          {
+            "name": "cudaMemsetAsync",
+            "us": 92.3904,
+            "calls": 43.0
+          },
+          {
+            "name": "cudaMemcpyAsync",
+            "us": 58.137600000000006,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaEventSynchronize",
+            "us": 13.606000000000003,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaMemset2DAsync",
+            "us": 11.723200000000002,
+            "calls": 5.0
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 9.1706,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
+            "us": 7.252800000000003,
+            "calls": 15.0
+          },
+          {
+            "name": "cudaPeekAtLastError",
+            "us": 2.6909999999999963,
+            "calls": 60.0
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 2.1237999999999992,
+            "calls": 15.0
+          }
+        ]
+      },
+      "step_profile": {
+        "gpu_busy_us": 15283.627819824218,
+        "kernels": [
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedWeightOutputFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, true, 1, StoredParamLoader, 0>",
+            "us": 4483.7703999999985,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, true, true, true, true, true, unsigned long, IndexReaderTransInputIterator<float>, PermuterTransInputIterator<float> >",
+            "us": 1625.5214000000008,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelInputBoundManagementBatch<float, IndexReaderTransInputIterator<float> >",
+            "us": 1303.0294000000004,
+            "calls": 46.6
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputManagementBatch<float, IndexReaderTransOutputIterator<float>, true>",
+            "us": 1237.4431999999997,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputBoundManagementBatch<float, PermuterTransOutputIterator<float> >",
+            "us": 769.845,
+            "calls": 46.6
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans2D<IndexReaderTransInputIterator<float>, float, true>",
+            "us": 640.7300000000001,
+            "calls": 40.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x64_nn",
+            "us": 612.2047999999999,
+            "calls": 11.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nt_align1>",
+            "us": 478.77760000000006,
+            "calls": 8.4
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nn_align1>",
+            "us": 346.50680000000006,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_64x64_8x5_nt_align1>",
+            "us": 270.8831999999999,
+            "calls": 9.0
+          },
+          {
+            "stage": "",
+            "name": "kernelChoppedTransfer<float, false, 0>",
+            "us": 257.0911999999999,
+            "calls": 13.0
+          },
+          {
+            "stage": "",
+            "name": "kernelChoppedTransfer<float, true, 1>",
+            "us": 247.02479999999997,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "__nv_static_55__5ab3392a_26_rpucuda_transfer_device_cu_f385ae05_750548__ZN3RPU66_GLOBAL__N__5ab3392a_26_rpucuda_transfer_device_cu_f385ae05_75054820kernelDirectDiagReadIfLb1ELb0ELb1EEEvPT_PKS2_PKaiNS_7FastDivEiS2_S2_S2_S2_S2_bS2_S2_P17curandStateXORWOW",
+            "us": 196.643,
+            "calls": 13.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWOneHotFunctor<float, 0, unsigned int, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, StoredParamLoader, 0>",
+            "us": 196.22679999999997,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans2D<PermuterTransInputIterator<float>, float, true>",
+            "us": 181.6988,
+            "calls": 40.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_64x128_8x5_nt_align1>",
+            "us": 164.8206,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "Memset",
+            "us": 161.65839999999994,
+            "calls": 104.6
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, BinaryFunctor<float, float, float, threshold_kernel_impl<float>(TensorIteratorBase&, float, float)::{lambda(float, float)#1}>, array<char*, 3ul>, false>",
+            "us": 138.8058,
+            "calls": 17.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, StoredParamLoader, 0>",
+            "us": 137.4484,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, false, false, false, unsigned int, EyeInputIterator<float>, float const*>",
+            "us": 136.13719999999998,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKcValuesSingleBlock<float, 512>",
+            "us": 135.47039999999998,
+            "calls": 16.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x32_sliced1x4_nt",
+            "us": 134.67720000000003,
+            "calls": 3.6
+          },
+          {
+            "stage": "",
+            "name": "bn_bw_1C11_kernel_new<float, float, float2, 128, true, 1>",
+            "us": 128.0914,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateScaleValuesAndInitialize<float>",
+            "us": 107.02180000000006,
+            "calls": 26.6
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, CUDAFunctor_add<float>, array<char*, 3ul>, false>",
+            "us": 105.4994,
+            "calls": 16.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x32_nt",
+            "us": 95.52839999999999,
+            "calls": 3.4
+          },
+          {
+            "stage": "",
+            "name": "kernelInputManagementBatch<float, PermuterTransInputIterator<float>, true>",
+            "us": 95.1364,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_64x32_sliced1x4_nt",
+            "us": 78.3622,
+            "calls": 6.2
+          },
+          {
+            "stage": "",
+            "name": "bn_fw_tr_1C11_singleread<float, 512, true, 1, 2, 0>",
+            "us": 68.5762,
+            "calls": 15.0
+          },
+          {
+            "stage": "",
+            "name": "splitKreduce_kernel<32, 16, int, float, float, float, float, false, float, float, float, true, false, false, false>",
+            "us": 63.71860000000002,
+            "calls": 26.4
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x128_nt",
+            "us": 59.43080000000001,
+            "calls": 4.2
+          },
+          {
+            "stage": "",
+            "name": "bn_fw_tr_1C11_kernel_NCHW<float, float, int, 128, true, 1, true>",
+            "us": 55.90439999999999,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelSetConstAlpha<float>",
+            "us": 54.80940000000002,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "bn_bw_1C11_kernel_new<float, float, float2, 32, true, 1>",
+            "us": 52.71099999999999,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, launch_clamp_scalar(TensorIteratorBase&, Scalar, Scalar, ClampLimits)::{lambda()#1}::operator()() {lambda()#7}::operator()() {lambda(float)#1}, array<char*, 2ul>, false>",
+            "us": 51.501599999999996,
+            "calls": 17.0
+          },
+          {
+            "stage": "",
+            "name": "bn_bw_1C11_singleread<float, 512, true, 1, 2, 0>",
+            "us": 49.153200000000005,
+            "calls": 10.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x128_nn",
+            "us": 44.186,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "gen_sequenced<curandStateXORWOW, float, int, &(float curand_uniform_noargs<curandStateXORWOW>(curandStateXORWOW*, int)), rng_config<curandStateXORWOW, (curandOrdering)101> >",
+            "us": 29.222200000000004,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x256_8x4_nt_align1>",
+            "us": 26.7522,
+            "calls": 0.2
+          },
+          {
+            "stage": "",
+            "name": "Memcpy DtoH",
+            "us": 23.8016,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<2, CUDAFunctorOnSelf_add<long>, array<char*, 2ul>, false>",
+            "us": 22.82800000000001,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "copy_kernel<float>",
+            "us": 20.84559999999999,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_32x128_8x5_nt_align1>",
+            "us": 18.247,
+            "calls": 3.0
+          },
+          {
+            "stage": "",
+            "name": "kernelCreateWeightOutputSignalsUBLMBO64",
+            "us": 16.1404,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_nt",
+            "us": 15.110600000000002,
+            "calls": 2.6
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, true, float*, float*, unsigned int, unsigned int, plus<void>, float, float, identity>",
+            "us": 13.811599999999993,
+            "calls": 10.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x32_nn",
+            "us": 13.094399999999998,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x32_8x5_nt_align1>",
+            "us": 13.036999999999997,
+            "calls": 1.8
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, false, false, unsigned long, EyeInputIterator<float>, float const*>",
+            "us": 11.36,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_nn",
+            "us": 11.270399999999999,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceReduceSingleTileKernel<policy_selector_from_types<float, unsigned int, plus<void>, (__determinism_t)1>, float*, float*, int, plus<void>, float, float, identity>",
+            "us": 11.155,
+            "calls": 10.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, plus<void>, NullType, unsigned int, int, false, false, NullType>",
+            "us": 10.8864,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_64x32_sliced1x4_nn",
+            "us": 6.9056,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKValues<float>",
+            "us": 6.483400000000001,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanInitKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, int>",
+            "us": 4.192000000000002,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, true, true, unsigned long, float const*, float const*>",
+            "us": 3.8655999999999997,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_tn",
+            "us": 3.5712,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "reduce_kernel<512, 1, ReduceOp<float, MeanOps<float, float, float, float>, unsigned int, float, 4, 4> >",
+            "us": 3.5136000000000003,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "reduce_kernel<256, 2, ReduceOp<float, func_wrapper_t<float, sum_functor<float, float, float>::operator()(TensorIterator&)::{lambda(float, float)#1}>, unsigned int, float, 4, 4> >",
+            "us": 3.2256,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputManagementBatch<float, float*, true>",
+            "us": 3.0976,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "index_elementwise_kernel<128, 4, gpu_index_kernel<index_kernel_impl<OpaqueType<8> >(TensorIteratorBase&, ArrayRef<long>, ArrayRef<long>)::{lambda(char*, char const*, long)#1}>(TensorIteratorBase&, ArrayRef<long>, ArrayRef<long>, index_kernel_impl<OpaqueType<8> >(TensorIteratorBase&, ArrayRef<long>, ArrayRef<long>)::{lambda(char*, char const*, long)#1} const&, bool)::{lambda(int)#1}>",
+            "us": 2.4194,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelInputManagementAbsMax<float, float const*, true>",
+            "us": 2.2786,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputBoundManagementBatch<float, float*>",
+            "us": 2.1952000000000003,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_gather_kernel<16, long>",
+            "us": 1.9904,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "elementwise_kernel<128, 2, gpu_kernel_impl_nocast<BUnaryFunctor<float, float, float, MulFunctor<float> > >(TensorIteratorBase&, BUnaryFunctor<float, float, float, MulFunctor<float> > const&)::{lambda(int)#1}>",
+            "us": 1.9007999999999998,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetAbsMax<float, float const*, float const*>",
+            "us": 1.8943999999999999,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "multi_tensor_apply_kernel<TensorListMetadata<2>, BinaryOpListAlphaFunctor<float, 2, 2, 0>, plus<float>, float>",
+            "us": 1.8367999999999998,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, FillFunctor<float>, array<char*, 1ul>, false>",
+            "us": 1.741,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "elementwise_kernel<128, 2, gpu_kernel_impl_nocast<CUDAFunctor_add<float> >(TensorIteratorBase&, CUDAFunctor_add<float> const&)::{lambda(int)#1}>",
+            "us": 1.6640000000000001,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelInputManagementAbsMax<float, float const*, false>",
+            "us": 1.5808,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "nll_loss_forward_reduce_cuda_kernel_2d<float, float, long>",
+            "us": 1.5682000000000003,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "nll_loss_backward_reduce_cuda_kernel_2d<float, long>",
+            "us": 1.3891999999999998,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "softmax_warp_forward<float, float, float, 4, true, false, 32>",
+            "us": 1.1583999999999999,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "softmax_warp_backward<float, float, float, 4, true, false, 32>",
+            "us": 1.1132,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "enable_if<!(false), void>::type kernel<int, int, float, float, float, float, false, true, false, false, 8, false, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float>, float> >",
+            "us": 0.43520000000000003,
+            "calls": 0.2
+          }
+        ],
+        "cuda_api": [
+          {
+            "name": "cudaStreamSynchronize",
+            "us": 9155.181799999998,
+            "calls": 47.6
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 1825.5552000000037,
+            "calls": 641.0
+          },
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 1558.1245999999999,
+            "calls": 0.2
+          },
+          {
+            "name": "cudaMemsetAsync",
+            "us": 155.24400000000003,
+            "calls": 59.6
+          },
+          {
+            "name": "cudaMemset2DAsync",
+            "us": 142.4262,
+            "calls": 45.0
+          },
+          {
+            "name": "cudaMemcpyAsync",
+            "us": 77.57579999999997,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaLaunchKernelExC",
+            "us": 63.673,
+            "calls": 26.4
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 41.386600000000016,
+            "calls": 64.0
+          },
+          {
+            "name": "cudaFuncSetAttribute",
+            "us": 34.6402,
+            "calls": 25.0
+          },
+          {
+            "name": "cudaEventSynchronize",
+            "us": 18.47700000000001,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessor",
+            "us": 16.814000000000004,
+            "calls": 24.8
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 10.715399999999999,
+            "calls": 45.4
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
+            "us": 10.335199999999997,
+            "calls": 15.0
+          },
+          {
+            "name": "cudaGetErrorString",
+            "us": 5.562799999999991,
+            "calls": 90.0
+          },
+          {
+            "name": "cudaPeekAtLastError",
+            "us": 3.747799999999997,
+            "calls": 60.0
+          }
+        ],
+        "torch": [
+          {
+            "name": "cudaStreamSynchronize",
+            "us": 9155.181800000024,
+            "calls": 47.6
+          },
+          {
+            "name": "bench_iter",
+            "us": 4121.2700000000095,
+            "calls": 0.2
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 1825.55520000002,
+            "calls": 641.0
+          },
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 1558.367200000002,
+            "calls": 0.4
+          },
+          {
+            "name": "AnalogFunction",
+            "us": 1282.0869999999109,
+            "calls": 21.0
+          },
+          {
+            "name": "AnalogFunctionBackward",
+            "us": 908.6210000000028,
+            "calls": 21.0
+          },
+          {
+            "name": "Optimizer.step#AnalogSGD.step",
+            "us": 852.9770000000302,
+            "calls": 2.0
+          },
+          {
+            "name": "aten::empty",
+            "us": 451.7806000000186,
+            "calls": 222.0
+          },
+          {
+            "name": "aten::cudnn_batch_norm",
+            "us": 284.34999999997007,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::cudnn_batch_norm_backward",
+            "us": 228.50960000000924,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::add_",
+            "us": 219.89459999997706,
+            "calls": 36.0
+          },
+          {
+            "name": "cudaMemsetAsync",
+            "us": 155.24399999999028,
+            "calls": 59.6
+          },
+          {
+            "name": "cudaMemset2DAsync",
+            "us": 142.42619999998766,
+            "calls": 45.0
+          },
+          {
+            "name": "aten::threshold_backward",
+            "us": 114.48800000002556,
+            "calls": 17.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: AnalogFunctionBackward",
+            "us": 101.465200000002,
+            "calls": 21.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: torch::autograd::AccumulateGrad",
+            "us": 96.96880000003402,
+            "calls": 62.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: CudnnBatchNormBackward0",
+            "us": 95.77140000000217,
+            "calls": 20.0
+          },
+          {
+            "name": "cudaMemcpyAsync",
+            "us": 77.57579999999943,
+            "calls": 21.0
+          },
+          {
+            "name": "cuLaunchKernel",
+            "us": 67.17840000000565,
+            "calls": 30.4
+          },
+          {
+            "name": "aten::relu_",
+            "us": 66.85740000001374,
+            "calls": 17.0
+          },
+          {
+            "name": "cudaLaunchKernelExC",
+            "us": 63.673000000009594,
+            "calls": 26.4
+          },
+          {
+            "name": "Optimizer.zero_grad#AnalogSGD.zero_grad",
+            "us": 57.25559999999807,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::clamp_min_",
+            "us": 54.485999999995535,
+            "calls": 17.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: ReluBackward0",
+            "us": 47.214600000009156,
+            "calls": 17.0
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 41.3866000000025,
+            "calls": 64.0
+          },
+          {
+            "name": "torch::autograd::AccumulateGrad",
+            "us": 37.973999999976876,
+            "calls": 62.0
+          },
+          {
+            "name": "aten::view",
+            "us": 37.45040000000195,
+            "calls": 46.0
+          },
+          {
+            "name": "cudaFuncSetAttribute",
+            "us": 34.64020000000137,
+            "calls": 25.0
+          },
+          {
+            "name": "CudnnBatchNormBackward0",
+            "us": 33.006199999996895,
+            "calls": 20.0
+          },
+          {
+            "name": "ReluBackward0",
+            "us": 32.781399999978746,
+            "calls": 17.0
+          },
+          {
+            "name": "aten::new_empty",
+            "us": 31.709399999992844,
+            "calls": 40.0
+          },
+          {
+            "name": "aten::_batch_norm_impl_index",
+            "us": 31.532400000010036,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::index",
+            "us": 24.63060000000012,
+            "calls": 2.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: AddBackward0",
+            "us": 22.431400000000213,
+            "calls": 9.0
+          },
+          {
+            "name": "cudaEventSynchronize",
+            "us": 18.477000000009866,
+            "calls": 21.0
+          },
+          {
+            "name": "aten::batch_norm",
+            "us": 17.657999999993173,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::div",
+            "us": 17.00820000000349,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessor",
+            "us": 16.814000000003396,
+            "calls": 24.8
+          },
+          {
+            "name": "detach",
+            "us": 16.615999999995985,
+            "calls": 41.0
+          },
+          {
+            "name": "aten::detach",
+            "us": 16.007000000001426,
+            "calls": 41.0
+          },
+          {
+            "name": "aten::_foreach_add_",
+            "us": 15.699399999999878,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::nll_loss_backward",
+            "us": 14.212800000000788,
+            "calls": 1.0
+          },
+          {
+            "name": "Activity Buffer Request",
+            "us": 14.136399999999991,
+            "calls": 0.2
+          },
+          {
+            "name": "aten::empty_like",
+            "us": 13.90319999999615,
+            "calls": 21.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: NllLossBackward0",
+            "us": 13.459200000001875,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::fill_",
+            "us": 11.403399999994326,
+            "calls": 2.0
+          },
+          {
+            "name": "aten::sum",
+            "us": 11.182799999997588,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 10.715400000010892,
+            "calls": 45.4
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
+            "us": 10.335199999991891,
+            "calls": 15.0
+          },
+          {
+            "name": "aten::mean",
+            "us": 9.804799999999341,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::add",
+            "us": 8.421200000003955,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::_log_softmax_backward_data",
+            "us": 7.999400000001697,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::nll_loss_forward",
+            "us": 7.487800000001334,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::_log_softmax",
+            "us": 6.2835999999984775,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaGetErrorString",
+            "us": 5.562800000000152,
+            "calls": 90.0
+          },
+          {
+            "name": "AddBackward0",
+            "us": 5.134199999997873,
+            "calls": 9.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: ViewBackward0",
+            "us": 5.11160000000018,
+            "calls": 2.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: MeanBackward1",
+            "us": 4.947800000006464,
+            "calls": 1.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: LogSoftmaxBackward0",
+            "us": 4.394000000004598,
+            "calls": 1.0
+          },
+          {
+            "name": "NllLossBackward0",
+            "us": 4.071799999999348,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaPeekAtLastError",
+            "us": 3.7478000000017344,
+            "calls": 60.0
+          },
+          {
+            "name": "aten::expand",
+            "us": 3.1322000000018306,
+            "calls": 1.0
+          },
+          {
+            "name": "LogSoftmaxBackward0",
+            "us": 3.0555999999953203,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::as_strided",
+            "us": 2.9811999999982275,
+            "calls": 3.0
+          },
+          {
+            "name": "aten::empty_strided",
+            "us": 2.887600000004022,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::reshape",
+            "us": 2.680599999997469,
+            "calls": 4.0
+          },
+          {
+            "name": "MeanBackward1",
+            "us": 2.6805999999960477,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::zero_",
+            "us": 2.661000000001877,
+            "calls": 1.0
+          },
+          {
+            "name": "ViewBackward0",
+            "us": 2.2522000000022673,
+            "calls": 2.0
+          },
+          {
+            "name": "aten::cross_entropy_loss",
+            "us": 1.9537999999945896,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::log_softmax",
+            "us": 1.4208000000002357,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::ones_like",
+            "us": 1.135999999998603,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::adaptive_avg_pool2d",
+            "us": 1.1016000000036001,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::nll_loss_nd",
+            "us": 1.0876000000031127,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::flatten",
+            "us": 0.8874000000034357,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::nll_loss",
+            "us": 0.8840000000000146,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::to",
+            "us": 0.25060000000048605,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::resize_",
+            "us": 0.22659999999759747,
+            "calls": 1.0
+          }
+        ],
+        "tiles": [
+          {
+            "name": "forward_indexed",
+            "us": 13232.69597516628,
+            "calls": 20.0
+          },
+          {
+            "name": "forward",
+            "us": 37.00251458212733,
+            "calls": 1.0
+          },
+          {
+            "name": "backward",
+            "us": 49.88187167327851,
+            "calls": 1.0
+          },
+          {
+            "name": "backward_indexed",
+            "us": 622.3079343908466,
+            "calls": 20.0
+          },
+          {
+            "name": "update_indexed",
+            "us": 1020.8532979595475,
+            "calls": 20.0
+          },
+          {
+            "name": "update",
+            "us": 29.45978892967105,
+            "calls": 1.0
+          }
+        ]
+      },
+      "init_ms": 1413.0749040050432,
+      "vram_mb": 910.163968
+    },
+    {
+      "config": "ttv2",
+      "batch_size": 32,
+      "epochs": [
+        {
+          "step_ms": 18.43537302005903,
+          "train_loss": 2.3615658569335936,
+          "test_error": 91.62
+        }
+      ],
+      "phases_ms": {
+        "forward": 9.294511488405988,
+        "backward": 3.604044992243871,
+        "update": 6.273310020333156
+      },
+      "update_profile": {
+        "gpu_busy_us": 6001.953399658203,
+        "stages_us": {},
+        "kernels": [
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedWeightOutputFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, true, 0, StoredParamLoader, 0>",
+            "us": 2497.1172000000006,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, true, true, true, true, true, unsigned long, IndexReaderTransInputIterator<float>, PermuterTransInputIterator<float> >",
+            "us": 1544.4663999999998,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWOneHotFunctor<float, 0, unsigned int, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, StoredParamLoader, 0>",
+            "us": 372.20880000000017,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans2D<IndexReaderTransInputIterator<float>, float, true>",
+            "us": 339.63220000000007,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelChoppedTransfer<float, false, 0>",
+            "us": 257.97540000000004,
+            "calls": 13.0
+          },
+          {
+            "stage": "",
+            "name": "kernelChoppedTransfer<float, true, 0>",
+            "us": 246.58239999999995,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "__nv_static_55__5ab3392a_26_rpucuda_transfer_device_cu_f385ae05_750548__ZN3RPU66_GLOBAL__N__5ab3392a_26_rpucuda_transfer_device_cu_f385ae05_75054820kernelDirectDiagReadIfLb1ELb0ELb0EEEvPT_PKS2_PKaiNS_7FastDivEiS2_S2_S2_S2_S2_bS2_S2_P17curandStateXORWOW",
+            "us": 172.76399999999998,
+            "calls": 13.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, false, false, false, unsigned int, EyeInputIterator<float>, float const*>",
+            "us": 156.12300000000002,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKcValuesSingleBlock<float, 512>",
+            "us": 145.33879999999994,
+            "calls": 16.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans2D<PermuterTransInputIterator<float>, float, true>",
+            "us": 118.38900000000004,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "Memset",
+            "us": 102.3956,
+            "calls": 26.0
+          },
+          {
+            "stage": "",
+            "name": "kernelCreateWeightOutputSignalsUBLMBO64",
+            "us": 19.757200000000005,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, plus<void>, NullType, unsigned int, int, false, false, NullType>",
+            "us": 10.8736,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKValues<float>",
+            "us": 6.521800000000002,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanInitKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, int>",
+            "us": 4.249600000000002,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, true, true, unsigned long, float const*, float const*>",
+            "us": 3.7312,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetAbsMax<float, float const*, float const*>",
+            "us": 1.9649999999999999,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "multi_tensor_apply_kernel<TensorListMetadata<2>, BinaryOpListAlphaFunctor<float, 2, 2, 0>, plus<float>, float>",
+            "us": 1.8622,
+            "calls": 1.0
+          }
+        ],
+        "cuda_api": [
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 5245.5522,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 431.8101999999997,
+            "calls": 196.0
+          },
+          {
+            "name": "cudaMemsetAsync",
+            "us": 49.66880000000001,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaMemset2DAsync",
+            "us": 11.096599999999999,
+            "calls": 5.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
+            "us": 2.8592,
+            "calls": 5.0
+          },
+          {
+            "name": "cudaPeekAtLastError",
+            "us": 0.9299999999999999,
+            "calls": 20.0
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 0.9038,
+            "calls": 5.0
+          }
+        ]
+      },
+      "step_profile": {
+        "gpu_busy_us": 15208.11668701172,
+        "kernels": [
+          {
+            "stage": "",
+            "name": "kernelUpdateWBatchSharedWeightOutputFunctor<float, 0, unsigned long, true, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, true, 0, StoredParamLoader, 0>",
+            "us": 2478.0009999999993,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelInputBoundManagementBatch<float, IndexReaderTransInputIterator<float> >",
+            "us": 1844.610600000001,
+            "calls": 56.6
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputBoundManagementBatch<float, PermuterTransOutputIterator<float> >",
+            "us": 1600.8576000000003,
+            "calls": 56.6
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, true, true, true, true, true, unsigned long, IndexReaderTransInputIterator<float>, PermuterTransInputIterator<float> >",
+            "us": 1535.7884000000006,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputManagementBatch<float, IndexReaderTransOutputIterator<float>, true>",
+            "us": 1239.9952000000008,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nt_align1>",
+            "us": 777.3732000000001,
+            "calls": 14.6
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans2D<IndexReaderTransInputIterator<float>, float, true>",
+            "us": 642.5563999999996,
+            "calls": 40.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x64_nn",
+            "us": 627.9510000000002,
+            "calls": 11.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_64x64_8x5_nt_align1>",
+            "us": 494.52160000000003,
+            "calls": 14.4
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateWOneHotFunctor<float, 0, unsigned int, true, UpdateFunctorSoftBoundsReferenceAdd<float, false>, 1, StoredParamLoader, 0>",
+            "us": 370.5398000000002,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nn_align1>",
+            "us": 340.3884,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelChoppedTransfer<float, false, 0>",
+            "us": 256.5217999999999,
+            "calls": 13.0
+          },
+          {
+            "stage": "",
+            "name": "kernelChoppedTransfer<float, true, 0>",
+            "us": 245.29539999999997,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x32_sliced1x4_nt",
+            "us": 227.619,
+            "calls": 5.4
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_64x128_8x5_nt_align1>",
+            "us": 189.1732,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelMaximizeBatchTrans2D<PermuterTransInputIterator<float>, float, true>",
+            "us": 181.64120000000008,
+            "calls": 40.0
+          },
+          {
+            "stage": "",
+            "name": "__nv_static_55__5ab3392a_26_rpucuda_transfer_device_cu_f385ae05_750548__ZN3RPU66_GLOBAL__N__5ab3392a_26_rpucuda_transfer_device_cu_f385ae05_75054820kernelDirectDiagReadIfLb1ELb0ELb0EEEvPT_PKS2_PKaiNS_7FastDivEiS2_S2_S2_S2_S2_bS2_S2_P17curandStateXORWOW",
+            "us": 171.8414,
+            "calls": 13.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, false, false, false, unsigned int, EyeInputIterator<float>, float const*>",
+            "us": 155.66980000000004,
+            "calls": 21.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKcValuesSingleBlock<float, 512>",
+            "us": 144.38500000000005,
+            "calls": 16.0
+          },
+          {
+            "stage": "",
+            "name": "Memset",
+            "us": 144.0275999999999,
+            "calls": 94.8
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, BinaryFunctor<float, float, float, threshold_kernel_impl<float>(TensorIteratorBase&, float, float)::{lambda(float, float)#1}>, array<char*, 3ul>, false>",
+            "us": 139.6228,
+            "calls": 17.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x32_nt",
+            "us": 137.6596,
+            "calls": 3.8
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateScaleValuesAndInitialize<float>",
+            "us": 135.64260000000002,
+            "calls": 36.6
+          },
+          {
+            "stage": "",
+            "name": "bn_bw_1C11_kernel_new<float, float, float2, 128, true, 1>",
+            "us": 128.3538,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, CUDAFunctor_add<float>, array<char*, 3ul>, false>",
+            "us": 107.2074,
+            "calls": 16.0
+          },
+          {
+            "stage": "",
+            "name": "kernelInputManagementBatch<float, PermuterTransInputIterator<float>, true>",
+            "us": 95.1308,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "bn_fw_tr_1C11_singleread<float, 512, true, 1, 2, 0>",
+            "us": 69.33760000000001,
+            "calls": 15.0
+          },
+          {
+            "stage": "",
+            "name": "splitKreduce_kernel<32, 16, int, float, float, float, float, false, float, float, float, true, false, false, false>",
+            "us": 61.5816,
+            "calls": 24.2
+          },
+          {
+            "stage": "",
+            "name": "bn_fw_tr_1C11_kernel_NCHW<float, float, int, 128, true, 1, true>",
+            "us": 56.2826,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelSetConstAlpha<float>",
+            "us": 54.855000000000004,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "bn_bw_1C11_kernel_new<float, float, float2, 32, true, 1>",
+            "us": 54.1186,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x256_8x4_nt_align1>",
+            "us": 52.1798,
+            "calls": 0.4
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, launch_clamp_scalar(TensorIteratorBase&, Scalar, Scalar, ClampLimits)::{lambda()#1}::operator()() {lambda()#7}::operator()() {lambda(float)#1}, array<char*, 2ul>, false>",
+            "us": 51.782199999999975,
+            "calls": 17.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x128_nt",
+            "us": 49.6388,
+            "calls": 2.2
+          },
+          {
+            "stage": "",
+            "name": "bn_bw_1C11_singleread<float, 512, true, 1, 2, 0>",
+            "us": 49.465999999999994,
+            "calls": 10.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_64x32_sliced1x4_nt",
+            "us": 44.915800000000004,
+            "calls": 2.2
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x128_nn",
+            "us": 44.04559999999999,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_nt",
+            "us": 26.439,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<2, CUDAFunctorOnSelf_add<long>, array<char*, 2ul>, false>",
+            "us": 22.90620000000001,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "copy_kernel<float>",
+            "us": 20.98039999999998,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "kernelCreateWeightOutputSignalsUBLMBO64",
+            "us": 19.533199999999997,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x32_nn",
+            "us": 13.049600000000002,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_32x128_8x5_nt_align1>",
+            "us": 12.268800000000002,
+            "calls": 1.8
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_nn",
+            "us": 11.302600000000002,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, plus<void>, NullType, unsigned int, int, false, false, NullType>",
+            "us": 10.8484,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_64x32_sliced1x4_nn",
+            "us": 6.9766,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x32_8x5_nt_align1>",
+            "us": 6.7268,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetScaleAndKValues<float>",
+            "us": 6.4898000000000025,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "DeviceScanInitKernel<policy_selector_from_types<int*, unsigned int*, int, unsigned int, plus<void>, false>, int*, unsigned int*, ScanTileState<int, true>, int>",
+            "us": 4.236600000000001,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUpdateGetCountsBatch_SimpleLoop2<float, false, false, true, true, true, unsigned long, float const*, float const*>",
+            "us": 3.7634,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_tn",
+            "us": 3.5648000000000004,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "reduce_kernel<512, 1, ReduceOp<float, MeanOps<float, float, float, float>, unsigned int, float, 4, 4> >",
+            "us": 3.5200000000000005,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputManagementBatch<float, float*, true>",
+            "us": 3.2640000000000002,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "reduce_kernel<256, 2, ReduceOp<float, func_wrapper_t<float, sum_functor<float, float, float>::operator()(TensorIterator&)::{lambda(float, float)#1}>, unsigned int, float, 4, 4> >",
+            "us": 3.2384,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "index_elementwise_kernel<128, 4, gpu_index_kernel<index_kernel_impl<OpaqueType<8> >(TensorIteratorBase&, ArrayRef<long>, ArrayRef<long>)::{lambda(char*, char const*, long)#1}>(TensorIteratorBase&, ArrayRef<long>, ArrayRef<long>, index_kernel_impl<OpaqueType<8> >(TensorIteratorBase&, ArrayRef<long>, ArrayRef<long>)::{lambda(char*, char const*, long)#1} const&, bool)::{lambda(int)#1}>",
+            "us": 2.3872,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelInputManagementAbsMax<float, float const*, true>",
+            "us": 2.2336,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelOutputBoundManagementBatch<float, float*>",
+            "us": 2.1058,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_gather_kernel<16, long>",
+            "us": 1.9716,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "elementwise_kernel<128, 2, gpu_kernel_impl_nocast<BUnaryFunctor<float, float, float, MulFunctor<float> > >(TensorIteratorBase&, BUnaryFunctor<float, float, float, MulFunctor<float> > const&)::{lambda(int)#1}>",
+            "us": 1.9072,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelUMGetAbsMax<float, float const*, float const*>",
+            "us": 1.907,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "multi_tensor_apply_kernel<TensorListMetadata<2>, BinaryOpListAlphaFunctor<float, 2, 2, 0>, plus<float>, float>",
+            "us": 1.8496000000000001,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, FillFunctor<float>, array<char*, 1ul>, false>",
+            "us": 1.7536,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "elementwise_kernel<128, 2, gpu_kernel_impl_nocast<CUDAFunctor_add<float> >(TensorIteratorBase&, CUDAFunctor_add<float> const&)::{lambda(int)#1}>",
+            "us": 1.6704,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "nll_loss_forward_reduce_cuda_kernel_2d<float, float, long>",
+            "us": 1.5746000000000002,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "kernelInputManagementAbsMax<float, float const*, false>",
+            "us": 1.5681999999999998,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "nll_loss_backward_reduce_cuda_kernel_2d<float, long>",
+            "us": 1.3698000000000001,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "gemvNSP_kernel<float, float, float, float, 1, 32, 4, 1024, false, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float>, float> >",
+            "us": 1.3695999999999997,
+            "calls": 0.6
+          },
+          {
+            "stage": "",
+            "name": "enable_if<!(false), void>::type kernel<int, int, float, float, float, float, false, true, false, false, 8, false, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float>, float> >",
+            "us": 1.3122,
+            "calls": 0.6
+          },
+          {
+            "stage": "",
+            "name": "gemvNSP_kernel<float, float, float, float, 1, 16, 4, 1024, false, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float const>, cublasGemvTensorStridedBatched<float>, float> >",
+            "us": 1.184,
+            "calls": 0.6
+          },
+          {
+            "stage": "",
+            "name": "softmax_warp_forward<float, float, float, 4, true, false, 32>",
+            "us": 1.1518,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "softmax_warp_backward<float, float, float, 4, true, false, 32>",
+            "us": 1.1138,
+            "calls": 1.0
+          }
+        ],
+        "cuda_api": [
+          {
+            "name": "cudaStreamSynchronize",
+            "us": 9577.934799999994,
+            "calls": 57.6
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 1786.941599999996,
+            "calls": 629.2
+          },
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 1085.776,
+            "calls": 0.2
+          },
+          {
+            "name": "cudaMemset2DAsync",
+            "us": 145.2364,
+            "calls": 45.0
+          },
+          {
+            "name": "cudaMemsetAsync",
+            "us": 123.47599999999993,
+            "calls": 49.8
+          },
+          {
+            "name": "cudaLaunchKernelExC",
+            "us": 58.56120000000004,
+            "calls": 24.2
+          },
+          {
+            "name": "cudaFuncSetAttribute",
+            "us": 34.792,
+            "calls": 25.0
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 33.81020000000001,
+            "calls": 53.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessor",
+            "us": 15.272200000000003,
+            "calls": 21.6
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 10.809199999999988,
+            "calls": 46.2
+          },
+          {
+            "name": "cudaGetErrorString",
+            "us": 5.7311999999999905,
+            "calls": 90.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
+            "us": 3.8045999999999993,
+            "calls": 5.0
+          },
+          {
+            "name": "cudaFuncGetAttributes",
+            "us": 1.6413999999999997,
+            "calls": 0.6
+          },
+          {
+            "name": "cudaPeekAtLastError",
+            "us": 1.2683999999999993,
+            "calls": 20.0
+          }
+        ],
+        "torch": [
+          {
+            "name": "cudaStreamSynchronize",
+            "us": 9577.934799999988,
+            "calls": 57.6
+          },
+          {
+            "name": "bench_iter",
+            "us": 4077.3036000000197,
+            "calls": 0.2
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 1786.9415999999103,
+            "calls": 629.2
+          },
+          {
+            "name": "AnalogFunction",
+            "us": 1465.92279999999,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 1086.040400000001,
+            "calls": 0.4
+          },
+          {
+            "name": "AnalogFunctionBackward",
+            "us": 881.3558000000245,
+            "calls": 21.0
+          },
+          {
+            "name": "Optimizer.step#AnalogSGD.step",
+            "us": 726.0932000000557,
+            "calls": 2.0
+          },
+          {
+            "name": "aten::empty",
+            "us": 441.4986000000039,
+            "calls": 222.0
+          },
+          {
+            "name": "aten::cudnn_batch_norm",
+            "us": 285.7118000000134,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::add_",
+            "us": 221.0828000000206,
+            "calls": 36.0
+          },
+          {
+            "name": "aten::cudnn_batch_norm_backward",
+            "us": 216.628599999948,
+            "calls": 20.0
+          },
+          {
+            "name": "cudaMemset2DAsync",
+            "us": 145.2363999999946,
+            "calls": 45.0
+          },
+          {
+            "name": "cudaMemsetAsync",
+            "us": 123.47600000000575,
+            "calls": 49.8
+          },
+          {
+            "name": "aten::threshold_backward",
+            "us": 113.86520000000091,
+            "calls": 17.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: AnalogFunctionBackward",
+            "us": 101.46839999999938,
+            "calls": 21.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: torch::autograd::AccumulateGrad",
+            "us": 96.97159999998257,
+            "calls": 62.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: CudnnBatchNormBackward0",
+            "us": 94.31900000000242,
+            "calls": 20.0
+          },
+          {
+            "name": "cuLaunchKernel",
+            "us": 85.25940000001322,
+            "calls": 41.2
+          },
+          {
+            "name": "aten::relu_",
+            "us": 67.13259999999866,
+            "calls": 17.0
+          },
+          {
+            "name": "Optimizer.zero_grad#AnalogSGD.zero_grad",
+            "us": 61.17479999999996,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaLaunchKernelExC",
+            "us": 58.56119999999455,
+            "calls": 24.2
+          },
+          {
+            "name": "aten::clamp_min_",
+            "us": 54.741600000001725,
+            "calls": 17.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: ReluBackward0",
+            "us": 45.981600000007894,
+            "calls": 17.0
+          },
+          {
+            "name": "aten::view",
+            "us": 37.92920000000311,
+            "calls": 46.0
+          },
+          {
+            "name": "torch::autograd::AccumulateGrad",
+            "us": 37.35980000001437,
+            "calls": 62.0
+          },
+          {
+            "name": "cudaFuncSetAttribute",
+            "us": 34.79199999999628,
+            "calls": 25.0
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 33.81020000000385,
+            "calls": 53.0
+          },
+          {
+            "name": "CudnnBatchNormBackward0",
+            "us": 32.28980000000884,
+            "calls": 20.0
+          },
+          {
+            "name": "ReluBackward0",
+            "us": 32.016199999997845,
+            "calls": 17.0
+          },
+          {
+            "name": "aten::_batch_norm_impl_index",
+            "us": 31.745800000002827,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::new_empty",
+            "us": 31.164799999979937,
+            "calls": 40.0
+          },
+          {
+            "name": "aten::index",
+            "us": 26.975200000004463,
+            "calls": 2.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: AddBackward0",
+            "us": 21.45499999999447,
+            "calls": 9.0
+          },
+          {
+            "name": "aten::batch_norm",
+            "us": 17.119799999993052,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::_foreach_add_",
+            "us": 16.70759999999682,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::div",
+            "us": 16.37640000000174,
+            "calls": 1.0
+          },
+          {
+            "name": "detach",
+            "us": 16.35799999998344,
+            "calls": 41.0
+          },
+          {
+            "name": "aten::detach",
+            "us": 15.786800000024595,
+            "calls": 41.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessor",
+            "us": 15.272199999993882,
+            "calls": 21.6
+          },
+          {
+            "name": "aten::empty_like",
+            "us": 14.215000000011695,
+            "calls": 21.0
+          },
+          {
+            "name": "Activity Buffer Request",
+            "us": 14.072399999999993,
+            "calls": 0.2
+          },
+          {
+            "name": "aten::nll_loss_backward",
+            "us": 13.503200000003563,
+            "calls": 1.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: NllLossBackward0",
+            "us": 12.854400000003443,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::fill_",
+            "us": 11.102799999998387,
+            "calls": 2.0
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 10.80920000001836,
+            "calls": 46.2
+          },
+          {
+            "name": "aten::sum",
+            "us": 10.566000000000713,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::mean",
+            "us": 9.776600000001054,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::add",
+            "us": 8.580599999996775,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::nll_loss_forward",
+            "us": 7.772399999999107,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::_log_softmax_backward_data",
+            "us": 7.602400000002308,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::_log_softmax",
+            "us": 6.475800000002346,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaGetErrorString",
+            "us": 5.731200000006561,
+            "calls": 90.0
+          },
+          {
+            "name": "AddBackward0",
+            "us": 4.961000000005515,
+            "calls": 9.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: ViewBackward0",
+            "us": 4.692600000001039,
+            "calls": 2.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: MeanBackward1",
+            "us": 4.372400000003836,
+            "calls": 1.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: LogSoftmaxBackward0",
+            "us": 4.195800000001691,
+            "calls": 1.0
+          },
+          {
+            "name": "NllLossBackward0",
+            "us": 3.8913999999989755,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
+            "us": 3.8045999999947524,
+            "calls": 5.0
+          },
+          {
+            "name": "aten::as_strided",
+            "us": 3.091200000000174,
+            "calls": 3.0
+          },
+          {
+            "name": "aten::expand",
+            "us": 3.0584000000031666,
+            "calls": 1.0
+          },
+          {
+            "name": "LogSoftmaxBackward0",
+            "us": 2.9873999999963416,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::empty_strided",
+            "us": 2.8375999999992927,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::reshape",
+            "us": 2.664200000000767,
+            "calls": 4.0
+          },
+          {
+            "name": "aten::zero_",
+            "us": 2.416599999997197,
+            "calls": 1.0
+          },
+          {
+            "name": "MeanBackward1",
+            "us": 2.2499999999970894,
+            "calls": 1.0
+          },
+          {
+            "name": "ViewBackward0",
+            "us": 2.192599999997765,
+            "calls": 2.0
+          },
+          {
+            "name": "aten::cross_entropy_loss",
+            "us": 1.6788000000018655,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaFuncGetAttributes",
+            "us": 1.6413999999967928,
+            "calls": 0.6
+          },
+          {
+            "name": "aten::log_softmax",
+            "us": 1.5895999999971537,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaPeekAtLastError",
+            "us": 1.268399999990288,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::adaptive_avg_pool2d",
+            "us": 1.1480000000014114,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::nll_loss_nd",
+            "us": 1.1242000000031112,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::ones_like",
+            "us": 1.122200000005614,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::flatten",
+            "us": 0.9296000000002096,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::nll_loss",
+            "us": 0.869800000000032,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::to",
+            "us": 0.25239999999866997,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::resize_",
+            "us": 0.21619999999966238,
+            "calls": 1.0
+          }
+        ],
+        "tiles": [
+          {
+            "name": "forward_indexed",
+            "us": 13081.887275329791,
+            "calls": 20.0
+          },
+          {
+            "name": "forward",
+            "us": 37.118969194125384,
+            "calls": 1.0
+          },
+          {
+            "name": "backward",
+            "us": 49.23392960336059,
+            "calls": 1.0
+          },
+          {
+            "name": "backward_indexed",
+            "us": 614.5806607673876,
+            "calls": 20.0
+          },
+          {
+            "name": "update_indexed",
+            "us": 771.6122060082853,
+            "calls": 20.0
+          },
+          {
+            "name": "update",
+            "us": 23.34092278033495,
+            "calls": 1.0
+          }
+        ]
+      },
+      "init_ms": 1342.9837609874085,
+      "vram_mb": 910.163968
+    },
+    {
+      "config": "fp",
+      "batch_size": 32,
+      "epochs": [
+        {
+          "step_ms": 7.191976937132755,
+          "train_loss": 0.06885210990905762,
+          "test_error": 29.610000000000003
+        }
+      ],
+      "phases_ms": {
+        "forward": 2.353818475967273,
+        "backward": 3.1274954963009804,
+        "update": 2.7798929950222373
+      },
+      "update_profile": {
+        "gpu_busy_us": 2549.528387451172,
+        "stages_us": {},
+        "kernels": [
+          {
+            "stage": "",
+            "name": "kernelCopyWithIterator<float*, IndexReaderTransInputIterator<float> >",
+            "us": 792.8537999999999,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x64_tn",
+            "us": 652.9156000000003,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_64x32_sliced1x4_tn",
+            "us": 489.1186000000001,
+            "calls": 6.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x128_tn",
+            "us": 381.96999999999997,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelPermute132Bias<float>",
+            "us": 178.4418,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "splitKreduce_kernel<32, 16, int, float, float, float, float, false, float, float, float, true, false, false, false>",
+            "us": 23.7442,
+            "calls": 9.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_tn",
+            "us": 16.973599999999998,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "Memset",
+            "us": 8.2496,
+            "calls": 12.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nt_align1>",
+            "us": 3.4944,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "multi_tensor_apply_kernel<TensorListMetadata<2>, BinaryOpListAlphaFunctor<float, 2, 2, 0>, plus<float>, float>",
+            "us": 1.7668,
+            "calls": 1.0
+          }
+        ],
+        "cuda_api": [
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 2125.0728,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 137.4316,
+            "calls": 61.0
+          },
+          {
+            "name": "cudaMemsetAsync",
+            "us": 22.5956,
+            "calls": 12.0
+          },
+          {
+            "name": "cudaLaunchKernelExC",
+            "us": 20.151999999999997,
+            "calls": 9.0
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 7.744800000000002,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessor",
+            "us": 4.029200000000001,
+            "calls": 10.0
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 0.361,
+            "calls": 1.0
+          }
+        ]
+      },
+      "step_profile": {
+        "gpu_busy_us": 7066.9878601074215,
+        "kernels": [
+          {
+            "stage": "",
+            "name": "kernelCopyWithIterator<float*, IndexReaderTransInputIterator<float> >",
+            "us": 1500.0979999999993,
+            "calls": 40.0
+          },
+          {
+            "stage": "",
+            "name": "kernelCopyWithIterator<IndexReaderTransOutputIterator<float>, float const*>",
+            "us": 808.5600000000002,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x64_tn",
+            "us": 648.309,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x64_nn",
+            "us": 644.6614,
+            "calls": 11.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_64x32_sliced1x4_tn",
+            "us": 488.6532,
+            "calls": 6.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nt_align1>",
+            "us": 474.6108000000001,
+            "calls": 8.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x128_tn",
+            "us": 381.5538000000001,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "kernelPermute132Bias<float>",
+            "us": 371.9202000000006,
+            "calls": 60.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nn_align1>",
+            "us": 335.2298,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_64x64_8x5_nt_align1>",
+            "us": 218.13400000000001,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_64x128_8x5_nt_align1>",
+            "us": 173.17380000000003,
+            "calls": 4.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, BinaryFunctor<float, float, float, threshold_kernel_impl<float>(TensorIteratorBase&, float, float)::{lambda(float, float)#1}>, array<char*, 3ul>, false>",
+            "us": 131.80419999999998,
+            "calls": 17.0
+          },
+          {
+            "stage": "",
+            "name": "bn_bw_1C11_kernel_new<float, float, float2, 128, true, 1>",
+            "us": 126.87520000000002,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, CUDAFunctor_add<float>, array<char*, 3ul>, false>",
+            "us": 109.4742,
+            "calls": 16.0
+          },
+          {
+            "stage": "",
+            "name": "bn_fw_tr_1C11_singleread<float, 512, true, 1, 2, 0>",
+            "us": 72.4034,
+            "calls": 15.0
+          },
+          {
+            "stage": "",
+            "name": "kernelSetConstAlpha<float>",
+            "us": 60.55120000000001,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "bn_fw_tr_1C11_kernel_NCHW<float, float, int, 128, true, 1, true>",
+            "us": 55.22640000000001,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "bn_bw_1C11_kernel_new<float, float, float2, 32, true, 1>",
+            "us": 53.415,
+            "calls": 5.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, launch_clamp_scalar(TensorIteratorBase&, Scalar, Scalar, ClampLimits)::{lambda()#1}::operator()() {lambda()#7}::operator()() {lambda(float)#1}, array<char*, 2ul>, false>",
+            "us": 52.243799999999986,
+            "calls": 17.0
+          },
+          {
+            "stage": "",
+            "name": "bn_bw_1C11_singleread<float, 512, true, 1, 2, 0>",
+            "us": 49.83779999999999,
+            "calls": 10.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x128_nn",
+            "us": 47.40560000000001,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "splitKreduce_kernel<32, 16, int, float, float, float, float, false, float, float, float, true, false, false, false>",
+            "us": 45.012600000000006,
+            "calls": 16.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x128_nt",
+            "us": 43.898399999999995,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x32_nt",
+            "us": 36.1476,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<2, CUDAFunctorOnSelf_add<long>, array<char*, 2ul>, false>",
+            "us": 25.658400000000007,
+            "calls": 20.0
+          },
+          {
+            "stage": "",
+            "name": "Memset",
+            "us": 20.95459999999996,
+            "calls": 26.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_tn",
+            "us": 20.4036,
+            "calls": 3.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_128x32_nn",
+            "us": 13.190400000000002,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_nn",
+            "us": 11.0592,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_32x32_sliced1x4_nt",
+            "us": 8.0768,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "Kernel2<cutlass_80_simt_sgemm_128x32_8x5_nt_align1>",
+            "us": 7.3024000000000004,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "ampere_sgemm_64x32_sliced1x4_nn",
+            "us": 6.8994,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "reduce_kernel<512, 1, ReduceOp<float, MeanOps<float, float, float, float>, unsigned int, float, 4, 4> >",
+            "us": 3.6735999999999995,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "reduce_kernel<256, 2, ReduceOp<float, func_wrapper_t<float, sum_functor<float, float, float>::operator()(TensorIterator&)::{lambda(float, float)#1}>, unsigned int, float, 4, 4> >",
+            "us": 3.3024,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_gather_kernel<16, long>",
+            "us": 2.528,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "index_elementwise_kernel<128, 4, gpu_index_kernel<index_kernel_impl<OpaqueType<8> >(TensorIteratorBase&, ArrayRef<long>, ArrayRef<long>)::{lambda(char*, char const*, long)#1}>(TensorIteratorBase&, ArrayRef<long>, ArrayRef<long>, index_kernel_impl<OpaqueType<8> >(TensorIteratorBase&, ArrayRef<long>, ArrayRef<long>)::{lambda(char*, char const*, long)#1} const&, bool)::{lambda(int)#1}>",
+            "us": 2.3487999999999998,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "elementwise_kernel<128, 2, gpu_kernel_impl_nocast<BUnaryFunctor<float, float, float, MulFunctor<float> > >(TensorIteratorBase&, BUnaryFunctor<float, float, float, MulFunctor<float> > const&)::{lambda(int)#1}>",
+            "us": 1.9072,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "multi_tensor_apply_kernel<TensorListMetadata<2>, BinaryOpListAlphaFunctor<float, 2, 2, 0>, plus<float>, float>",
+            "us": 1.8498,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "vectorized_elementwise_kernel<4, FillFunctor<float>, array<char*, 1ul>, false>",
+            "us": 1.7792000000000001,
+            "calls": 2.0
+          },
+          {
+            "stage": "",
+            "name": "elementwise_kernel<128, 2, gpu_kernel_impl_nocast<CUDAFunctor_add<float> >(TensorIteratorBase&, CUDAFunctor_add<float> const&)::{lambda(int)#1}>",
+            "us": 1.6764,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "nll_loss_forward_reduce_cuda_kernel_2d<float, float, long>",
+            "us": 1.581,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "nll_loss_backward_reduce_cuda_kernel_2d<float, long>",
+            "us": 1.3506,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "softmax_warp_forward<float, float, float, 4, true, false, 32>",
+            "us": 1.152,
+            "calls": 1.0
+          },
+          {
+            "stage": "",
+            "name": "softmax_warp_backward<float, float, float, 4, true, false, 32>",
+            "us": 1.0946,
+            "calls": 1.0
+          }
+        ],
+        "cuda_api": [
+          {
+            "name": "cudaLaunchKernel",
+            "us": 1030.4772000000007,
+            "calls": 305.0
+          },
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 860.5773999999999,
+            "calls": 0.2
+          },
+          {
+            "name": "cudaMemsetAsync",
+            "us": 81.53479999999999,
+            "calls": 26.0
+          },
+          {
+            "name": "cudaLaunchKernelExC",
+            "us": 49.699799999999996,
+            "calls": 16.0
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 34.78420000000001,
+            "calls": 42.0
+          },
+          {
+            "name": "cudaFuncSetAttribute",
+            "us": 33.60260000000003,
+            "calls": 25.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessor",
+            "us": 17.76340000000001,
+            "calls": 23.0
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 6.695199999999998,
+            "calls": 21.0
+          },
+          {
+            "name": "cudaGetErrorString",
+            "us": 5.673599999999994,
+            "calls": 90.0
+          }
+        ],
+        "torch": [
+          {
+            "name": "bench_iter",
+            "us": 3808.7382,
+            "calls": 0.2
+          },
+          {
+            "name": "cudaLaunchKernel",
+            "us": 1030.4772000000046,
+            "calls": 305.0
+          },
+          {
+            "name": "cudaDeviceSynchronize",
+            "us": 860.8279999999984,
+            "calls": 0.4
+          },
+          {
+            "name": "AnalogFunctionBackward",
+            "us": 741.5815999999866,
+            "calls": 21.0
+          },
+          {
+            "name": "Optimizer.step#AnalogSGD.step",
+            "us": 683.5762000000019,
+            "calls": 2.0
+          },
+          {
+            "name": "AnalogFunction",
+            "us": 640.6181999999924,
+            "calls": 21.0
+          },
+          {
+            "name": "aten::empty",
+            "us": 454.371400000006,
+            "calls": 222.0
+          },
+          {
+            "name": "aten::cudnn_batch_norm",
+            "us": 287.6347999999897,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::cudnn_batch_norm_backward",
+            "us": 217.8413999999997,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::add_",
+            "us": 202.49799999999576,
+            "calls": 36.0
+          },
+          {
+            "name": "aten::threshold_backward",
+            "us": 114.36379999999535,
+            "calls": 17.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: AnalogFunctionBackward",
+            "us": 99.04000000000906,
+            "calls": 21.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: CudnnBatchNormBackward0",
+            "us": 94.93679999999276,
+            "calls": 20.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: torch::autograd::AccumulateGrad",
+            "us": 94.64179999999006,
+            "calls": 62.0
+          },
+          {
+            "name": "cudaMemsetAsync",
+            "us": 81.53479999999836,
+            "calls": 26.0
+          },
+          {
+            "name": "Optimizer.zero_grad#AnalogSGD.zero_grad",
+            "us": 71.43420000000039,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::relu_",
+            "us": 67.16860000000318,
+            "calls": 17.0
+          },
+          {
+            "name": "aten::clamp_min_",
+            "us": 54.07100000000148,
+            "calls": 17.0
+          },
+          {
+            "name": "cudaLaunchKernelExC",
+            "us": 49.69979999999814,
+            "calls": 16.0
+          },
+          {
+            "name": "cuLaunchKernel",
+            "us": 49.58780000000479,
+            "calls": 21.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: ReluBackward0",
+            "us": 48.20139999999974,
+            "calls": 17.0
+          },
+          {
+            "name": "torch::autograd::AccumulateGrad",
+            "us": 36.87980000000798,
+            "calls": 62.0
+          },
+          {
+            "name": "aten::view",
+            "us": 36.29240000000277,
+            "calls": 46.0
+          },
+          {
+            "name": "cudaEventRecord",
+            "us": 34.78419999999892,
+            "calls": 42.0
+          },
+          {
+            "name": "aten::new_empty",
+            "us": 34.433600000005455,
+            "calls": 40.0
+          },
+          {
+            "name": "cudaFuncSetAttribute",
+            "us": 33.60260000000544,
+            "calls": 25.0
+          },
+          {
+            "name": "CudnnBatchNormBackward0",
+            "us": 32.311800000002584,
+            "calls": 20.0
+          },
+          {
+            "name": "ReluBackward0",
+            "us": 31.6298000000088,
+            "calls": 17.0
+          },
+          {
+            "name": "aten::_batch_norm_impl_index",
+            "us": 31.46959999999651,
+            "calls": 20.0
+          },
+          {
+            "name": "aten::index",
+            "us": 26.427400000000624,
+            "calls": 2.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: AddBackward0",
+            "us": 21.848399999997127,
+            "calls": 9.0
+          },
+          {
+            "name": "aten::_foreach_add_",
+            "us": 19.744999999998253,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::batch_norm",
+            "us": 17.825800000006165,
+            "calls": 20.0
+          },
+          {
+            "name": "cudaOccupancyMaxActiveBlocksPerMultiprocessor",
+            "us": 17.76340000000182,
+            "calls": 23.0
+          },
+          {
+            "name": "aten::div",
+            "us": 16.70300000000061,
+            "calls": 1.0
+          },
+          {
+            "name": "detach",
+            "us": 16.40920000000242,
+            "calls": 41.0
+          },
+          {
+            "name": "aten::detach",
+            "us": 15.497400000000926,
+            "calls": 41.0
+          },
+          {
+            "name": "aten::empty_like",
+            "us": 14.017799999998669,
+            "calls": 21.0
+          },
+          {
+            "name": "Activity Buffer Request",
+            "us": 13.6476,
+            "calls": 0.2
+          },
+          {
+            "name": "aten::nll_loss_backward",
+            "us": 13.126999999998953,
+            "calls": 1.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: NllLossBackward0",
+            "us": 12.637799999998332,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::fill_",
+            "us": 10.859799999999813,
+            "calls": 2.0
+          },
+          {
+            "name": "aten::sum",
+            "us": 10.347199999999338,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::mean",
+            "us": 9.822599999999785,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::add",
+            "us": 7.8545999999999365,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::_log_softmax_backward_data",
+            "us": 7.524600000000373,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::nll_loss_forward",
+            "us": 7.320000000000164,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaDeviceGetAttribute",
+            "us": 6.695200000002865,
+            "calls": 21.0
+          },
+          {
+            "name": "aten::_log_softmax",
+            "us": 6.177999999999519,
+            "calls": 1.0
+          },
+          {
+            "name": "cudaGetErrorString",
+            "us": 5.673599999993757,
+            "calls": 90.0
+          },
+          {
+            "name": "AddBackward0",
+            "us": 4.972400000003563,
+            "calls": 9.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: ViewBackward0",
+            "us": 4.6654000000012275,
+            "calls": 2.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: MeanBackward1",
+            "us": 4.5090000000016515,
+            "calls": 1.0
+          },
+          {
+            "name": "autograd::engine::evaluate_function: LogSoftmaxBackward0",
+            "us": 4.1635999999994056,
+            "calls": 1.0
+          },
+          {
+            "name": "NllLossBackward0",
+            "us": 3.761000000001059,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::as_strided",
+            "us": 3.2081999999997377,
+            "calls": 3.0
+          },
+          {
+            "name": "aten::expand",
+            "us": 3.0880000000010113,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::empty_strided",
+            "us": 2.7915999999991072,
+            "calls": 1.0
+          },
+          {
+            "name": "LogSoftmaxBackward0",
+            "us": 2.718999999999596,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::reshape",
+            "us": 2.6374000000025717,
+            "calls": 4.0
+          },
+          {
+            "name": "aten::zero_",
+            "us": 2.520600000000104,
+            "calls": 1.0
+          },
+          {
+            "name": "MeanBackward1",
+            "us": 2.3061999999979887,
+            "calls": 1.0
+          },
+          {
+            "name": "ViewBackward0",
+            "us": 2.105999999996402,
+            "calls": 2.0
+          },
+          {
+            "name": "aten::cross_entropy_loss",
+            "us": 1.7251999999992222,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::log_softmax",
+            "us": 1.444400000001042,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::adaptive_avg_pool2d",
+            "us": 1.111800000000585,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::ones_like",
+            "us": 1.086199999999917,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::nll_loss_nd",
+            "us": 1.0517999999993664,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::nll_loss",
+            "us": 0.8937999999991917,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::flatten",
+            "us": 0.8493999999999687,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::to",
+            "us": 0.24640000000072176,
+            "calls": 1.0
+          },
+          {
+            "name": "aten::resize_",
+            "us": 0.2159999999998945,
+            "calls": 1.0
+          }
+        ],
+        "tiles": [
+          {
+            "name": "forward_indexed",
+            "us": 412.6049968181178,
+            "calls": 20.0
+          },
+          {
+            "name": "forward",
+            "us": 19.237121159676462,
+            "calls": 1.0
+          },
+          {
+            "name": "backward",
+            "us": 36.834504862781614,
+            "calls": 1.0
+          },
+          {
+            "name": "backward_indexed",
+            "us": 1080.852382874582,
+            "calls": 20.0
+          },
+          {
+            "name": "update_indexed",
+            "us": 927.9899555258453,
+            "calls": 20.0
+          },
+          {
+            "name": "update",
+            "us": 54.88615657668561,
+            "calls": 1.0
+          }
+        ]
+      },
+      "init_ms": 294.19770796084777,
+      "vram_mb": 182.452224
+    }
+  ]
+}
