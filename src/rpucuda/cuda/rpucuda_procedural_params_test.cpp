@@ -304,7 +304,8 @@ TEST(ProceduralParamsTest, CompoundDevicesCPUVsCUDAParity) {
     dp.transfer_every = 4;
     dp.units_in_mbatch = false;
     dp.transfer_lr = (num_t)0.3;
-    dp.in_chop_prob = (num_t)0.0;
+    dp.in_chop_prob = (num_t)0.5;
+    dp.in_chop_random = false;
     dp.out_chop_prob = (num_t)0.0;
     dp.auto_scale = false;
     dp.transfer_io.is_perfect = true;

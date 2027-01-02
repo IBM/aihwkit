@@ -206,7 +206,8 @@ def test_checkpoint_deepcopy_and_device_roundtrip(device, compound_kind):
             transfer_every=2,
             units_in_mbatch=False,
             transfer_lr=0.25,
-            in_chop_prob=0.0,
+            in_chop_prob=0.5,
+            in_chop_random=False,
             out_chop_prob=0.0,
             auto_scale=False,
         )
