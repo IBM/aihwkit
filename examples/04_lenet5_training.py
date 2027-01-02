@@ -59,7 +59,9 @@ N_CLASSES = 10
 # * If `SingleRPUConfig(device=ConstantStepDevice())` then analog tiles with
 #   constant step devices will be used,
 # * One can use `build_config` to build a config for different
-#   specialized analog gradient algorithms
+#   specialized analog gradient algorithms (uses
+#   `runtime.procedural_params = ProceduralParamsMode.AUTO` by default to
+#   compute static device-to-device parameters on the fly and save RAM/VRAM)
 # * If `FloatingPointRPUConfig(device=FloatingPointDevice())` then standard
 #   floating point devices will be used
 USE_ANALOG_TRAINING = True

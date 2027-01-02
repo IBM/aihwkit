@@ -25,10 +25,12 @@ from aihwkit.simulator.configs.compounds import (
 )
 from aihwkit.simulator.parameters.training import UpdateParameters
 from aihwkit.simulator.parameters.io import IOParameters
+from aihwkit.simulator.parameters.runtime import RuntimeParameter
 from aihwkit.simulator.parameters.enums import (
     VectorUnitCellUpdatePolicy,
     NoiseManagementType,
     BoundManagementType,
+    ProceduralParamsMode,
 )
 
 
@@ -98,7 +100,18 @@ def build_config(
 
         construction_seed: Seed of the construction
 
-        kwargs: Other RPUConfig fields to assign explicitely (e.g. ``mapping``).
+        kwargs: Other RPUConfig fields to assign explicitely (e.g. ``mapping``
+            or ``runtime``).
+
+            Note:
+                Unless ``runtime`` is passed explicitly, ``build_config``
+                sets ``runtime.procedural_params = ProceduralParamsMode.AUTO``,
+                which generates static device-to-device parameters on the fly
+                to save host RAM and GPU VRAM (and falls back automatically
+                if ``set_hidden_parameters()`` is called or an explicit
+                checkpoint is loaded). Pass
+                ``runtime=RuntimeParameter(procedural_params=ProceduralParamsMode.OFF)``
+                to materialize per-weight parameter arrays upfront.
 
     Returns:
         RPU config according to the algorithm and device settings.
@@ -149,6 +162,9 @@ def build_config(
             return up_pars
 
         up_parameters = up_pars_fun
+
+    if "runtime" not in kwargs:
+        kwargs["runtime"] = RuntimeParameter(procedural_params=ProceduralParamsMode.AUTO)
 
     if algorithm.lower() in ["sgd"]:
         if n_devices == 1:

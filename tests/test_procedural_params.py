@@ -30,8 +30,10 @@ from aihwkit.simulator.configs import (
     SoftBoundsReferenceDevice,
     TransferCompound,
     UnitCellRPUConfig,
+    build_config,
 )
 from aihwkit.simulator.configs.compounds import DynamicTransferCompound
+from aihwkit.simulator.parameters import RuntimeParameter
 from aihwkit.simulator.parameters.enums import ProceduralParamsMode, PulseType
 from aihwkit.simulator.rpu_base import cuda as rpu_cuda
 
@@ -512,3 +514,17 @@ def test_loading_stored_checkpoint_switches_tile_to_off(device, target_mode):
     legacy_params = tile_legacy.get_hidden_parameters()
     for key in old_params:
         assert allclose(legacy_params[key], old_params[key], atol=1e-6), key
+
+
+def test_build_config_defaults_to_auto_procedural():
+    """build_config enables ProceduralParamsMode.AUTO by default and respects runtime override."""
+    for algo in ("sgd", "ttv1", "ttv2", "c-ttv2", "agad", "mp"):
+        cfg = build_config(algo, device=SoftBoundsReferenceDevice(dw_min=0.05))
+        assert cfg.runtime.procedural_params == ProceduralParamsMode.AUTO
+
+    cfg_off = build_config(
+        "agad",
+        device=SoftBoundsReferenceDevice(dw_min=0.05),
+        runtime=RuntimeParameter(procedural_params=ProceduralParamsMode.OFF),
+    )
+    assert cfg_off.runtime.procedural_params == ProceduralParamsMode.OFF
