@@ -107,13 +107,17 @@ public:
       const PulsedUpdateMetaParameter<T> &up,
       int &wo_batch_start,
       int &wo_every) const override {
-    UNUSED(m_batch);
     UNUSED(up);
     if (!cwo_ || !cwo_->getPar().isEnabled() || cwo_->getEvery() <= 0) {
       return false;
     }
-    wo_every = cwo_->getEvery();
-    wo_batch_start = cwo_->getNextBatchStart();
+    const int every = cwo_->getEvery();
+    const int batch_start = cwo_->getNextBatchStart();
+    if (batch_start + m_batch < every) {
+      return false;
+    }
+    wo_every = every;
+    wo_batch_start = batch_start;
     return true;
   };
 

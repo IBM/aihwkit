@@ -499,6 +499,94 @@ TEST(DynamicTransferDirectDiagReadTest, RandomInAndOutChoppersWithUM) {
   }
 }
 
+// Verify DynamicTransfer with transfer_every > m_batch (n_wo == 0 batches interleaved with
+// n_wo > 0), auto_scale=true, and out_chop_prob == 0 matches CPU reference.
+TEST(DynamicTransferDirectDiagReadTest, ZeroWOBatchesAndAutoScaleMatchesCPU) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+
+  const int x_size = 11;
+  const int d_size = 7;
+
+  for (bool transfer_columns : {true, false}) {
+    ConstantStepRPUDeviceMetaParameter<num_t> dp_cs;
+    dp_cs.dw_min = 0.05;
+    dp_cs.dw_min_dtod = 0.0;
+    dp_cs.dw_min_std = 0.0;
+    dp_cs.up_down_dtod = 0.0;
+    dp_cs.w_max = 10.0;
+    dp_cs.w_min = -10.0;
+    dp_cs.w_max_dtod = 0.0;
+    dp_cs.w_min_dtod = 0.0;
+
+    DynamicTransferRPUDeviceMetaParameter<num_t> dp(dp_cs, 2);
+    dp.gamma = 0.0;
+    dp.transfer_columns = transfer_columns;
+    dp.transfer_every = 13;
+    dp.units_in_mbatch = false;
+    dp.in_chop_prob = 0.5;
+    dp.in_chop_random = false;
+    dp.out_chop_prob = 0.0;
+    dp.auto_scale = true;
+    dp.fast_lr = 0.5;
+    dp.scale_fast_lr = false;
+    dp.transfer_lr = 0.5;
+    dp.scale_transfer_lr = false;
+    dp.buffer_granularity = 1.5;
+    dp.transfer_flexible_insize = true;
+    dp.transfer_io.is_perfect = true;
+    dp.transfer_up.pulse_type = PulseType::None;
+    dp.transfer_up.desired_BL = 1;
+
+    PulsedMetaParameter<num_t> p;
+    p.up.pulse_type = PulseType::DeterministicImplicit;
+    p.up.x_res_implicit = 1.0 / 101.0;
+    p.up.d_res_implicit = 1.0 / 101.0;
+    p.up.desired_BL = 20;
+    p.up.update_management = true;
+    p.up.update_bl_management = true;
+
+    std::vector<num_t> w_init(x_size * d_size, (num_t)0.0);
+    RPUPulsed<num_t> rpu(x_size, d_size);
+    rpu.populateParameter(&p, &dp);
+    rpu.setWeights(w_init.data());
+    rpu.setLearningRate(0.25);
+
+    RPUCudaPulsed<num_t> rpucuda(context, rpu);
+    rpucuda.setLearningRate(0.25);
+    context->synchronize();
+
+    std::default_random_engine gen{404};
+    std::uniform_real_distribution<float> udist(-0.9f, 0.9f);
+    for (int m_batch : {3, 4, 5, 20, 2, 30, 1, 25, 4, 18}) {
+      std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+      for (auto &v : x) {
+        v = (num_t)udist(gen);
+      }
+      for (auto &v : d) {
+        v = (num_t)udist(gen);
+      }
+      CudaArray<num_t> dev_x(context, x);
+      CudaArray<num_t> dev_d(context, d);
+      context->synchronize();
+
+      rpu.update(x.data(), d.data(), false, m_batch, false, false);
+      rpucuda.update(dev_x.getData(), dev_d.getData(), false, m_batch, false, false);
+      context->synchronize();
+    }
+
+    std::vector<num_t> w_cpu(x_size * d_size), w_gpu(x_size * d_size);
+    rpu.getWeights(w_cpu.data());
+    rpucuda.getWeights(w_gpu.data());
+    context->synchronize();
+
+    for (int i = 0; i < x_size * d_size; i++) {
+      ASSERT_NEAR(w_cpu[i], w_gpu[i], 1e-4)
+          << "mismatch at " << i << " transfer_columns=" << transfer_columns;
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {

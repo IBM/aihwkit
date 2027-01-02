@@ -1746,7 +1746,8 @@ __device__ __forceinline__ int getWeightOutputIdx(
 }
 
 // helper to update the chopper quantities and counters
-template <typename T>
+// chop_mode: 0 = no choppers, 1 = in_chopper only (out_chop_prob == 0), 2 = full choppers
+template <typename T, int chop_mode>
 __device__ __forceinline__ void updateChopper(
     bool &current_chop_neg,
     const int i_weight_output,
@@ -1764,10 +1765,13 @@ __device__ __forceinline__ void updateChopper(
     const T out_chop_prob,
     const int in_chop_every,
     const uint64_t nwo_counter_start) {
+  if constexpr (chop_mode == 0) {
+    return;
+  }
   if (wo_column) {
     // in is x, out is d
     // in chopper:
-    if (x_index == val_weight_output && in_chop_prob > (T)0.0) {
+    if (x_index == val_weight_output && (chop_mode == 1 || in_chop_prob > (T)0.0)) {
       if (x_switching_probs == nullptr) {
         x_chop = (((nwo_counter_start + i_weight_output) / x_size) % in_chop_every == 0) ? -x_chop
                                                                                          : x_chop;
@@ -1776,14 +1780,16 @@ __device__ __forceinline__ void updateChopper(
       }
     }
     // out chopper
-    if (val_weight_output == x_size - 1 && out_chop_prob > (T)0.0) {
-      d_chop = (T)d_switching_probs[i_weight_output * d_size + d_index] < out_chop_prob ? -d_chop
-                                                                                        : d_chop;
+    if constexpr (chop_mode == 2) {
+      if (val_weight_output == x_size - 1 && out_chop_prob > (T)0.0) {
+        d_chop = (T)d_switching_probs[i_weight_output * d_size + d_index] < out_chop_prob ? -d_chop
+                                                                                          : d_chop;
+      }
     }
   } else {
     // in is d, out is x
     // in chopper:
-    if (d_index == val_weight_output && in_chop_prob > (T)0.0) {
+    if (d_index == val_weight_output && (chop_mode == 1 || in_chop_prob > (T)0.0)) {
       if (d_switching_probs == nullptr) {
         d_chop = (((nwo_counter_start + i_weight_output) / d_size) % in_chop_every == 0) ? -d_chop
                                                                                          : d_chop;
@@ -1792,12 +1798,18 @@ __device__ __forceinline__ void updateChopper(
       }
     }
     // out chopper
-    if (val_weight_output == d_size - 1 && out_chop_prob > (T)0.0) {
-      x_chop = (T)x_switching_probs[i_weight_output * x_size + x_index] < out_chop_prob ? -x_chop
-                                                                                        : x_chop;
+    if constexpr (chop_mode == 2) {
+      if (val_weight_output == d_size - 1 && out_chop_prob > (T)0.0) {
+        x_chop = (T)x_switching_probs[i_weight_output * x_size + x_index] < out_chop_prob ? -x_chop
+                                                                                          : x_chop;
+      }
     }
   }
-  current_chop_neg = x_chop != d_chop;
+  if constexpr (chop_mode == 1) {
+    current_chop_neg = (wo_column ? x_chop : d_chop) < 0;
+  } else {
+    current_chop_neg = x_chop != d_chop;
+  }
 }
 
 #define RPU_SAVE_WEIGHT_OUTPUT                                                                     \
@@ -1810,18 +1822,24 @@ __device__ __forceinline__ void updateChopper(
     } else {                                                                                       \
       weight_output[wo_idx] = w;                                                                   \
     }                                                                                              \
-    int out_index = (wo_column ? d_index : x_index);                                               \
-    int out_size = (wo_column ? dsz : xsz);                                                        \
-    weight_output_out_chopper[out_index + i_weight_output * out_size] =                            \
-        wo_column ? d_chop : x_chop;                                                               \
-    if (0 == out_index) {                                                                          \
-      weight_output_in_chopper[i_weight_output] = wo_column ? x_chop : d_chop;                     \
+    if constexpr (chop_mode >= 1) {                                                                \
+      int out_index = (wo_column ? d_index : x_index);                                             \
+      if constexpr (chop_mode == 2) {                                                              \
+        int out_size = (wo_column ? dsz : xsz);                                                    \
+        weight_output_out_chopper[out_index + i_weight_output * out_size] =                        \
+            wo_column ? d_chop : x_chop;                                                           \
+      }                                                                                            \
+      if (0 == out_index) {                                                                        \
+        weight_output_in_chopper[i_weight_output] = wo_column ? x_chop : d_chop;                   \
+      }                                                                                            \
     }                                                                                              \
   }                                                                                                \
-  updateChopper(                                                                                   \
-      current_chop_neg, i_weight_output, val_weight_output, x_chop, d_chop, x_switching_probs,     \
-      d_switching_probs, x_index, d_index, xsz, dsz, wo_column, in_chop_prob, out_chop_prob,       \
-      in_chop_every, nwo_counter_start);                                                           \
+  if constexpr (chop_mode >= 1) {                                                                  \
+    updateChopper<T, chop_mode>(                                                                   \
+        current_chop_neg, i_weight_output, val_weight_output, x_chop, d_chop, x_switching_probs,   \
+        d_switching_probs, x_index, d_index, xsz, dsz, wo_column, in_chop_prob, out_chop_prob,     \
+        in_chop_every, nwo_counter_start);                                                         \
+  }                                                                                                \
   i_weight_output++;                                                                               \
   val_weight_output++;                                                                             \
   if (val_weight_output == wo_in_size) {                                                           \
@@ -1837,6 +1855,7 @@ template <
     typename UpdateFunctor,
     int global_params_count = 1,
     bool has_noise = true,
+    int chop_mode = 2,
     typename std::enable_if<(global_params_count > 0 && one_sided == 0), int>::type = 0>
 __global__ __launch_bounds__(RPU_THREADS_PER_BLOCK_UPDATE, RPU_UPDATE_RESIDENT_BLOCKS)
 void kernelUpdateWBatchSharedWeightOutputFunctor(
@@ -1918,6 +1937,9 @@ void kernelUpdateWBatchSharedWeightOutputFunctor(
   chop_t x_chop = 1;
   chop_t d_chop = 1;
   bool current_chop_neg = false;
+  (void)x_chop;
+  (void)d_chop;
+  (void)current_chop_neg;
   const bool wo_column = wo_column_in;
   const int wo_val_start = wo_val_start_in;
   const int wo_batch_start = wo_batch_start_in;
@@ -1925,14 +1947,19 @@ void kernelUpdateWBatchSharedWeightOutputFunctor(
   const int wo_every = wo_every_in;
   const T in_chop_prob = in_chop_prob_in;
   const T out_chop_prob = out_chop_prob_in;
+  (void)in_chop_prob;
+  (void)out_chop_prob;
 
   // Counters, as the modulo would be costly when evaluated for each weight and each batch
   const int wo_in_size = wo_column ? xsz : dsz;
   const int wo_in_index = wo_column ? x_index : d_index;
-  const bool has_out_chop = out_chop_prob > (T)0.0;
+  const bool has_out_chop = (chop_mode == 2) && (out_chop_prob > (T)0.0);
+  (void)has_out_chop;
   const int in_chop_every =
-      (in_chop_prob > (T)0.0) ? (int)ceilf((float)((T)1.0 / in_chop_prob)) : 1;
+      (chop_mode >= 1 && in_chop_prob > (T)0.0) ? (int)ceilf((float)((T)1.0 / in_chop_prob)) : 1;
+  (void)in_chop_every;
   const uint64_t nwo_counter_start = nwo_counter - n_weight_outputs;
+  (void)nwo_counter_start;
   int val_weight_output = wo_val_start % wo_in_size;
   // number of batches until the next weight output. Zero means never
   int wo_countdown = (n_wo > 0 && wo_every > 0) ? wo_every - wo_batch_start % wo_every : 0;
@@ -1942,13 +1969,27 @@ void kernelUpdateWBatchSharedWeightOutputFunctor(
   bool modified = false;
   if (within_range) {
     RPU_FUNCTOR_LOAD_PARAMS;
-    if (x_chopper_in) {
-      x_chop = x_chopper_in[x_index];
+    if constexpr (chop_mode == 1) {
+      if (wo_column) {
+        if (x_chopper_in) {
+          x_chop = x_chopper_in[x_index];
+        }
+        current_chop_neg = x_chop < 0;
+      } else {
+        if (d_chopper_in) {
+          d_chop = d_chopper_in[d_index];
+        }
+        current_chop_neg = d_chop < 0;
+      }
+    } else if constexpr (chop_mode == 2) {
+      if (x_chopper_in) {
+        x_chop = x_chopper_in[x_index];
+      }
+      if (d_chopper_in) {
+        d_chop = d_chopper_in[d_index];
+      }
+      current_chop_neg = x_chop != d_chop;
     }
-    if (d_chopper_in) {
-      d_chop = d_chopper_in[d_index];
-    }
-    current_chop_neg = x_chop != d_chop;
   }
 
   for (int i_stride = 0; i_stride < m_batch; i_stride += batch_stride) { // for batch loading
@@ -2031,7 +2072,8 @@ void kernelUpdateWBatchSharedWeightOutputFunctor(
             const uint32_t until_output = weight_output_signal ^ (weight_output_signal - 1);
             uint32_t bits = n & until_output;
             if (bits != 0) {
-              const uint32_t neg_mask = current_chop_neg ? ~negative : negative;
+              const uint32_t neg_mask =
+                  (chop_mode == 0) ? negative : (current_chop_neg ? ~negative : negative);
               if constexpr (kCanApplyOne) {
                 if (isActiveFunctor(up_fun, 0)) {
                   if (!modified) {
@@ -2065,7 +2107,9 @@ void kernelUpdateWBatchSharedWeightOutputFunctor(
         } else { // not BO64 (uint32 or implicit float): n is already the pulse count
           if (n > 0) {
             modified = true;
-            negative = ((negative > 0) != current_chop_neg) ? 1 : 0;
+            if constexpr (chop_mode > 0) {
+              negative = ((negative > 0) != current_chop_neg) ? 1 : 0;
+            }
             up_fun(
                 w, n, negative, par_4, par_2, par_1, global_par, global_params_count, noise_std_dw,
                 local_state);
@@ -2092,11 +2136,23 @@ void kernelUpdateWBatchSharedWeightOutputFunctor(
         }
       }
     }
-    if (d_index == 0 && x_chopper_out) {
-      x_chopper_out[x_index] = x_chop;
-    }
-    if (x_index == 0 && d_chopper_out) {
-      d_chopper_out[d_index] = d_chop;
+    if constexpr (chop_mode == 1) {
+      if (wo_column) {
+        if (d_index == 0 && x_chopper_out) {
+          x_chopper_out[x_index] = x_chop;
+        }
+      } else {
+        if (x_index == 0 && d_chopper_out) {
+          d_chopper_out[d_index] = d_chop;
+        }
+      }
+    } else if constexpr (chop_mode == 2) {
+      if (d_index == 0 && x_chopper_out) {
+        x_chopper_out[x_index] = x_chop;
+      }
+      if (x_index == 0 && d_chopper_out) {
+        d_chopper_out[d_index] = d_chop;
+      }
     }
   }
   RPU_UWBS_CLOSE_STRIDE_LOOP;

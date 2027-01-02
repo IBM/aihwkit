@@ -243,8 +243,12 @@ public:
     if (t_every <= 0) {
       return false;
     }
+    const int batch_start = (int)(this->current_update_idx_ % (uint64_t)t_every);
+    if (batch_start + m_batch < t_every) {
+      return false;
+    }
     wo_every = t_every;
-    wo_batch_start = (int)(this->current_update_idx_ % (uint64_t)t_every);
+    wo_batch_start = batch_start;
     return true;
   };
 

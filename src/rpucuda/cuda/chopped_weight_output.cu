@@ -418,7 +418,7 @@ void ChoppedWeightOutput<T>::makeWeightOutputChoppers(const BitLineMaker<T> *blm
   }
 
   precomputed_weight_output_signals_ = nullptr;
-  if (blm->usesBo64() && blm->getCurrentUBLM()) {
+  if (getNumWeightOutputs() > 0 && blm->usesBo64() && blm->getCurrentUBLM()) {
 
     int signals_size = blm->getBo64Batch(current_m_batch_);
     uint32_t *precomp = blm->getUmh()->getPrecomputedWOSignalsData(

@@ -63,6 +63,7 @@ public:
       const bool d_trans,
       const T beta = (T)1.0);
   void setVerbosityLevel(int level) { verbose_ = level; };
+  inline BitLineMaker<T> *getBlm() const { return blm_.get(); };
   void dumpExtra(RPU::state_t &extra, const std::string prefix);
   void loadExtra(const RPU::state_t &extra, const std::string prefix, bool strict);
 

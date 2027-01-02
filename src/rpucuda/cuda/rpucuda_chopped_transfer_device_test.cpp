@@ -6,6 +6,7 @@
 
 #include "cuda_util.h"
 #include "rpu_pulsed.h"
+#include "rpu_softbounds_device.h"
 #include "rpucuda_chopped_transfer_device.h"
 #include "rpucuda_constantstep_device.h"
 #include "rpucuda_pulsed.h"
@@ -413,6 +414,252 @@ TEST_P(RPUDeviceCudaTestFixture, CUDAvsCPU) {
   for (int i = 0; i < size; i++) {
     DEBUG_OUT("[" << i / x_size << "," << i % x_size << "]: " << w2[i] << " \tvs. \t" << w[i]);
     EXPECT_NEAR(w[i], w2[i], 1e-4); // dw_min is 0.1
+  }
+}
+
+TEST(ChoppedTransferModesTest, BO64ChopperModesZeroWOBatchesAndAutoScale) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+
+  const int x_size = 12;
+  const int d_size = 9;
+  const num_t dw_min = 0.01;
+  const int BL = 4;
+
+  // Part 1: Deterministic BO64 + UBLM matching CPU across chop_mode 0 (no chop) and
+  // chop_mode 1 (periodic in_chop, out_chop_prob == 0), both column/row modes, with
+  // transfer_every = 17 so several consecutive batches produce n_wo == 0 interleaved with n_wo > 0.
+  for (bool transfer_columns : {true, false}) {
+    for (num_t in_chop_prob : {(num_t)0.0, (num_t)0.5}) {
+      SCOPED_TRACE(
+          "transfer_columns=" + std::to_string(transfer_columns) +
+          " in_chop_prob=" + std::to_string((double)in_chop_prob));
+
+      SoftBoundsRPUDeviceMetaParameter<num_t> dp_sb;
+      dp_sb.dw_min = dw_min;
+      dp_sb.dw_min_dtod = 0.0;
+      dp_sb.dw_min_std = 0.0;
+      dp_sb.up_down_dtod = 0.0;
+      dp_sb.w_max = 1.0;
+      dp_sb.w_min = -1.0;
+      dp_sb.w_max_dtod = 0.0;
+      dp_sb.w_min_dtod = 0.0;
+
+      ChoppedTransferRPUDeviceMetaParameter<num_t> dp(dp_sb, 2);
+      dp.gamma = 0.0;
+      dp.transfer_columns = transfer_columns;
+      dp.transfer_every = 17;
+      dp.units_in_mbatch = false;
+      dp.in_chop_prob = in_chop_prob;
+      dp.in_chop_random = false;
+      dp.out_chop_prob = 0.0;
+      dp.auto_scale = false;
+      dp.scale_fast_lr = false;
+      dp.fast_lr = 16.0 * dw_min; // with ublm=true, um=false, BL=4 -> sprob=2.0 (deterministic)
+      dp.transfer_lr = 0.5;
+      dp.scale_transfer_lr = false;
+      dp.buffer_granularity = 0.7;
+      dp.transfer_io.is_perfect = true;
+      dp.transfer_up.pulse_type = PulseType::None;
+      dp.transfer_up.desired_BL = 1;
+
+      PulsedMetaParameter<num_t> p;
+      p.up.pulse_type = PulseType::StochasticCompressed;
+      p.up.desired_BL = BL;
+      p.up.update_management = false;
+      p.up.update_bl_management = true;
+
+      std::vector<num_t> w_init(x_size * d_size, (num_t)0.0);
+      RPUPulsed<num_t> rpu(x_size, d_size);
+      rpu.populateParameter(&p, &dp);
+      rpu.setWeights(w_init.data());
+      rpu.setLearningRate(1.0);
+
+      RPUCudaPulsed<num_t> rpucuda(context, rpu);
+      rpucuda.setLearningRate(1.0);
+      context->synchronize();
+
+      std::default_random_engine gen{101};
+      std::uniform_int_distribution<int> idist(-1, 1);
+
+      for (int m_batch : {3, 5, 7, 1, 2, 20, 4, 35, 6, 18}) {
+        std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+        for (int b = 0; b < m_batch; b++) {
+          // Include an occasional all-zero vector to exercise variable K in UBLM BO64.
+          const bool zero_vec = (b == 1);
+          for (int i = 0; i < x_size; i++) {
+            x[b * x_size + i] = zero_vec ? (num_t)0.0 : (num_t)idist(gen);
+          }
+          for (int j = 0; j < d_size; j++) {
+            d[b * d_size + j] = zero_vec ? (num_t)0.0 : (num_t)idist(gen);
+          }
+        }
+        CudaArray<num_t> dev_x(context, x);
+        CudaArray<num_t> dev_d(context, d);
+        context->synchronize();
+
+        rpu.update(x.data(), d.data(), false, m_batch, false, false);
+        rpucuda.update(dev_x.getData(), dev_d.getData(), false, m_batch, false, false);
+        context->synchronize();
+      }
+
+      std::vector<num_t> w_cpu(x_size * d_size), w_gpu(x_size * d_size);
+      rpu.getWeights(w_cpu.data());
+      rpucuda.getWeights(w_gpu.data());
+      context->synchronize();
+
+      double abs_sum = 0.0;
+      for (int i = 0; i < x_size * d_size; i++) {
+        ASSERT_NEAR(w_cpu[i], w_gpu[i], 1e-4) << "mismatch at weight " << i;
+        abs_sum += std::fabs((double)w_gpu[i]);
+      }
+      ASSERT_GT(abs_sum, 0.0);
+    }
+  }
+
+  // Part 2: Early startAutoScale + d_sparsity determinism check against CPU across consecutive
+  // updates with auto_scale=true, DeterministicImplicit pulses, and mixed n_wo==0 / n_wo>0 batches.
+  {
+    ConstantStepRPUDeviceMetaParameter<num_t> dp_cs;
+    dp_cs.dw_min = 0.05;
+    dp_cs.dw_min_dtod = 0.0;
+    dp_cs.dw_min_std = 0.0;
+    dp_cs.up_down_dtod = 0.0;
+    dp_cs.w_max = 10.0;
+    dp_cs.w_min = -10.0;
+    dp_cs.w_max_dtod = 0.0;
+    dp_cs.w_min_dtod = 0.0;
+
+    ChoppedTransferRPUDeviceMetaParameter<num_t> dp(dp_cs, 2);
+    dp.gamma = 0.0;
+    dp.transfer_columns = true;
+    dp.transfer_every = 11;
+    dp.units_in_mbatch = false;
+    dp.in_chop_prob = 0.5;
+    dp.in_chop_random = false;
+    dp.out_chop_prob = 0.0;
+    dp.auto_scale = true;
+    dp.fast_lr = 0.5;
+    dp.scale_fast_lr = false;
+    dp.transfer_lr = 0.5;
+    dp.scale_transfer_lr = false;
+    dp.buffer_granularity = 0.7;
+    dp.transfer_io.is_perfect = true;
+    dp.transfer_up.pulse_type = PulseType::None;
+    dp.transfer_up.desired_BL = 1;
+
+    PulsedMetaParameter<num_t> p;
+    p.up.pulse_type = PulseType::DeterministicImplicit;
+    p.up.x_res_implicit = 1.0 / 101.0;
+    p.up.d_res_implicit = 1.0 / 101.0;
+    p.up.desired_BL = 20;
+    p.up.update_management = true;
+    p.up.update_bl_management = true;
+    p.up.d_sparsity = true;
+
+    std::vector<num_t> w_init(x_size * d_size, (num_t)0.0);
+    RPUPulsed<num_t> rpu(x_size, d_size);
+    rpu.populateParameter(&p, &dp);
+    rpu.setWeights(w_init.data());
+    rpu.setLearningRate(0.2);
+
+    RPUCudaPulsed<num_t> rpucuda(context, rpu);
+    rpucuda.setLearningRate(0.2);
+    context->synchronize();
+
+    std::default_random_engine gen{202};
+    std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+    for (int m_batch : {3, 4, 15, 2, 24, 5, 19}) {
+      std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+      for (auto &v : x) {
+        v = (num_t)udist(gen);
+      }
+      for (auto &v : d) {
+        v = (num_t)udist(gen);
+      }
+      CudaArray<num_t> dev_x(context, x);
+      CudaArray<num_t> dev_d(context, d);
+      context->synchronize();
+
+      rpu.update(x.data(), d.data(), false, m_batch, false, false);
+      rpucuda.update(dev_x.getData(), dev_d.getData(), false, m_batch, false, false);
+      context->synchronize();
+    }
+
+    std::vector<num_t> w_cpu(x_size * d_size), w_gpu(x_size * d_size);
+    rpu.getWeights(w_cpu.data());
+    rpucuda.getWeights(w_gpu.data());
+    context->synchronize();
+
+    for (int i = 0; i < x_size * d_size; i++) {
+      ASSERT_NEAR(w_cpu[i], w_gpu[i], 1e-4) << "auto_scale mismatch at weight " << i;
+    }
+  }
+
+  // Part 3: BO64 + UBLM stress test for random in_chop (chop_mode 1) and full chop (chop_mode 2)
+  // with zero-WO batches interleaved.
+  for (num_t out_chop_prob : {(num_t)0.0, (num_t)0.5}) {
+    ConstantStepRPUDeviceMetaParameter<num_t> dp_cs;
+    dp_cs.dw_min = 0.02;
+    dp_cs.dw_min_std = 0.1;
+    dp_cs.w_max = 2.0;
+    dp_cs.w_min = -2.0;
+
+    ChoppedTransferRPUDeviceMetaParameter<num_t> dp(dp_cs, 2);
+    dp.gamma = 0.0;
+    dp.transfer_columns = true;
+    dp.transfer_every = 13;
+    dp.in_chop_prob = 0.3;
+    dp.in_chop_random = true;
+    dp.out_chop_prob = out_chop_prob;
+    dp.auto_scale = true;
+    dp.transfer_io.is_perfect = false;
+    dp.transfer_io.out_noise = 0.01;
+    dp.transfer_up.pulse_type = PulseType::StochasticCompressed;
+    dp.transfer_up.update_management = true;
+    dp.transfer_up.update_bl_management = true;
+    dp.transfer_up.desired_BL = 5;
+
+    PulsedMetaParameter<num_t> p;
+    p.up.pulse_type = PulseType::StochasticCompressed;
+    p.up.update_management = true;
+    p.up.update_bl_management = true;
+    p.up.desired_BL = 10;
+
+    std::vector<num_t> w_init(x_size * d_size, (num_t)0.0);
+    RPUPulsed<num_t> rpu(x_size, d_size);
+    rpu.populateParameter(&p, &dp);
+    rpu.setWeights(w_init.data());
+    rpu.setLearningRate(0.2);
+
+    RPUCudaPulsed<num_t> rpucuda(context, rpu);
+    rpucuda.setLearningRate(0.2);
+
+    std::default_random_engine gen{303};
+    std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+    for (int m_batch : {2, 4, 5, 25, 3, 40, 1, 30}) {
+      std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+      for (auto &v : x) {
+        v = (num_t)udist(gen);
+      }
+      for (auto &v : d) {
+        v = (num_t)udist(gen);
+      }
+      CudaArray<num_t> dev_x(context, x);
+      CudaArray<num_t> dev_d(context, d);
+      context->synchronize();
+      rpucuda.update(dev_x.getData(), dev_d.getData(), false, m_batch, false, false);
+      context->synchronize();
+    }
+
+    std::vector<num_t> w_gpu(x_size * d_size);
+    rpucuda.getWeights(w_gpu.data());
+    double abs_sum = 0.0;
+    for (auto v : w_gpu) {
+      ASSERT_TRUE(std::isfinite((double)v));
+      abs_sum += std::fabs((double)v);
+    }
+    ASSERT_GT(abs_sum, 0.0);
   }
 }
 

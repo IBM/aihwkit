@@ -638,6 +638,193 @@ INSTANTIATE_TEST_SUITE_P(
         BatchTransferCase{"TwoReads", 5, true, false, 0.0, 2, 2}),
     [](const auto &info) { return info.param.name; });
 
+// Verify TTv1 fused kernelDirectDiagReadWithUM + precomputed one-hot UM matches the unfused
+// (disableWeightOutput) path across transfer_columns, is_perfect, zero-WO batches, and multi-wrap.
+TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+
+  const int x_size = 10;
+  const int d_size = 8;
+  const num_t dw_min = 0.01;
+  const int BL = 4;
+
+  for (bool transfer_columns : {true, false}) {
+    for (bool is_perfect : {true, false}) {
+      SCOPED_TRACE(
+          "transfer_columns=" + std::to_string(transfer_columns) +
+          " is_perfect=" + std::to_string(is_perfect));
+
+      SoftBoundsRPUDeviceMetaParameter<num_t> dp_sb;
+      dp_sb.dw_min = dw_min;
+      dp_sb.dw_min_std = 0.0;
+      dp_sb.dw_min_dtod = 0.0;
+      dp_sb.up_down_dtod = 0.0;
+      dp_sb.w_max = 1.0;
+      dp_sb.w_min = -1.0;
+      dp_sb.w_max_dtod = 0.0;
+      dp_sb.w_min_dtod = 0.0;
+
+      TransferRPUDeviceMetaParameter<num_t> dp(dp_sb, 2);
+      dp.gamma = 0.0;
+      dp.transfer_every = 5;
+      dp.units_in_mbatch = false;
+      dp.transfer_columns = transfer_columns;
+      dp.n_reads_per_transfer = 1;
+      dp.scale_fast_lr = false;
+      dp.fast_lr = 16.0 * dw_min; // deterministic pulses on fast device (sprob >= 2.0)
+      dp.scale_transfer_lr = false;
+      dp.transfer_lr = 200.0 * dw_min; // deterministic pulses on slow device with ublm=true, um=false
+      dp.transfer_io.is_perfect = is_perfect;
+      if (!is_perfect) {
+        dp.transfer_io.inp_bound = 0.9;
+        dp.transfer_io.inp_res = 1.0 / 127.0;
+        dp.transfer_io.inp_asymmetry = 0.05;
+        dp.transfer_io.inp_noise = 0.0;
+        dp.transfer_io.inp_sto_round = false;
+        dp.transfer_io.out_bound = 0.8;
+        dp.transfer_io.out_res = 1.0 / 127.0;
+        dp.transfer_io.out_asymmetry = -0.05;
+        dp.transfer_io.out_noise = 0.0;
+        dp.transfer_io.out_sto_round = false;
+        dp.transfer_io.out_scale = 0.85;
+        dp.transfer_io.noise_management = NoiseManagementType::None;
+        dp.transfer_io.bound_management = BoundManagementType::None;
+      }
+      dp.transfer_up.pulse_type = PulseType::StochasticCompressed;
+      dp.transfer_up.desired_BL = BL;
+      dp.transfer_up.update_management = false;
+      dp.transfer_up.update_bl_management = true;
+      dp.transfer_up.initialize();
+
+      PulsedUpdateMetaParameter<num_t> up;
+      up.pulse_type = PulseType::StochasticCompressed;
+      up.update_management = false;
+      up.update_bl_management = true;
+      up.desired_BL = BL;
+      up.initialize();
+
+      RealWorldRNG<num_t> rng{123};
+      auto rpu_device = dp.createDeviceUnique(x_size, d_size, &rng);
+
+      auto dev_fused = AbstractRPUDeviceCuda<num_t>::createFromUnique(context, *rpu_device);
+      auto dev_ref = AbstractRPUDeviceCuda<num_t>::createFromUnique(context, *rpu_device);
+      dynamic_cast<TransferRPUDeviceCuda<num_t> &>(*dev_ref).disableWeightOutput();
+
+      PulsedWeightUpdater<num_t> pwu_fused(context, x_size, d_size);
+      PulsedWeightUpdater<num_t> pwu_ref(context, x_size, d_size);
+      CudaArray<num_t> w_fused(context, x_size * d_size);
+      CudaArray<num_t> w_ref(context, x_size * d_size);
+      w_fused.setConst(0.0);
+      w_ref.setConst(0.0);
+
+      std::default_random_engine gen{777};
+      std::uniform_int_distribution<int> idist(-1, 1);
+
+      // Include batches with n_wo == 0 (2, 2), single-wrap (10, 25), and multi-wrap (75 > 10*5)
+      for (int m_batch : {2, 2, 10, 1, 25, 3, 75}) {
+        std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+        for (auto &v : x) {
+          v = (num_t)idist(gen);
+        }
+        for (auto &v : d) {
+          v = (num_t)idist(gen);
+        }
+        CudaArray<num_t> dev_x(context, x);
+        CudaArray<num_t> dev_d(context, d);
+        context->synchronize();
+
+        pwu_fused.update(
+            dev_x.getDataConst(), dev_d.getDataConst(), w_fused.getData(), &*dev_fused, up,
+            (num_t)1.0, m_batch);
+        pwu_ref.update(
+            dev_x.getDataConst(), dev_d.getDataConst(), w_ref.getData(), &*dev_ref, up, (num_t)1.0,
+            m_batch);
+        context->synchronize();
+      }
+
+      std::vector<num_t> hv_fused, hv_ref, wv_fused, wv_ref;
+      w_fused.copyTo(wv_fused);
+      w_ref.copyTo(wv_ref);
+      hv_fused = static_cast<TransferRPUDeviceCuda<num_t> &>(*dev_fused).getHiddenWeights();
+      hv_ref = static_cast<TransferRPUDeviceCuda<num_t> &>(*dev_ref).getHiddenWeights();
+      ASSERT_EQ(hv_fused.size(), hv_ref.size());
+
+      double abs_sum = 0.0;
+      for (size_t i = 0; i < wv_fused.size(); i++) {
+        ASSERT_NEAR(wv_fused[i], wv_ref[i], TOLERANCE) << "weight mismatch at " << i;
+        abs_sum += std::fabs((double)wv_fused[i]);
+      }
+      for (size_t i = 0; i < hv_fused.size(); i++) {
+        ASSERT_NEAR(hv_fused[i], hv_ref[i], TOLERANCE) << "hidden mismatch at " << i;
+      }
+      ASSERT_GT(abs_sum, 0.0);
+    }
+  }
+
+  // Also smoke-test full UM + UBLM + non-zero out_noise through fused kernelDirectDiagReadWithUM
+  for (bool transfer_columns : {true, false}) {
+    SoftBoundsRPUDeviceMetaParameter<num_t> dp_sb;
+    dp_sb.dw_min = dw_min;
+    dp_sb.dw_min_std = 0.1;
+
+    TransferRPUDeviceMetaParameter<num_t> dp(dp_sb, 2);
+    dp.gamma = 0.0;
+    dp.transfer_every = 5;
+    dp.transfer_columns = transfer_columns;
+    dp.transfer_io.is_perfect = false;
+    dp.transfer_io.out_noise = 0.02;
+    dp.transfer_io.out_res = 1.0 / 127.0;
+    dp.transfer_io.out_sto_round = true;
+    dp.transfer_up.pulse_type = PulseType::StochasticCompressed;
+    dp.transfer_up.desired_BL = 10;
+    dp.transfer_up.update_management = true;
+    dp.transfer_up.update_bl_management = true;
+    dp.transfer_up.initialize();
+
+    PulsedMetaParameter<num_t> p;
+    p.up.pulse_type = PulseType::StochasticCompressed;
+    p.up.desired_BL = 10;
+    p.up.update_management = true;
+    p.up.update_bl_management = true;
+
+    std::vector<num_t> w_init(x_size * d_size, (num_t)0.0);
+    RPUPulsed<num_t> rpu(x_size, d_size);
+    rpu.populateParameter(&p, &dp);
+    rpu.setWeights(w_init.data());
+    rpu.setLearningRate(0.2);
+
+    RPUCudaPulsed<num_t> rpucuda(context, rpu);
+    rpucuda.setLearningRate(0.2);
+
+    std::default_random_engine gen{888};
+    std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+    for (int m_batch : {2, 2, 12, 65, 4}) {
+      std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+      for (auto &v : x) {
+        v = (num_t)udist(gen);
+      }
+      for (auto &v : d) {
+        v = (num_t)udist(gen);
+      }
+      CudaArray<num_t> dev_x(context, x);
+      CudaArray<num_t> dev_d(context, d);
+      context->synchronize();
+      rpucuda.update(dev_x.getData(), dev_d.getData(), false, m_batch, false, false);
+      context->synchronize();
+    }
+
+    std::vector<num_t> w_gpu(x_size * d_size);
+    rpucuda.getWeights(w_gpu.data());
+    double abs_sum = 0.0;
+    for (auto v : w_gpu) {
+      ASSERT_TRUE(std::isfinite((double)v));
+      abs_sum += std::fabs((double)v);
+    }
+    ASSERT_GT(abs_sum, 0.0);
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {

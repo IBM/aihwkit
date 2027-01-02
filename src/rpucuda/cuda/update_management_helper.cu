@@ -414,82 +414,6 @@ debugKernelTranslateTransFormatToBatchOrder64Format<half_t, false>(half_t *, int
 #endif
 } // namespace test_helper
 
-/* Scale and (if ublm) the K value of one vector. Does not change K without ublm. */
-template <typename T>
-__device__ __forceinline__ void getScaleAndK(
-    T &scale,
-    int &K,
-    const T x_val,
-    const T d_amax,
-    const bool ublm,
-    const T weight_granularity,
-    const T abs_lr,
-    const int Kmax,
-    const T um_grad_scale) {
-
-  T d_val = d_amax * um_grad_scale;
-  T k_val = abs_lr * x_val * d_val / weight_granularity;
-
-  if (k_val > (T)0.0) {
-    if (k_val > (T)Kmax) {
-      d_val *= (T)Kmax / k_val;
-    }
-    scale = sqrt(x_val / d_val);
-
-    if (ublm) {
-      int k = ceil(k_val);
-      K = (k <= Kmax) ? k : Kmax;
-    }
-  } else {
-    // dummy: lr, x, or d is all zero
-    scale = 1;
-    if (ublm) {
-      K = 1;
-    }
-  }
-}
-
-template <typename T>
-__device__ __forceinline__ void getScaleAndKSprob(
-    T &scale,
-    int &K,
-    T &x_sprob,
-    T &d_sprob,
-    const T x_val,
-    const T d_amax,
-    const bool um,
-    const bool ublm,
-    const T weight_granularity,
-    const T abs_lr,
-    const int Kmax,
-    const T um_grad_scale,
-    const T x_scaleprob_in,
-    const T d_scaleprob_in) {
-
-  getScaleAndK<T>(scale, K, x_val, d_amax, ublm, weight_granularity, abs_lr, Kmax, um_grad_scale);
-
-  const T lr_div_dwmin = abs_lr / weight_granularity;
-  T x_sp;
-  T d_sp;
-  if (ublm) {
-    T sp = (K > 0) ? (T)sqrt(lr_div_dwmin / (T)K) : (T)0.0;
-    x_sp = sp;
-    d_sp = sp;
-  } else {
-    T default_sp = (Kmax > 0) ? (T)sqrt(lr_div_dwmin / (T)Kmax) : (T)0.0;
-    x_sp = (x_scaleprob_in >= (T)0.0) ? x_scaleprob_in : default_sp;
-    d_sp = (d_scaleprob_in >= (T)0.0) ? d_scaleprob_in : default_sp;
-  }
-
-  if (um) {
-    d_sprob = d_sp * scale;
-    x_sprob = x_sp / scale;
-  } else {
-    d_sprob = d_sp;
-    x_sprob = x_sp;
-  }
-}
-
 template <typename T>
 __global__ void kernelUMGetScaleAndKValues(
     T *scale_values,
@@ -1007,6 +931,48 @@ void UpdateManagementHelper<T>::translateTransToBatchOrder64(
 }
 
 template <typename T>
+void UpdateManagementHelper<T>::preparePrecomputedOneHotUM(
+    int m_batch,
+    bool x_eye,
+    bool um,
+    bool ublm,
+    T weight_granularity,
+    T lr,
+    int Kmax,
+    T um_grad_scale,
+    T x_scaleprob,
+    T d_scaleprob,
+    T *&x_amax_out,
+    T *&d_amax_out,
+    T *&scale_out,
+    T *&x_sprob_out,
+    T *&d_sprob_out,
+    int *&K_out) {
+  if (buffer_m_batch_ < m_batch) {
+    this->initializeBuffers(m_batch);
+  }
+  x_amax_out = x_maximizer_->initializeMaxValues(m_batch);
+  d_amax_out = d_maximizer_->initializeMaxValues(m_batch);
+  scale_out = dev_scale_values_->getData();
+  x_sprob_out = dev_x_sprob_values_->getData();
+  d_sprob_out = dev_d_sprob_values_->getData();
+  K_out = dev_K_values_->getData();
+  single_block_m_batch_ = 0;
+
+  precomputed_one_hot_.valid = true;
+  precomputed_one_hot_.m_batch = m_batch;
+  precomputed_one_hot_.x_eye = x_eye;
+  precomputed_one_hot_.um = um;
+  precomputed_one_hot_.ublm = ublm;
+  precomputed_one_hot_.weight_granularity = weight_granularity;
+  precomputed_one_hot_.lr = lr;
+  precomputed_one_hot_.Kmax = Kmax;
+  precomputed_one_hot_.um_grad_scale = um_grad_scale;
+  precomputed_one_hot_.x_scaleprob = x_scaleprob;
+  precomputed_one_hot_.d_scaleprob = d_scaleprob;
+}
+
+template <typename T>
 template <typename XInputIteratorT, typename DInputIteratorT>
 void UpdateManagementHelper<T>::computeKandScaleValues(
     XInputIteratorT x_in,
@@ -1028,6 +994,8 @@ void UpdateManagementHelper<T>::computeKandScaleValues(
     const int wo_every,
     const bool need_kc_and_sum) {
 
+  const PrecomputedOneHotUM pre = precomputed_one_hot_;
+  precomputed_one_hot_.valid = false;
   wo_signals_every_ = 0;
   if ((!update_management) && (!update_bl_management)) {
     return;
@@ -1045,6 +1013,14 @@ void UpdateManagementHelper<T>::computeKandScaleValues(
     if (!need_kc_and_sum && zero_value == nullptr && wo_every == 0 &&
         std::is_same<T, float>::value && (x_eye != d_eye) && (x_eye || !x_trans || m_batch == 1) &&
         (d_eye || !d_trans || m_batch == 1)) {
+      if (pre.valid && pre.m_batch == m_batch && pre.x_eye == x_eye &&
+          pre.um == update_management && pre.ublm == update_bl_management &&
+          pre.weight_granularity == weight_granularity && pre.lr == lr && pre.Kmax == Kmax &&
+          pre.um_grad_scale == um_grad_scale && pre.x_scaleprob == x_scaleprob &&
+          pre.d_scaleprob == d_scaleprob) {
+        single_block_m_batch_ = 0;
+        return;
+      }
       const int active_size = x_eye ? d_size_ : x_size_;
       const int n_lanes = getAbsMaxLanes(active_size, nthreads_);
       const int n_groups = nthreads_ / n_lanes;

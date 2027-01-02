@@ -231,12 +231,13 @@ namespace {
 
 // Fused O(out_size * n_vec) direct diagonal readout replacing:
 //   kernelInputManagementBatch<DiagInputIterator> (O(n_vec^2)) + cuBLAS SGEMM + OutputManagement
-template <typename T, bool transfer_columns, bool is_perfect>
+template <typename T, bool transfer_columns, bool is_perfect, bool has_in_chop>
 __global__ void kernelDirectDiagRead(
     T *out_vec,
     const T *output_weights,
     const chop_t *in_chopper,
     const int out_size,
+    const FastDiv out_div,
     const int n_vec,
     const T in_pos,
     const T in_neg,
@@ -254,19 +255,34 @@ __global__ void kernelDirectDiagRead(
   const bool sr = !is_perfect && out_sto_round && (out_res > (T)0.0);
   const bool stoch_if = !is_perfect && (sr || (out_noise > (T)0.0));
   const int total_states = MIN(total_threads, total_size);
+  (void)sr;
+  (void)stoch_if;
+  (void)total_states;
 
-  curandState local_state;
-  if (stoch_if && tid < total_states) {
-    local_state = random_states[tid];
+  typename std::conditional<!is_perfect, curandState, char>::type local_state;
+  (void)local_state;
+  if constexpr (!is_perfect) {
+    if (stoch_if && tid < total_states) {
+      local_state = random_states[tid];
+    }
   }
 
   for (int idx = tid; idx < total_size; idx += total_threads) {
-    const int i_vec = idx / out_size;
-    const T w = transfer_columns ? output_weights[idx]
-                                 : output_weights[i_vec + n_vec * (idx - i_vec * out_size)];
-    T value = w * ((in_chopper[i_vec] > 0) ? in_pos : in_neg);
+    T w;
+    T in_val;
+    if constexpr (transfer_columns && !has_in_chop) {
+      w = output_weights[idx];
+      in_val = in_pos;
+    } else {
+      int i_vec = 0;
+      int out_idx = 0;
+      out_div.divmod(idx, i_vec, out_idx);
+      w = transfer_columns ? output_weights[idx] : output_weights[i_vec + n_vec * out_idx];
+      in_val = has_in_chop ? ((in_chopper[i_vec] > 0) ? in_pos : in_neg) : in_pos;
+    }
+    T value = w * in_val;
 
-    if (!is_perfect) {
+    if constexpr (!is_perfect) {
       // same order as in the output management of the InputOutputManager
       if (out_asymmetry != (T)0.0 && value < (T)0.0) {
         value *= ((T)1.0 - out_asymmetry);
@@ -288,8 +304,130 @@ __global__ void kernelDirectDiagRead(
     out_vec[idx] = value * out_scale;
   }
 
-  if (stoch_if && tid < total_states) {
-    random_states[tid] = local_state;
+  if constexpr (!is_perfect) {
+    if (stoch_if && tid < total_states) {
+      random_states[tid] = local_state;
+    }
+  }
+}
+
+// Fused direct diagonal readout + one-hot UM/UBLM abs_max/scale/K/sprob computation for
+// unchopped TransferRPUDevice (TTv1), eliminating the separate kernelUMOneHotScaleAndK launch
+// and avoiding a second global read of out_vec.
+template <typename T, bool transfer_columns, bool is_perfect>
+__global__ void kernelDirectDiagReadWithUM(
+    T *out_vec,
+    T *x_amax_values,
+    T *d_amax_values,
+    T *scale_values,
+    T *x_sprob_values,
+    T *d_sprob_values,
+    int *K_values,
+    const T *output_weights,
+    const int out_size,
+    const int n_vec,
+    const int n_lanes,
+    const T in_pos,
+    const T out_noise,
+    const T out_bound,
+    const T out_res,
+    const bool out_sto_round,
+    const T out_scale,
+    const T out_asymmetry,
+    const bool um,
+    const bool ublm,
+    const T weight_granularity,
+    const T abs_lr,
+    const int Kmax,
+    const T um_grad_scale,
+    const T x_scaleprob_in,
+    const T d_scaleprob_in,
+    curandState *random_states) {
+
+  extern __shared__ float warp_max_values[]; // one value for each warp
+
+  const int n_groups = blockDim.x / n_lanes;
+  const int group = threadIdx.x / n_lanes;
+  const int lane = threadIdx.x - group * n_lanes;
+  const bool first_lane = lane == 0;
+  const int stride = n_groups * gridDim.x;
+  const int tid = blockDim.x * blockIdx.x + threadIdx.x;
+  const bool sr = !is_perfect && out_sto_round && (out_res > (T)0.0);
+  const bool stoch_if = !is_perfect && (sr || (out_noise > (T)0.0));
+  (void)tid;
+  (void)sr;
+  (void)stoch_if;
+
+  typename std::conditional<!is_perfect, curandState, char>::type local_state;
+  (void)local_state;
+  if constexpr (!is_perfect) {
+    if (stoch_if) {
+      local_state = random_states[tid];
+    }
+  }
+
+  for (int start = n_groups * blockIdx.x; start < n_vec; start += stride) {
+    const int i_vec = start + group;
+    float max_value = 0.0f;
+
+    if (i_vec < n_vec) {
+      for (int out_idx = lane; out_idx < out_size; out_idx += n_lanes) {
+        const int dst_idx = i_vec * out_size + out_idx;
+        const T w = transfer_columns ? output_weights[dst_idx]
+                                     : output_weights[i_vec + n_vec * out_idx];
+        T value = w * in_pos;
+
+        if constexpr (!is_perfect) {
+          if (out_asymmetry != (T)0.0 && value < (T)0.0) {
+            value *= ((T)1.0 - out_asymmetry);
+          }
+          if (out_noise > (T)0.0) {
+            value += out_noise * (T)curand_normal(&local_state);
+          }
+          if (out_res > (T)0.0) {
+            value /= out_res;
+            if (sr) {
+              value += (T)curand_uniform(&local_state) - (T)0.5;
+            }
+            value = out_res * RPU_ROUNDFUN(value);
+          }
+          value = (value > out_bound) ? out_bound : value;
+          value = (value < -out_bound) ? -out_bound : value;
+        }
+
+        value *= out_scale;
+        out_vec[dst_idx] = value;
+        max_value = fmaxf(max_value, fabsf((float)value));
+      }
+    }
+
+    max_value = groupMax(max_value, n_lanes, warp_max_values);
+
+    if (first_lane && i_vec < n_vec) {
+      const T x_val = transfer_columns ? (T)1.0 : (T)max_value;
+      const T d_val = transfer_columns ? (T)max_value : (T)1.0;
+      x_amax_values[i_vec] = x_val;
+      d_amax_values[i_vec] = d_val;
+      int K = Kmax;
+      T scale = (T)1.0;
+      T x_sp = (T)0.0;
+      T d_sp = (T)0.0;
+      getScaleAndKSprob<T>(
+          scale, K, x_sp, d_sp, x_val, d_val, um, ublm, weight_granularity, abs_lr, Kmax,
+          um_grad_scale, x_scaleprob_in, d_scaleprob_in);
+      scale_values[i_vec] = scale;
+      x_sprob_values[i_vec] = x_sp;
+      d_sprob_values[i_vec] = d_sp;
+      if (ublm) {
+        K_values[i_vec] = K;
+      }
+    }
+  }
+
+  if constexpr (!is_perfect) {
+    if (stoch_if) {
+      random_states[tid] = local_state;
+    }
   }
 }
 } // namespace
@@ -324,33 +462,51 @@ void TransferRPUDeviceCuda<T>::readWeightOutputs(
 
     const int nthreads = this->context_->getNThreads(total_size);
     const int nblocks = this->context_->getNStrideBlocks(total_size, nthreads);
+    const FastDiv out_div(out_size);
+    const bool has_in_chop = cwo.getPar().in_chop_prob > (T)0.0;
     const bool need_rng =
         !io.isPerfect() && ((io.out_noise > (T)0.0) || (io.out_sto_round && io.out_res > (T)0.0));
     curandState *states =
         need_rng ? this->context_->getRandomStates(MIN(nblocks * nthreads, total_size)) : nullptr;
     cudaStream_t s = this->context_->getStream();
 
+#define RPU_LAUNCH_DIRECT_DIAG(TCOLS, IS_PERF, HCHOP)                                              \
+  kernelDirectDiagRead<T, TCOLS, IS_PERF, HCHOP><<<nblocks, nthreads, 0, s>>>(                     \
+      out_vec, output_weights, wo_chopper_data, out_size, out_div, n_vec, in_pos, in_neg,          \
+      (IS_PERF) ? (T)0.0 : io.out_noise, (IS_PERF) ? (T)0.0 : io.out_bound,                        \
+      (IS_PERF) ? (T)0.0 : io.out_res, (IS_PERF) ? false : io.out_sto_round, out_scale,            \
+      (IS_PERF) ? (T)0.0 : io.out_asymmetry, (IS_PERF) ? nullptr : states)
+
     if (io.isPerfect()) {
       if (par.transfer_columns) {
-        kernelDirectDiagRead<T, true, true><<<nblocks, nthreads, 0, s>>>(
-            out_vec, output_weights, wo_chopper_data, out_size, n_vec, in_pos, in_neg, (T)0.0,
-            (T)0.0, (T)0.0, false, out_scale, (T)0.0, nullptr);
+        if (has_in_chop) {
+          RPU_LAUNCH_DIRECT_DIAG(true, true, true);
+        } else {
+          RPU_LAUNCH_DIRECT_DIAG(true, true, false);
+        }
       } else {
-        kernelDirectDiagRead<T, false, true><<<nblocks, nthreads, 0, s>>>(
-            out_vec, output_weights, wo_chopper_data, out_size, n_vec, in_pos, in_neg, (T)0.0,
-            (T)0.0, (T)0.0, false, out_scale, (T)0.0, nullptr);
+        if (has_in_chop) {
+          RPU_LAUNCH_DIRECT_DIAG(false, true, true);
+        } else {
+          RPU_LAUNCH_DIRECT_DIAG(false, true, false);
+        }
       }
     } else {
       if (par.transfer_columns) {
-        kernelDirectDiagRead<T, true, false><<<nblocks, nthreads, 0, s>>>(
-            out_vec, output_weights, wo_chopper_data, out_size, n_vec, in_pos, in_neg, io.out_noise,
-            io.out_bound, io.out_res, io.out_sto_round, out_scale, io.out_asymmetry, states);
+        if (has_in_chop) {
+          RPU_LAUNCH_DIRECT_DIAG(true, false, true);
+        } else {
+          RPU_LAUNCH_DIRECT_DIAG(true, false, false);
+        }
       } else {
-        kernelDirectDiagRead<T, false, false><<<nblocks, nthreads, 0, s>>>(
-            out_vec, output_weights, wo_chopper_data, out_size, n_vec, in_pos, in_neg, io.out_noise,
-            io.out_bound, io.out_res, io.out_sto_round, out_scale, io.out_asymmetry, states);
+        if (has_in_chop) {
+          RPU_LAUNCH_DIRECT_DIAG(false, false, true);
+        } else {
+          RPU_LAUNCH_DIRECT_DIAG(false, false, false);
+        }
       }
     }
+#undef RPU_LAUNCH_DIRECT_DIAG
     return;
   }
 
@@ -565,11 +721,89 @@ void TransferRPUDeviceCuda<T>::readAndUpdateWeightOutputs(
     const ChoppedWeightOutput<T> &cwo, const T lr, const PulsedUpdateMetaParameter<T> &up) {
 
   const int n_vec = cwo.getNumWeightOutputs();
-  T *out_vec =
-      this->context_->template getSharedBuffer<T>(RPU_BUFFER_DEVICE_0, n_vec * cwo.getOutSize());
+  if (n_vec == 0) {
+    return;
+  }
+  const auto &par = getPar();
+  const int out_size = cwo.getOutSize();
+  T *out_vec = this->context_->template getSharedBuffer<T>(RPU_BUFFER_DEVICE_0, n_vec * out_size);
 
-  readWeightOutputs(cwo, out_vec, (T)-1.0); // negative, see above
-  writeOneHot(1, out_vec, cwo.getValStart(), n_vec, fabsf(lr), up);
+  const T abs_lr = fabsf(lr);
+  bool fused_um = false;
+  if constexpr (std::is_same<T, float>::value) {
+    auto *to_dev = this->rpucuda_device_vec_[1].get();
+    const bool can_fuse_um =
+        (up.update_management || up.update_bl_management) && !up.d_sparsity &&
+        cwo.getFlexibleInSize() && (cwo.getPar().in_chop_prob <= (T)0.0) &&
+        detail::canUseDirectDiagRead(par.transfer_io) &&
+        (dynamic_cast<const PulsedRPUDeviceCuda<T> *>(to_dev) != nullptr) &&
+        !transfer_pwu_->checkForFPUpdate(to_dev, up) && (up.pulse_type != PulseType::NoneWithDevice);
+
+    if (can_fuse_um) {
+      fused_um = true;
+      auto *to_pulsed = static_cast<PulsedRPUDeviceCudaBase<T> *>(to_dev);
+      const T pc_lr = to_pulsed->getPulseCountLearningRate(abs_lr, n_vec, up);
+      const T weight_granularity = to_pulsed->getWeightGranularity();
+      int current_BL = 0;
+      T A = (T)0.0;
+      T B = (T)0.0;
+      up.calculateBlAB(current_BL, A, B, pc_lr, weight_granularity);
+
+      T *x_amax = nullptr;
+      T *d_amax = nullptr;
+      T *scale = nullptr;
+      T *x_sprob = nullptr;
+      T *d_sprob = nullptr;
+      int *K_values = nullptr;
+      transfer_pwu_->getBlm()->getOrCreateUmh()->preparePrecomputedOneHotUM(
+          n_vec, par.transfer_columns, up.update_management, up.update_bl_management,
+          weight_granularity, pc_lr, current_BL, up.um_grad_scale, B, A, x_amax, d_amax, scale,
+          x_sprob, d_sprob, K_values);
+
+      const auto &io = par.transfer_io;
+      const auto rp = detail::makeDirectDiagReadParams(io, par.transfer_columns, (T)-1.0);
+      const int nthreads = RPU_THREADS_PER_BLOCK_UPDATE;
+      const int n_lanes = getAbsMaxLanes(out_size, nthreads);
+      const int n_groups = nthreads / n_lanes;
+      const int nblocks =
+          MIN((n_vec + n_groups - 1) / n_groups, MAX(this->context_->getSMCount() * 4, 1));
+      const size_t shared_mem = (size_t)(nthreads / 32) * sizeof(float);
+      const bool need_rng = !io.isPerfect() &&
+                            ((io.out_noise > (T)0.0) || (io.out_sto_round && io.out_res > (T)0.0));
+      curandState *states =
+          need_rng ? this->context_->getRandomStates(nblocks * nthreads) : nullptr;
+      cudaStream_t s = this->context_->getStream();
+
+#define RPU_LAUNCH_DIRECT_DIAG_UM(TCOLS, IS_PERF)                                                  \
+  kernelDirectDiagReadWithUM<T, TCOLS, IS_PERF><<<nblocks, nthreads, shared_mem, s>>>(             \
+      out_vec, x_amax, d_amax, scale, x_sprob, d_sprob, K_values, cwo.getWeightOutputData(),       \
+      out_size, n_vec, n_lanes, rp.in_pos, (IS_PERF) ? (T)0.0 : io.out_noise,                      \
+      (IS_PERF) ? (T)0.0 : io.out_bound, (IS_PERF) ? (T)0.0 : io.out_res,                          \
+      (IS_PERF) ? false : io.out_sto_round, rp.out_scale, (IS_PERF) ? (T)0.0 : io.out_asymmetry,   \
+      up.update_management, up.update_bl_management, weight_granularity, fabsf(pc_lr), current_BL, \
+      up.um_grad_scale, B, A, (IS_PERF) ? nullptr : states)
+
+      if (io.isPerfect()) {
+        if (par.transfer_columns) {
+          RPU_LAUNCH_DIRECT_DIAG_UM(true, true);
+        } else {
+          RPU_LAUNCH_DIRECT_DIAG_UM(false, true);
+        }
+      } else {
+        if (par.transfer_columns) {
+          RPU_LAUNCH_DIRECT_DIAG_UM(true, false);
+        } else {
+          RPU_LAUNCH_DIRECT_DIAG_UM(false, false);
+        }
+      }
+#undef RPU_LAUNCH_DIRECT_DIAG_UM
+    }
+  }
+  if (!fused_um) {
+    readWeightOutputs(cwo, out_vec, (T)-1.0); // negative, see above
+  }
+
+  writeOneHot(1, out_vec, cwo.getValStart(), n_vec, abs_lr, up);
 
   this->context_->template releaseSharedBuffer<T>(RPU_BUFFER_DEVICE_0);
 }
@@ -747,7 +981,7 @@ void TransferRPUDeviceCuda<T>::updateWithWeightOutput(
     this->current_update_idx_ += m_batch;
 
     const T transfer_lr = par.getTransferLR(1, 0, lr);
-    if (transfer_lr != (T)0.0) {
+    if (weight_output_->getNumWeightOutputs() > 0 && transfer_lr != (T)0.0) {
       readAndUpdateWeightOutputs(*weight_output_, transfer_lr, par.transfer_up);
     }
     current_slice_indices_[0] = (i_slice + weight_output_->getNumWeightOutputs()) % par.getInSize();

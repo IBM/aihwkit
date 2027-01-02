@@ -113,6 +113,12 @@ public:
       bool verbose);
 
   UpdateManagementHelper<T> *getUmh() const { return &*umh_; };
+  UpdateManagementHelper<T> *getOrCreateUmh() {
+    if (umh_ == nullptr) {
+      umh_ = RPU::make_unique<UpdateManagementHelper<T>>(context_, x_size_, d_size_);
+    }
+    return &*umh_;
+  };
   void getAverageAbsMax(T &m_x, T &m_d) const;
   /* The same values without waiting (sum over the batch, number of non-zeros) */
   void copySumAbsMaxToHost(CudaHostValues<T> &host_values) const;

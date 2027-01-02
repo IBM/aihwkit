@@ -227,7 +227,7 @@ void ChoppedTransferRPUDeviceCuda<T>::writeMatrix(
    (with io-managed forward) and buffer the results in
    digital. Transfer only to next device if threshold is reached. */
 
-template <typename T, bool direct_read>
+template <typename T, bool direct_read, int chop_mode>
 __global__ void kernelChoppedTransfer(
     T *transfer_out,
     T *W_buffer,
@@ -235,6 +235,7 @@ __global__ void kernelChoppedTransfer(
     const chop_t *in_chopper,  // size: n_wo  NOTE: is already applied to transfer_in
     const chop_t *out_chopper, // size: n_wo * out_size
     const int out_size,
+    const FastDiv out_div,
     const int in_size,
     const int n_vec,
     const int start_read_idx,
@@ -284,20 +285,24 @@ __global__ void kernelChoppedTransfer(
     }
     T omega = no_buffer ? (T)0.0 : W_buffer[buffer_idx];
 
-    int i_wo = (int)idx / out_size;
-    const int out_idx = (int)idx - i_wo * out_size;
+    int i_wo = 0;
+    int out_idx = 0;
+    out_div.divmod((int)idx, i_wo, out_idx);
     for (int inp_idx = (int)idx; inp_idx < t_size; inp_idx += w_size, i_wo += in_size) {
 
-      chop_t out_chop = out_chopper[inp_idx];
       T x;
       if constexpr (direct_read) {
+        const chop_t in_chop = (chop_mode >= 1) ? in_chopper[i_wo] : (chop_t)1;
         x = detail::readDirectDiagValue<T>(
-            transfer_in, inp_idx, i_wo, out_idx, n_vec, in_chopper[i_wo], read_par, local_state);
+            transfer_in, inp_idx, i_wo, out_idx, n_vec, in_chop, read_par, local_state);
       } else {
         x = transfer_in[inp_idx];
       }
 
-      x = out_chop > 0 ? x : -x;
+      if constexpr (chop_mode == 2) {
+        chop_t out_chop = out_chopper[inp_idx];
+        x = out_chop > 0 ? x : -x;
+      }
       omega += x * lr_scale;
 
       // writing
@@ -449,16 +454,42 @@ void ChoppedTransferRPUDeviceCuda<T>::readAndUpdate(
   // `transfer_in` is either pre-read columns/rows or direct weight outputs
   // transfer a column/row from `from_device_idx` to the digital buffer `B`
   // `transfer_out`: the number of step to increase weight in `to_device_idx` by `B`;
+  const FastDiv out_div(out_size);
+  const bool has_out_chop = par.out_chop_prob > (T)0.0;
+  const bool has_in_chop = par.in_chop_prob > (T)0.0;
+  cudaStream_t s = this->context_->getStream();
   if (fuse_direct_read) {
-    kernelChoppedTransfer<T, true><<<nblocks, nthreads, 0, this->context_->getStream()>>>(
+    if (has_out_chop) {
+      kernelChoppedTransfer<T, true, 2><<<nblocks, nthreads, 0, s>>>(
+          transfer_out, B, transfer_in, cwo_->getWeightOutputInChopperData(),
+          cwo_->getWeightOutputOutChopperData(), out_size, out_div, in_size, n_vec, i_slice_start,
+          lr_scale, sub_momentum, up.desired_BL, par.forget_buffer, par.no_buffer, read_par,
+          read_states);
+    } else if (has_in_chop) {
+      kernelChoppedTransfer<T, true, 1><<<nblocks, nthreads, 0, s>>>(
+          transfer_out, B, transfer_in, cwo_->getWeightOutputInChopperData(),
+          cwo_->getWeightOutputOutChopperData(), out_size, out_div, in_size, n_vec, i_slice_start,
+          lr_scale, sub_momentum, up.desired_BL, par.forget_buffer, par.no_buffer, read_par,
+          read_states);
+    } else {
+      kernelChoppedTransfer<T, true, 0><<<nblocks, nthreads, 0, s>>>(
+          transfer_out, B, transfer_in, cwo_->getWeightOutputInChopperData(),
+          cwo_->getWeightOutputOutChopperData(), out_size, out_div, in_size, n_vec, i_slice_start,
+          lr_scale, sub_momentum, up.desired_BL, par.forget_buffer, par.no_buffer, read_par,
+          read_states);
+    }
+  } else if (has_out_chop) {
+    kernelChoppedTransfer<T, false, 2><<<nblocks, nthreads, 0, s>>>(
         transfer_out, B, transfer_in, cwo_->getWeightOutputInChopperData(),
-        cwo_->getWeightOutputOutChopperData(), out_size, in_size, n_vec, i_slice_start, lr_scale,
-        sub_momentum, up.desired_BL, par.forget_buffer, par.no_buffer, read_par, read_states);
+        cwo_->getWeightOutputOutChopperData(), out_size, out_div, in_size, n_vec, i_slice_start,
+        lr_scale, sub_momentum, up.desired_BL, par.forget_buffer, par.no_buffer, read_par,
+        read_states);
   } else {
-    kernelChoppedTransfer<T, false><<<nblocks, nthreads, 0, this->context_->getStream()>>>(
+    kernelChoppedTransfer<T, false, 0><<<nblocks, nthreads, 0, s>>>(
         transfer_out, B, transfer_in, cwo_->getWeightOutputInChopperData(),
-        cwo_->getWeightOutputOutChopperData(), out_size, in_size, n_vec, i_slice_start, lr_scale,
-        sub_momentum, up.desired_BL, par.forget_buffer, par.no_buffer, read_par, read_states);
+        cwo_->getWeightOutputOutChopperData(), out_size, out_div, in_size, n_vec, i_slice_start,
+        lr_scale, sub_momentum, up.desired_BL, par.forget_buffer, par.no_buffer, read_par,
+        read_states);
   }
 
   DEBUG_OUT("Out chopper: ");
@@ -651,12 +682,19 @@ void ChoppedTransferRPUDeviceCuda<T>::runUpdateKernel(
   //       same (up) context.
   CudaContextPtr c = up_context;
 
+  // Start async D2H copy of auto_scale / d_sparsity stats immediately after makeCounts,
+  // before the fast-device update and transfer kernels run, so the event completes in the
+  // background without stalling behind WBatchSharedWO / transfer on the next step.
+  if (!up._currently_tuning) {
+    startAutoScale(blm, m_batch, up.d_sparsity);
+  }
+
   // generate the choppers, advance counter, etc
   cwo_->makeWeightOutputChoppers(blm);
 
   // here m_batch data samples (gradients) are used to update the fast weight (the last device)
   //   no transfer happens during the update process
-  // if m_batch is greater than `transfer_every`, all transfers are deferred to the end 
+  // if m_batch is greater than `transfer_every`, all transfers are deferred to the end
   this->rpucuda_device_vec_[0]->runUpdateKernel(
       kpars, c, this->dev_weights_ptrs_[0], m_batch, blm, up, lr, dev_states, one_sided, nullptr,
       nullptr, &*cwo_);
@@ -665,8 +703,6 @@ void ChoppedTransferRPUDeviceCuda<T>::runUpdateKernel(
     cwo_->releaseBuffers();
     return;
   }
-  // does not wait, so that the kernels of the transfer can be started in the meantime
-  startAutoScale(blm, m_batch, up.d_sparsity);
 
   // let CWO do the counting
   this->current_update_idx_ = cwo_->getCounter();

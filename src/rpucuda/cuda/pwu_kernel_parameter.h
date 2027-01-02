@@ -99,24 +99,35 @@ namespace RPU {
   };
 
 #define RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(                                                      \
-    NUM_T, COUNT_T, TRANS, HAS_NOISE, S, NBLOCKS, NTHREADS, SHARED_MEM, KERNEL, FUNCTOR, GP_COUNT, \
-    ARGS)                                                                                          \
+    NUM_T, COUNT_T, TRANS, HAS_NOISE, CHOP_MODE, S, NBLOCKS, NTHREADS, SHARED_MEM, KERNEL,         \
+    FUNCTOR, GP_COUNT, ARGS)                                                                       \
   if (HAS_NOISE) {                                                                                 \
     if (TRANS) {                                                                                   \
-      KERNEL<NUM_T, 0, COUNT_T, true, true, FUNCTOR, GP_COUNT, true>                               \
+      KERNEL<NUM_T, 0, COUNT_T, true, true, FUNCTOR, GP_COUNT, true, CHOP_MODE>                    \
           <<<NBLOCKS, NTHREADS, SHARED_MEM, S>>> ARGS;                                             \
     } else {                                                                                       \
-      KERNEL<NUM_T, 0, COUNT_T, false, false, FUNCTOR, GP_COUNT, true>                             \
+      KERNEL<NUM_T, 0, COUNT_T, false, false, FUNCTOR, GP_COUNT, true, CHOP_MODE>                  \
           <<<NBLOCKS, NTHREADS, SHARED_MEM, S>>> ARGS;                                             \
     }                                                                                              \
   } else {                                                                                         \
     if (TRANS) {                                                                                   \
-      KERNEL<NUM_T, 0, COUNT_T, true, true, FUNCTOR, GP_COUNT, false>                              \
+      KERNEL<NUM_T, 0, COUNT_T, true, true, FUNCTOR, GP_COUNT, false, CHOP_MODE>                   \
           <<<NBLOCKS, NTHREADS, SHARED_MEM, S>>> ARGS;                                             \
     } else {                                                                                       \
-      KERNEL<NUM_T, 0, COUNT_T, false, false, FUNCTOR, GP_COUNT, false>                            \
+      KERNEL<NUM_T, 0, COUNT_T, false, false, FUNCTOR, GP_COUNT, false, CHOP_MODE>                 \
           <<<NBLOCKS, NTHREADS, SHARED_MEM, S>>> ARGS;                                             \
     }                                                                                              \
+  }
+
+#define RPU_LAUNCH_BO64_FUNCTOR_WO(                                                                \
+    NUM_T, HAS_NOISE, CHOP_MODE, S, NBLOCKS, NTHREADS, SHARED_MEM, KERNEL, FUNCTOR, GP_COUNT,      \
+    ARGS)                                                                                          \
+  if (HAS_NOISE) {                                                                                 \
+    KERNEL<NUM_T, 0, uint64_t, true, true, FUNCTOR, GP_COUNT, true, CHOP_MODE>                     \
+        <<<NBLOCKS, NTHREADS, SHARED_MEM, S>>> ARGS;                                               \
+  } else {                                                                                         \
+    KERNEL<NUM_T, 0, uint64_t, true, true, FUNCTOR, GP_COUNT, false, CHOP_MODE>                    \
+        <<<NBLOCKS, NTHREADS, SHARED_MEM, S>>> ARGS;                                               \
   }
 
 #define RPU_SWITCH_TRANS_TEMPLATE(                                                                 \
@@ -588,7 +599,7 @@ DEFINE_PWU_KERNEL_PARAMETER(
 
       if (this->implicit_pulses) {
         RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(
-            T, T, this->out_trans, has_noise, s, this->nblocks, this->nthreads, shared_mem,
+            T, T, this->out_trans, has_noise, 2, s, this->nblocks, this->nthreads, shared_mem,
             kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
             (dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
              rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),
@@ -601,25 +612,40 @@ DEFINE_PWU_KERNEL_PARAMETER(
              cwo->getDChopperInData(), cwo->getXChopperOutData(), cwo->getDChopperOutData(),
              cwo->getXSwitchingProbData(), cwo->getDSwitchingProbData(), dev_states));
       } else if (this->use_bo64) {
-        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(
-            T, uint64_t, this->out_trans, has_noise, s, this->nblocks, this->nthreads, shared_mem,
-            kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
-            (dev_weights, blm->getXCountsBo64Data(), this->x_size, blm->getDCountsBo64Data(),
-             this->d_size, rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),
-             rpucuda_device->get1ParamsData(), rpucuda_device->getGlobalParamsData(),
-             blm->getCurrentBL(), blm->getBo64Batch(m_batch), batch_load_stride, dw_min_std,
-             cwo->getWeightOutputData(), cwo->getWeightOutputInChopperData(),
-             cwo->getWeightOutputOutChopperData(), cwo->getNumWeightOutputs(), cwo->getNWOCounter(),
-             cwo_par.every, cwo_par.use_columns, cwo->getValStart(), cwo->getBatchStart(),
-             cwo->getFlexibleInSize(), cwo_par.in_chop_prob, cwo_par.out_chop_prob,
-             cwo->getXChopperInData(), cwo->getDChopperInData(), cwo->getXChopperOutData(),
-             cwo->getDChopperOutData(), cwo->getXSwitchingProbData(), cwo->getDSwitchingProbData(),
-             dev_states, cwo->getWeightOutputSignalsData(), m_batch,
-             blm->getKnData(up.update_bl_management, m_batch)));
+        // Specialize BO64 WO kernel by chopper mode:
+        // 0 = no choppers (TTv1/TTv2), 1 = in_chopper only (AGAD/c-TTv2), 2 = full choppers
+        const int chop_mode =
+            (cwo_par.out_chop_prob > (T)0.0) ? 2 : ((cwo_par.in_chop_prob > (T)0.0) ? 1 : 0);
+#define RPU_BO64_WO_ARGS                                                                           \
+  (dev_weights, blm->getXCountsBo64Data(), this->x_size, blm->getDCountsBo64Data(), this->d_size,  \
+   rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),                             \
+   rpucuda_device->get1ParamsData(), rpucuda_device->getGlobalParamsData(), blm->getCurrentBL(),   \
+   blm->getBo64Batch(m_batch), batch_load_stride, dw_min_std, cwo->getWeightOutputData(),          \
+   cwo->getWeightOutputInChopperData(), cwo->getWeightOutputOutChopperData(),                      \
+   cwo->getNumWeightOutputs(), cwo->getNWOCounter(), cwo_par.every, cwo_par.use_columns,           \
+   cwo->getValStart(), cwo->getBatchStart(), cwo->getFlexibleInSize(), cwo_par.in_chop_prob,       \
+   cwo_par.out_chop_prob, cwo->getXChopperInData(), cwo->getDChopperInData(),                      \
+   cwo->getXChopperOutData(), cwo->getDChopperOutData(), cwo->getXSwitchingProbData(),             \
+   cwo->getDSwitchingProbData(), dev_states, cwo->getWeightOutputSignalsData(), m_batch,           \
+   blm->getKnData(up.update_bl_management, m_batch))
+        if (chop_mode == 0) {
+          RPU_LAUNCH_BO64_FUNCTOR_WO(
+              T, has_noise, 0, s, this->nblocks, this->nthreads, shared_mem,
+              kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count, RPU_BO64_WO_ARGS);
+        } else if (chop_mode == 1) {
+          RPU_LAUNCH_BO64_FUNCTOR_WO(
+              T, has_noise, 1, s, this->nblocks, this->nthreads, shared_mem,
+              kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count, RPU_BO64_WO_ARGS);
+        } else {
+          RPU_LAUNCH_BO64_FUNCTOR_WO(
+              T, has_noise, 2, s, this->nblocks, this->nthreads, shared_mem,
+              kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count, RPU_BO64_WO_ARGS);
+        }
+#undef RPU_BO64_WO_ARGS
       } else {
         RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(
-            T, uint32_t, this->out_trans, has_noise, s, this->nblocks, this->nthreads, shared_mem,
-            kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
+            T, uint32_t, this->out_trans, has_noise, 2, s, this->nblocks, this->nthreads,
+            shared_mem, kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
             (dev_weights, blm->getXCountsData(), this->x_size, blm->getDCountsData(), this->d_size,
              rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),
              rpucuda_device->get1ParamsData(), rpucuda_device->getGlobalParamsData(),
@@ -636,7 +662,7 @@ DEFINE_PWU_KERNEL_PARAMETER(
     } else {
       if (this->implicit_pulses) {
         RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(
-            T, T, this->out_trans, has_noise, s, this->nblocks, this->nthreads, shared_mem,
+            T, T, this->out_trans, has_noise, 0, s, this->nblocks, this->nthreads, shared_mem,
             kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
             (dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
              rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),
@@ -644,8 +670,8 @@ DEFINE_PWU_KERNEL_PARAMETER(
              batch_load_stride, dw_min_std, nullptr, nullptr, nullptr, 0, 0, 0, false, 0, 0, false,
              (T)0, (T)0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, dev_states));
       } else if (this->use_bo64) {
-        RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(
-            T, uint64_t, this->out_trans, has_noise, s, this->nblocks, this->nthreads, shared_mem,
+        RPU_LAUNCH_BO64_FUNCTOR_WO(
+            T, has_noise, 0, s, this->nblocks, this->nthreads, shared_mem,
             kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
             (dev_weights, blm->getXCountsBo64Data(), this->x_size, blm->getDCountsBo64Data(),
              this->d_size, rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),
@@ -656,8 +682,8 @@ DEFINE_PWU_KERNEL_PARAMETER(
              blm->getKnData(up.update_bl_management, m_batch)));
       } else {
         RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO(
-            T, uint32_t, this->out_trans, has_noise, s, this->nblocks, this->nthreads, shared_mem,
-            kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
+            T, uint32_t, this->out_trans, has_noise, 0, s, this->nblocks, this->nthreads,
+            shared_mem, kernelUpdateWBatchSharedWeightOutputFunctor, FunctorT, gp_count,
             (dev_weights, blm->getXCountsData(), this->x_size, blm->getDCountsData(), this->d_size,
              rpucuda_device->get4ParamsData(), rpucuda_device->get2ParamsData(),
              rpucuda_device->get1ParamsData(), rpucuda_device->getGlobalParamsData(),
@@ -739,6 +765,7 @@ DEFINE_PWU_KERNEL_PARAMETER(
 #undef RPU_SWITCH_TRANS_TEMPLATE_OS
 #undef RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR
 #undef RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_WO
+#undef RPU_LAUNCH_BO64_FUNCTOR_WO
 #undef RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_OS
 #undef RPU_SWITCH_TRANS_TEMPLATE_FUNCTOR_IMPLICIT
 
