@@ -42,6 +42,7 @@ Note:
 """
 
 import argparse
+import gc
 import json
 import math
 import os
@@ -60,6 +61,7 @@ from torch.profiler import ProfilerActivity, profile, record_function
 import aihwkit
 from aihwkit.simulator.configs import (
     OneSidedUnitCell,
+    ProceduralParamsMode,
     SoftBoundsReferenceDevice,
     UnitCellRPUConfig,
     VectorUnitCell,
@@ -144,6 +146,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--in-chop-prob", type=float, help="override of the preset value")
     parser.add_argument("--dw-min-std", type=float, help="override the pulse noise of all devices")
     parser.add_argument("--write-noise-std", type=float, help="override it for all devices")
+    parser.add_argument(
+        "--procedural-params",
+        choices=["off", "on", "auto"],
+        default="off",
+        help="static D2D parameter generation mode (off, on, auto)",
+    )
     parser.add_argument("--repeats", type=int, default=50, help="timed iterations per phase")
     parser.add_argument("--warmup", type=int, default=10, help="minimal number of warm-up updates")
     parser.add_argument("--profile-repeats", type=int, default=5, help="0 disables the profiler")
@@ -249,6 +257,12 @@ def create_rpu_config(name: str, args: argparse.Namespace) -> Any:
             device.dw_min_std = args.dw_min_std
         if args.write_noise_std is not None:
             device.write_noise_std = args.write_noise_std
+    mode_map = {
+        "off": ProceduralParamsMode.OFF,
+        "on": ProceduralParamsMode.ON,
+        "auto": ProceduralParamsMode.AUTO,
+    }
+    rpu_config.runtime.procedural_params = mode_map[args.procedural_params]
     return rpu_config
 
 
@@ -443,10 +457,29 @@ def run_config(
     device = torch.device(args.device)
     rpu_config = create_rpu_config(name, args)
     warmup = get_warmup(name, rpu_config, in_size, m_batch, args.warmup)
+    gc.collect()
+    free_before = 0
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize(device)
+        free_before, _ = torch.cuda.mem_get_info(device)
+    t0 = time.perf_counter()
     runner = Runner(rpu_config, out_size, in_size, m_batch, device)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        free_after, _ = torch.cuda.mem_get_info(device)
+        vram_mb = max(0.0, (free_before - free_after) / 1e6)
+    else:
+        vram_mb = 0.0
+    init_ms = 1e3 * (time.perf_counter() - t0)
 
     title = "{} {}x{} (out x in), batch {}".format(name, out_size, in_size, m_batch)
-    print("\n=== {} [warm-up: {} updates]".format(title, warmup), flush=True)
+    print(
+        "\n=== {} [warm-up: {} updates, init: {:.1f} ms, VRAM: {:.1f} MB]".format(
+            title, warmup, init_ms, vram_mb
+        ),
+        flush=True,
+    )
     for phase in PHASES:  # also triggers the kernel tuning of the first update
         for _ in range(warmup if phase == "update" else args.warmup):
             runner.phases[phase]()
@@ -457,6 +490,8 @@ def run_config(
         "in_size": in_size,
         "batch_size": m_batch,
         "warmup": warmup,
+        "init_ms": init_ms,
+        "vram_mb": vram_mb,
         "phases": {},
     }
     for phase in PHASES:

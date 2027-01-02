@@ -19,7 +19,8 @@ The format is based on [Keep a Changelog], and this project adheres to
 * Compile the C++/CUDA library with `pip install -e . --no-build-isolation`, optionally with CUDA (`USE_CUDA=ON`) for the detected GPU architectures, and with `cmake` options passed through the `CMAKE_ARGS` environment variable
 * Support Apple's Accelerate framework as BLAS backend on macOS with `-DRPU_BLAS=Accelerate`
 * Compile and run all C++ tests with `make cpp_tests`. They use the library compiled by `pip install -e . --no-build-isolation`, which is not compiled again (see the installation guide)
-* Targeted C++ CUDA unit tests for `Maximizer`, `IOManager`, `UpdateManagementHelper`, `BitLineMaker`, `PulsedWeightUpdater`, `DynamicTransferRPUDeviceCuda`, and pulsed device noise/write-noise distributions
+* Targeted C++ CUDA unit tests for `Maximizer`, `IOManager`, `IOIterator`, `UpdateManagementHelper`, `BitLineMaker`, `PulsedWeightUpdater`, `TransferRPUDeviceCuda`, `BufferedTransferRPUDeviceCuda`, `ChoppedTransferRPUDeviceCuda`, `DynamicTransferRPUDeviceCuda`, `ProceduralParams`, and pulsed device noise/write-noise distributions
+* Opt-in procedural on-the-fly static device parameter generation via `rpu_config.runtime.procedural_params` (`ProceduralParamsMode.OFF`, `ON`, `AUTO`): deterministically computes static D2D parameters in registers using `Philox4x32-7` + Box-Muller (avoiding host RAM and GPU VRAM allocation of per-weight parameter arrays for `ConstantStep`, `SoftBoundsReference`, `LinearStep` / `SoftBounds`, `ExpStep`, `PiecewiseStep`, and all compound cells), with automatic materialization on `set_hidden_parameters` in `AUTO` mode, compact seed-based checkpoints (loading explicit `hidden_parameters` automatically switches to `OFF`), and compile-time golden-vector `static_assert` guards
 
 ### Changed
 
@@ -35,6 +36,9 @@ The format is based on [Keep a Changelog], and this project adheres to
 * Copy each part of the input only once for all tiles that use it if a layer is divided into several tiles
 * Repeat only the vectors that exceed the output bound in the bound management of the forward pass on CUDA, as on the CPU. Before, the whole batch was repeated
 * The pulse noise on CUDA (`dw_min_std`, `write_noise_std`) never exceeds 4.85 standard deviations, and results with a fixed seed differ from earlier versions. Compile with `-DRPU_USE_EXACT_PULSE_NOISE=ON` to get exact, but slower, normal random numbers
+* Lazily allocate optional `PulsedRPUDevice` arrays (`w_decay_scale_`, `w_diffusion_rate_`, `w_reset_bias_`, `w_persistent_`) on CPU and CUDA only when enabled, and speed up `RealWorldRNG` tile initialization for large DNNs
+* Further reduce CUDA launch overhead and fuse transfer kernels: fuse direct diagonal readout into `kernelChoppedTransfer` and `kernelDynamicTransfer` (for single-wrap transfers) and with `UpdateManagementHelper` (`kernelDirectDiagReadWithUM`) for `TransferCompound` / `BufferedTransferCompound`, specialize BO64 `WeightOutput` kernels by chopper mode (none / in-chopper / full), and start `auto_scale` / `d_sparsity` D2H copies asynchronously before update kernels
+* Align CPU `ChoppedTransferCompound` and `DynamicTransferCompound` semantics with CUDA (taking CUDA as reference): regular `in_chopper` flip phase (`transfer_counter % ceil(1/in_chop_prob) == 0`), input-side chopper sign on readout, batch-level `auto_scale` updates, `floorf` for automatic `transfer_every < 0`, and `DynamicTransfer` batch-level post-warmup write gating and per-column `transfers_since_in_chop` tracking
 
 ### Fixed
 
@@ -55,6 +59,11 @@ The format is based on [Keep a Changelog], and this project adheres to
 * Use the given `PYTHON_EXECUTABLE` in `cmake` if several Python versions are installed
 * Declare all packages needed for compiling (`setuptools`, `wheel`, `ninja`) as dependencies, add `datasets` and `wandb` to the `examples` extra, and add the missing `visualization` and `fitting` extras
 * Evaluate the `CUBLAS_CALL` argument only once and handle all `cublasStatus_t` enum values (silencing `-Wswitch` compiler warnings), and guard `hostRint(double)` with `RPU_USE_DOUBLE` in `rpucuda_chopped_transfer_device.cu`
+* Fix forward/backward input and output bound clipping gradients in `AnalogFunction` / `TileWithPeriphery` (avoiding spurious clipping under `is_perfect` or noise management and matching `TorchInferenceTile` STE bound gradients)
+* Fix `VectorRPUDevice` copy constructor clearing `reduce_weightening_` inside `allocateContainers()`, which caused cloned compound devices and CUDA `dump_extra` states to lose `reduce_weightening`
+* Fix missing `assignTranspose` for `dev_running_mean_` and `dev_past_mean_` in `DynamicTransferRPUDeviceCuda::populateFrom` and `setDeviceParameterFrom` when `transfer_columns == true`
+* Fix `PulsedRPUDevice::copyInvertDeviceParameter` and `SoftBoundsReferenceRPUDevice::copyInvertDeviceParameter` to copy inverted parameters from the source device rather than mutating `this`'s own arrays
+* Fix host temporary-buffer memory leak (`tmp_reference`) in `PowStepReferenceRPUDeviceCuda`, and ensure `ChoppedTransfer` updates visible weights (`gamma > 0`) on batches with zero weight outputs (`n_wo == 0`)
 
 ## [1.2.0] - 2026/10/21
 

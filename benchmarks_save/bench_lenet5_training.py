@@ -25,6 +25,7 @@ Example::
 """
 
 import argparse
+import gc
 import json
 import os
 import statistics
@@ -44,6 +45,7 @@ from aihwkit.nn import AnalogConv2d, AnalogLinear, AnalogSequential
 from aihwkit.optim import AnalogSGD
 from aihwkit.simulator.configs import (
     FloatingPointRPUConfig,
+    ProceduralParamsMode,
     SoftBoundsReferenceDevice,
     build_config,
 )
@@ -70,6 +72,12 @@ def get_parser(description: str) -> argparse.ArgumentParser:
         "--blocking",
         action="store_true",
         help="wait for the GPU at the end of each forward, backward, and update of a tile",
+    )
+    parser.add_argument(
+        "--procedural-params",
+        choices=["off", "on", "auto"],
+        default="off",
+        help="static D2D parameter generation mode (off, on, auto)",
     )
     parser.add_argument("--seed", type=int, default=1, help="for initial weights and shuffling")
     parser.add_argument("--warmup", type=int, default=100, help="first steps, not timed")
@@ -107,6 +115,12 @@ def create_rpu_config(name: str, args: argparse.Namespace) -> Any:
     rpu_config = build_config(CONFIGS[name], device=SoftBoundsReferenceDevice(dw_min=args.dw_min))
     if args.transfer_every is not None:
         rpu_config.device.transfer_every = args.transfer_every
+    mode_map = {
+        "off": ProceduralParamsMode.OFF,
+        "on": ProceduralParamsMode.ON,
+        "auto": ProceduralParamsMode.AUTO,
+    }
+    rpu_config.runtime.procedural_params = mode_map[args.procedural_params]
     return rpu_config
 
 
@@ -353,10 +367,19 @@ def run_config(
 
 def print_summary(results: List[Dict[str, Any]]) -> None:
     """Print one line for each learning rule."""
-    columns = ("config", "step ms", *(phase + " ms" for phase in PHASES), "test error %")
+    columns = (
+        "config",
+        "init ms",
+        "VRAM MB",
+        "step ms",
+        *(phase + " ms" for phase in PHASES),
+        "test error %",
+    )
     print("\n" + "".join("{:>14}".format(column) for column in columns))
     for result in results:
         values = [
+            result.get("init_ms", 0.0),
+            result.get("vram_mb", 0.0),
             result["epochs"][-1]["step_ms"],
             *(result["phases_ms"][phase] for phase in PHASES),
             result["epochs"][-1]["test_error"],
@@ -383,7 +406,29 @@ def run_benchmark(
     results = []
     for name in args.configs:
         torch.manual_seed(args.seed)
-        results.append(run_config(name, create_model(name, args), train_data, test_data, args))
+        gc.collect()
+        free_before = 0
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize(device)
+            free_before, _ = torch.cuda.mem_get_info(device)
+        t0 = time.perf_counter()
+        model = create_model(name, args).to(device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+            free_after, _ = torch.cuda.mem_get_info(device)
+            vram_mb = max(0.0, (free_before - free_after) / 1e6)
+        else:
+            vram_mb = 0.0
+        init_ms = 1e3 * (time.perf_counter() - t0)
+        res = run_config(name, model, train_data, test_data, args)
+        res["init_ms"] = init_ms
+        res["vram_mb"] = vram_mb
+        results.append(res)
+        del model
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
     print_summary(results)
 
     if args.output:
