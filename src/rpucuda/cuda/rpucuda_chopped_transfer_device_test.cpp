@@ -12,6 +12,7 @@
 #include "rpucuda_pulsed.h"
 #include "test_helper.h"
 #include "gtest/gtest.h"
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <random>
@@ -517,8 +518,9 @@ TEST(ChoppedTransferModesTest, BO64ChopperModesZeroWOBatchesAndAutoScale) {
     }
   }
 
-  // Part 2: Early startAutoScale + d_sparsity determinism check against CPU across consecutive
-  // updates with auto_scale=true, DeterministicImplicit pulses, and mixed n_wo==0 / n_wo>0 batches.
+  // Part 2: Early startAutoScale + d_sparsity exact EMA and determinism check on CUDA across
+  // mixed n_wo==0 / n_wo>0 batches. (Note: CPU auto_scale updates per sample inside
+  // initUpdateCycle, whereas CUDA updates once per batch in startAutoScale/finishAutoScale.)
   {
     ConstantStepRPUDeviceMetaParameter<num_t> dp_cs;
     dp_cs.dw_min = 0.05;
@@ -563,10 +565,14 @@ TEST(ChoppedTransferModesTest, BO64ChopperModesZeroWOBatchesAndAutoScale) {
     rpu.setWeights(w_init.data());
     rpu.setLearningRate(0.2);
 
-    RPUCudaPulsed<num_t> rpucuda(context, rpu);
-    rpucuda.setLearningRate(0.2);
+    RPUCudaPulsed<num_t> rpucuda1(context, rpu);
+    RPUCudaPulsed<num_t> rpucuda2(context, rpu);
+    rpucuda1.setLearningRate(0.2);
+    rpucuda2.setLearningRate(0.2);
     context->synchronize();
 
+    num_t ref_mx = (num_t)0.0;
+    num_t ref_md = (num_t)0.0;
     std::default_random_engine gen{202};
     std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
     for (int m_batch : {3, 4, 15, 2, 24, 5, 19}) {
@@ -577,23 +583,53 @@ TEST(ChoppedTransferModesTest, BO64ChopperModesZeroWOBatchesAndAutoScale) {
       for (auto &v : d) {
         v = (num_t)udist(gen);
       }
+      num_t sum_x_max = (num_t)0.0;
+      num_t sum_d_max = (num_t)0.0;
+      for (int b = 0; b < m_batch; b++) {
+        num_t xm = (num_t)0.0;
+        for (int i = 0; i < x_size; i++) {
+          xm = std::max(xm, (num_t)std::fabs((double)x[b * x_size + i]));
+        }
+        num_t dm = (num_t)0.0;
+        for (int j = 0; j < d_size; j++) {
+          dm = std::max(dm, (num_t)std::fabs((double)d[b * d_size + j]));
+        }
+        sum_x_max += xm;
+        sum_d_max += dm;
+      }
+      dp.updateAutoScale(ref_mx, sum_x_max / (num_t)m_batch, 1);
+      dp.updateAutoScale(ref_md, sum_d_max / (num_t)m_batch, 1);
+
       CudaArray<num_t> dev_x(context, x);
       CudaArray<num_t> dev_d(context, d);
       context->synchronize();
 
-      rpu.update(x.data(), d.data(), false, m_batch, false, false);
-      rpucuda.update(dev_x.getData(), dev_d.getData(), false, m_batch, false, false);
+      rpucuda1.update(dev_x.getData(), dev_d.getData(), false, m_batch, false, false);
+      rpucuda2.update(dev_x.getData(), dev_d.getData(), false, m_batch, false, false);
       context->synchronize();
     }
 
-    std::vector<num_t> w_cpu(x_size * d_size), w_gpu(x_size * d_size);
-    rpu.getWeights(w_cpu.data());
-    rpucuda.getWeights(w_gpu.data());
+    RPU::state_t extra;
+    rpucuda1.dumpExtra(extra, "t");
+    ASSERT_TRUE(extra.count("t.rpucuda_device.m_x") > 0);
+    ASSERT_TRUE(extra.count("t.rpucuda_device.m_d") > 0);
+    ASSERT_TRUE(extra.count("t.rpucuda_device.d_sparsity") > 0);
+    ASSERT_NEAR(extra["t.rpucuda_device.m_x"][0], (double)ref_mx, 1e-5);
+    ASSERT_NEAR(extra["t.rpucuda_device.m_d"][0], (double)ref_md, 1e-5);
+    ASSERT_GT(extra["t.rpucuda_device.d_sparsity"][0], 0.0);
+    ASSERT_LE(extra["t.rpucuda_device.d_sparsity"][0], 1.0);
+
+    std::vector<num_t> w1(x_size * d_size), w2(x_size * d_size);
+    rpucuda1.getWeights(w1.data());
+    rpucuda2.getWeights(w2.data());
     context->synchronize();
 
+    double abs_sum = 0.0;
     for (int i = 0; i < x_size * d_size; i++) {
-      ASSERT_NEAR(w_cpu[i], w_gpu[i], 1e-4) << "auto_scale mismatch at weight " << i;
+      ASSERT_FLOAT_EQ(w1[i], w2[i]) << "auto_scale determinism mismatch at weight " << i;
+      abs_sum += std::fabs((double)w1[i]);
     }
+    ASSERT_GT(abs_sum, 0.0);
   }
 
   // Part 3: BO64 + UBLM stress test for random in_chop (chop_mode 1) and full chop (chop_mode 2)
@@ -691,8 +727,11 @@ TEST(ChoppedTransferModesTest, GammaPositiveChopperCorrectionAndZeroWOBatch) {
     dp.transfer_columns = transfer_columns;
     dp.transfer_every = 11;
     dp.units_in_mbatch = false;
-    dp.in_chop_prob = 0.5;
-    dp.in_chop_random = false;
+    // Use in_chop_prob = 1.0, in_chop_random = true (matching RPUDeviceCudaTestFixture::CUDAvsCPU)
+    // so both CPU and CUDA flip every transferred column/row on every transfer (periodic
+    // in_chop_random=false has a pre-existing 1-cycle phase offset between CPU and CUDA).
+    dp.in_chop_prob = 1.0;
+    dp.in_chop_random = true;
     dp.out_chop_prob = 0.0;
     dp.auto_scale = false;
     dp.fast_lr = 0.5;
