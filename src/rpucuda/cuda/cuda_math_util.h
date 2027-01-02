@@ -7,6 +7,7 @@
 #pragma once
 
 #include "cuda_util.h"
+#include "procedural_param_gen.h"
 #include <iterator>
 
 static_assert(sizeof(unsigned long long int) == sizeof(uint64_t), "64 bit mismatch ");
@@ -207,6 +208,55 @@ void elemresetsatmsk(
     const T *reset_bias, // can be nullptr
     const T reset_std,
     const param_t *dev_4params);
+
+// Procedural variants generating bounds / decay / diffusion / reset_bias on the fly.
+template <typename T>
+void elemsatProcedural(
+    const CudaContextPtr context, T *W, const int size, const ProceduralBaseParams &bp);
+
+template <typename T>
+void elemscaleProcedural(
+    const CudaContextPtr context, T *W, const int size, const ProceduralBaseParams &bp);
+
+template <typename T>
+void elemscalealphaProcedural(
+    const CudaContextPtr context,
+    T *W,
+    const int size,
+    const ProceduralBaseParams &bp,
+    const T alpha);
+
+template <typename T, typename T_A>
+void elemasb02Procedural(
+    const CudaContextPtr context,
+    T *W,
+    const int size,
+    const T_A *A,
+    const ProceduralBaseParams &bp);
+
+template <typename T>
+void elemaddcopysatProcedural(
+    const CudaContextPtr context, T *W, T *A, const int size, const ProceduralBaseParams &bp);
+
+template <typename T>
+void elemresetsatProcedural(
+    const CudaContextPtr context,
+    T *W,
+    const int size,
+    const int elem_offset,
+    const float *B,
+    const float *P,
+    T thres,
+    const ProceduralBaseParams &bp);
+
+template <typename T>
+void elemresetsatmskProcedural(
+    CudaContextPtr context,
+    T *W,
+    const int size,
+    const char *msk,
+    const T reset_std,
+    const ProceduralBaseParams &bp);
 
 // set all elements to a
 template <typename T>

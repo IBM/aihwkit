@@ -88,6 +88,26 @@ public:
 
   std::vector<T> getReduceWeightening() const;
   std::vector<uint64_t> getPulseCounters() const override;
+  bool hasProceduralParams() const override {
+    for (const auto &dev : rpucuda_device_vec_) {
+      if (dev && dev->hasProceduralParams()) {
+        return true;
+      }
+    }
+    return false;
+  };
+  void syncProceduralParamsFrom(const AbstractRPUDevice<T> &rpu_device_in) override {
+    const auto *rpu_vec = dynamic_cast<const VectorRPUDevice<T> *>(&rpu_device_in);
+    if (!rpu_vec) {
+      return;
+    }
+    const auto &cpu_devs = rpu_vec->getRpuVec();
+    for (size_t k = 0; k < rpucuda_device_vec_.size() && k < cpu_devs.size(); ++k) {
+      if (rpucuda_device_vec_[k] && cpu_devs[k]) {
+        rpucuda_device_vec_[k]->syncProceduralParamsFrom(*cpu_devs[k]);
+      }
+    }
+  };
 
 protected:
   virtual void reduceToWeights(CudaContextPtr c, T *dev_weights);

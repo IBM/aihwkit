@@ -172,6 +172,16 @@ public:
   void getDeviceParameterNames(std::vector<std::string> &names) const override;
   void getDeviceParameter(std::vector<T *> &data_ptrs) override;
   void setDeviceParameter(const std::vector<T *> &data_ptrs) override;
+  bool hasProceduralParams() const override {
+    return rpucuda_device_ != nullptr && rpucuda_device_->hasProceduralParams();
+  };
+  std::vector<T> getHiddenWeightsData() const override {
+    return rpucuda_device_ != nullptr ? rpucuda_device_->getHiddenWeights() : std::vector<T>();
+  };
+  void setHiddenWeightsData(const std::vector<T> &data) override {
+    UNUSED(data);
+    RPU_FATAL("setHiddenWeightsData is only supported on CPU tiles before moving to CUDA.");
+  };
   void dumpExtra(RPU::state_t &extra, const std::string prefix) override;
   void loadExtra(const RPU::state_t &extra, const std::string prefix, bool strict) override;
 

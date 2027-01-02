@@ -213,6 +213,21 @@ template <typename T> int VectorRPUDevice<T>::getHiddenWeightsCount() const {
   return m;
 }
 
+template <typename T> std::vector<T> VectorRPUDevice<T>::getHiddenWeightsData() const {
+  std::vector<T> data;
+  if (!n_devices_) {
+    return data;
+  }
+  const size_t size = (size_t)this->size_;
+  data.reserve((size_t)getHiddenWeightsCount() * size);
+  for (int k = 0; k < n_devices_; ++k) {
+    data.insert(data.end(), weights_vec_[k][0], weights_vec_[k][0] + size);
+    std::vector<T> sub = rpu_device_vec_[k]->getHiddenWeightsData();
+    data.insert(data.end(), sub.begin(), sub.end());
+  }
+  return data;
+}
+
 template <typename T> void VectorRPUDevice<T>::setHiddenWeights(const std::vector<T> &data) {
   /* hidden weights are expected in the usual row-major format (first x_size then d_size)*/
 

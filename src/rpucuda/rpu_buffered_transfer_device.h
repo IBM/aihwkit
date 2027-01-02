@@ -133,6 +133,7 @@ public:
   void getDeviceParameter(T **weights, std::vector<T *> &data_ptrs) override;
   void setDeviceParameter(T **out_weights, const std::vector<T *> &data_ptrs) override;
   int getHiddenWeightsCount() const override;
+  std::vector<T> getHiddenWeightsData() const override;
   void setHiddenWeights(const std::vector<T> &data) override;
 
   void readAndUpdate(

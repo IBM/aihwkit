@@ -422,6 +422,22 @@ template <typename T> int DynamicTransferRPUDevice<T>::getHiddenWeightsCount() c
   return m + add_n;
 }
 
+template <typename T> std::vector<T> DynamicTransferRPUDevice<T>::getHiddenWeightsData() const {
+  if (!this->n_devices_) {
+    return std::vector<T>();
+  }
+  if (this->n_devices_ != 2) {
+    RPU_FATAL("Only 2 devices supported");
+  }
+  std::vector<T> data = TransferRPUDevice<T>::getHiddenWeightsData();
+  const size_t size = (size_t)this->size_;
+  data.reserve(data.size() + 3 * size);
+  data.insert(data.end(), this->transfer_buffer_vec_[0].begin(), this->transfer_buffer_vec_[0].end());
+  data.insert(data.end(), running_mean_.begin(), running_mean_.end());
+  data.insert(data.end(), past_mean_.begin(), past_mean_.end());
+  return data;
+}
+
 template <typename T>
 void DynamicTransferRPUDevice<T>::setHiddenWeights(const std::vector<T> &data) {
   /* hidden weights are expected in the usual row-major format (first x_size then d_size)*/

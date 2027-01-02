@@ -372,6 +372,62 @@ __device__ __forceinline__ void applyOneFunctor(
     __syncthreads();                                                                               \
   }
 
+// Default zero-overhead stored parameter loader (identical PTX to direct loads).
+struct StoredParamLoader {
+  __device__ __forceinline__ void load(
+      const param_t *params,
+      const param_t *params_2,
+      int idx,
+      int /*d_idx*/,
+      int /*x_idx*/,
+      param4_t &par_4,
+      param2_t &par_2) const {
+    if (params != nullptr) {
+      par_4 = reinterpret_cast<const param4_t *>(params)[idx];
+    }
+    if (params_2 != nullptr) {
+      par_2 = reinterpret_cast<const param2_t *>(params_2)[idx];
+    }
+  }
+};
+
+// Procedural on-the-fly parameter loader (separate kernel instantiation so stored kernels keep
+// unchanged register usage and occupancy).
+template <typename SynapseParamGen> struct ProceduralParamLoader {
+  ProceduralBaseParams base_params;
+  SynapseParamGen synapse_gen;
+
+  __device__ __forceinline__ void load(
+      const param_t * /*params*/,
+      const param_t * /*params_2*/,
+      int /*idx*/,
+      int d_idx,
+      int x_idx,
+      param4_t &par_4,
+      param2_t &par_2) const {
+    float w_min, sd, w_max, su, p2_x, p2_y;
+    synapse_gen.generate(base_params, d_idx, x_idx, w_min, sd, w_max, su, p2_x, p2_y);
+    par_4.x = (param_t)w_min;
+    par_4.y = (param_t)sd;
+    par_4.z = (param_t)w_max;
+    par_4.w = (param_t)su;
+    if constexpr (SynapseParamGen::kHasParam2) {
+      par_2.x = (param_t)p2_x;
+      par_2.y = (param_t)p2_y;
+    }
+  }
+};
+
+#define RPU_FUNCTOR_LOAD_PARAMS_WITH(LOADER, D_IDX, X_IDX)                                         \
+  {                                                                                                \
+    w = weights[idx];                                                                              \
+    (LOADER).load(params, params_2, idx, (D_IDX), (X_IDX), par_4, par_2);                          \
+    if (use_par_1) {                                                                               \
+      par_1 = params_1[idx];                                                                       \
+    }                                                                                              \
+    prepareFunctor(up_fun, par_4, global_par, 0);                                                  \
+  }
+
 #define RPU_FUNCTOR_LOAD_PARAMS                                                                    \
   {                                                                                                \
     w = weights[idx];                                                                              \
@@ -1081,6 +1137,7 @@ template <
     bool x_hot, // whether the x vectors are one-hot, otherwise the d vectors
     typename UpdateFunctor,
     int global_params_count = 1,
+    typename ParamLoader = StoredParamLoader,
     typename std::enable_if<(global_params_count > 0), int>::type = 0>
 __global__ void kernelUpdateWOneHotFunctor(
     T *weights,
@@ -1096,7 +1153,8 @@ __global__ void kernelUpdateWOneHotFunctor(
     const int m_batch_in,
     const int hot_start, // position of the one in the first vector
     const T dw_min_std,
-    curandState *random_states) {
+    curandState *random_states,
+    ParamLoader param_loader = StoredParamLoader{}) {
 
   const int tid = blockDim.x * blockIdx.x + threadIdx.x;
   const int total_threads = blockDim.x * gridDim.x;
@@ -1179,7 +1237,7 @@ __global__ void kernelUpdateWOneHotFunctor(
         }
         if (n > 0) {
           if (!is_loaded) {
-            RPU_FUNCTOR_LOAD_PARAMS;
+            RPU_FUNCTOR_LOAD_PARAMS_WITH(param_loader, dIdx, xIdx);
             RPU_FUNCTOR_LOAD_STATE;
             is_loaded = true;
           }
@@ -1522,6 +1580,7 @@ template <
     bool d_trans,
     typename UpdateFunctor,
     int global_params_count = 1,
+    typename ParamLoader = StoredParamLoader,
     typename std::enable_if<(global_params_count > 0), int>::type = 0>
 __global__ __launch_bounds__(RPU_THREADS_PER_BLOCK_UPDATE, RPU_UPDATE_RESIDENT_BLOCKS)
 void kernelUpdateWBatchSharedFunctor(
@@ -1539,7 +1598,8 @@ void kernelUpdateWBatchSharedFunctor(
     int batch_stride_in,
     const T dw_min_std,
     curandState *random_states,
-    kagg_t *Kn = nullptr) {
+    kagg_t *Kn = nullptr,
+    ParamLoader param_loader = StoredParamLoader{}) {
   // -- same as kernelUpdateWBatchShared but with simple loop.
   // -- Functor needs to be specified
   // -- params expected in the following order:  (min_bound, dw_down, max_bound, dw_up )
@@ -1565,7 +1625,7 @@ void kernelUpdateWBatchSharedFunctor(
   bool modified = false;
   const bool with_noise = noise_std_dw > (T)0.0;
   if (within_range) {
-    RPU_FUNCTOR_LOAD_PARAMS;
+    RPU_FUNCTOR_LOAD_PARAMS_WITH(param_loader, d_index, x_index);
   }
 
   for (int i_stride = 0; i_stride < m_batch; i_stride += batch_stride) { // for batch loading
@@ -1856,6 +1916,7 @@ template <
     int global_params_count = 1,
     bool has_noise = true,
     int chop_mode = 2,
+    typename ParamLoader = StoredParamLoader,
     typename std::enable_if<(global_params_count > 0 && one_sided == 0), int>::type = 0>
 __global__ __launch_bounds__(RPU_THREADS_PER_BLOCK_UPDATE, RPU_UPDATE_RESIDENT_BLOCKS)
 void kernelUpdateWBatchSharedWeightOutputFunctor(
@@ -1893,7 +1954,8 @@ void kernelUpdateWBatchSharedWeightOutputFunctor(
     curandState *random_states,
     uint32_t *weight_output_signals = nullptr, // only needed for Bo64
     int org_m_batch = 0,                       // only needed for Bo64
-    kagg_t *Kn = nullptr                       // only needed for Bo64
+    kagg_t *Kn = nullptr,                      // only needed for Bo64
+    ParamLoader param_loader = StoredParamLoader{}
 ) {
   // -- same as kernelUpdateWBatchShared but with simple loop.
   // -- Functor needs to be specified
@@ -1968,7 +2030,7 @@ void kernelUpdateWBatchSharedWeightOutputFunctor(
   constexpr bool kCanApplyOne = FunctorCanApplyOne<UpdateFunctor>::value;
   bool modified = false;
   if (within_range) {
-    RPU_FUNCTOR_LOAD_PARAMS;
+    RPU_FUNCTOR_LOAD_PARAMS_WITH(param_loader, d_index, x_index);
     if constexpr (chop_mode == 1) {
       if (wo_column) {
         if (x_chopper_in) {

@@ -55,6 +55,10 @@ public:
   virtual void setDeviceParameterFrom(const AbstractRPUDevice<T> &rpu_device, T *dev_weights) = 0;
   virtual DeviceUpdateType implements() const = 0;
   virtual bool isPulsedDevice() const { return false; };
+  virtual bool hasProceduralParams() const { return false; };
+  virtual void syncProceduralParamsFrom(const AbstractRPUDevice<T> &rpu_device) {
+    UNUSED(rpu_device);
+  };
   virtual AbstractRPUDeviceCuda<T> *clone() const = 0;
   virtual std::vector<uint64_t> getPulseCounters() const { return std::vector<uint64_t>(); };
   std::unique_ptr<AbstractRPUDeviceCuda<T>> cloneUnique() const {

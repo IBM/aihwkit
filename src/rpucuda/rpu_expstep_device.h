@@ -55,6 +55,7 @@ BUILD_PULSED_DEVICE_META_PARAMETER(
     ,
     /*add */
     bool implementsWriteNoise() const override { return true; };
+    bool supportsProceduralParams() const override { return true; };
     inline bool hasComplexNoise() const {
       return (
           (this->dw_min_std > (T)0.0) && (dw_min_std_slope != (T)0.0 || dw_min_std_add != (T)0.0));

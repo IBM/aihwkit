@@ -117,6 +117,7 @@ private:
   int tuned_m_batch_ = 0;
   // whether the current kernels are for one-hot vectors
   int one_hot_size_ = 0;
+  bool is_procedural_ = false;
   bool is_async_update_ = false;
   int verbose_ = 0;
   DeviceUpdateType update_type_ = DeviceUpdateType::Undefined;

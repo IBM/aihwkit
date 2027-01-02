@@ -20,13 +20,16 @@ public:
       SoftBoundsReferenceRPUDeviceCuda,
       SoftBoundsReferenceRPUDevice,
       /*ctor body*/
-      dev_reference_ = RPU::make_unique<CudaArray<param_t>>(this->context_, 2 * this->size_);
+      dev_reference_ = nullptr;
       dev_write_noise_std_ = RPU::make_unique<CudaArray<T>>(this->context_, 1);
       ,
       /*dtor body*/
       ,
       /*copy body*/
-      dev_reference_->assign(*other.dev_reference_);
+      if (other.dev_reference_ != nullptr) {
+        dev_reference_ = RPU::make_unique<CudaArray<param_t>>(this->context_, 2 * this->size_);
+        dev_reference_->assign(*other.dev_reference_);
+      }
       dev_write_noise_std_->assign(*other.dev_write_noise_std_);
       ,
       /*move assigment body*/
@@ -38,24 +41,30 @@ public:
       swap(a.dev_write_noise_std_, b.dev_write_noise_std_);
       ,
       /*host copy from cpu (rpu_device). Parent device params are copyied automatically*/
-      int d_size = this->d_size_;
-      int x_size = this->x_size_;
-      T **w_reference = rpu_device.getReference();
-      param_t *tmp = new param_t[2 * this->size_];
-
-      for (int i = 0; i < d_size; ++i) {
-        for (int j = 0; j < x_size; ++j) {
-          int kk = j * (d_size * 2) + 2 * i;
-          tmp[kk] = (T)w_reference[i][j];
-          tmp[kk + 1] = 0; // dummy for now
-        }
-      }
-
-      dev_reference_->assign(tmp);
       dev_write_noise_std_->setConst(getPar().getScaledWriteNoise());
+      if (rpu_device.isProceduralParams()) {
+        dev_reference_ = nullptr;
+      } else {
+        int d_size = this->d_size_;
+        int x_size = this->x_size_;
+        T **w_reference = rpu_device.getReference();
+        param_t *tmp = new param_t[2 * this->size_];
 
-      this->context_->synchronize();
-      delete[] tmp;);
+        for (int i = 0; i < d_size; ++i) {
+          for (int j = 0; j < x_size; ++j) {
+            int kk = j * (d_size * 2) + 2 * i;
+            tmp[kk] = (T)w_reference[i][j];
+            tmp[kk + 1] = 0; // dummy for now
+          }
+        }
+
+        if (dev_reference_ == nullptr) {
+          dev_reference_ = RPU::make_unique<CudaArray<param_t>>(this->context_, 2 * this->size_);
+        }
+        dev_reference_->assign(tmp);
+        this->context_->synchronize();
+        delete[] tmp;
+      });
 
   pwukpvec_t<T> getUpdateKernels(
       int m_batch,
@@ -64,7 +73,7 @@ public:
       bool out_trans,
       const PulsedUpdateMetaParameter<T> &up) override;
   T *getGlobalParamsData() override { return dev_write_noise_std_->getData(); };
-  param_t *get2ParamsData() override { return dev_reference_->getData(); };
+  param_t *get2ParamsData() override { return dev_reference_ ? dev_reference_->getData() : nullptr; };
   T *get1ParamsData() override {
     return getPar().usesPersistentWeight() ? this->dev_persistent_weights_->getData() : nullptr;
   }

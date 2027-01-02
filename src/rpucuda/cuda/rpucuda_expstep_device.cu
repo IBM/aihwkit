@@ -209,6 +209,22 @@ pwukpvec_t<T> ExpStepRPUDeviceCuda<T>::getUpdateKernels(
   const auto &pars = getPar();
   const bool has_wn = pars.usesPersistentWeight();
 
+  if (this->isProceduralParams()) {
+    procedural::NoExtraParamGen gen{};
+    if (pars.hasComplexNoise()) {
+      addWriteNoiseProceduralFunctorKernels<
+          T, UpdateFunctorExpStepComplexNoise, 9, procedural::NoExtraParamGen>(
+          v, has_wn, gen, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64,
+          out_trans, up, pars.getName());
+    } else {
+      addWriteNoiseProceduralFunctorKernels<
+          T, UpdateFunctorExpStep, 7, procedural::NoExtraParamGen>(
+          v, has_wn, gen, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64,
+          out_trans, up, pars.getName());
+    }
+    return v;
+  }
+
   if (pars.hasComplexNoise()) {
     addWriteNoiseFunctorKernels<T, UpdateFunctorExpStepComplexNoise, 9>(
         v, has_wn, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans,

@@ -26,7 +26,7 @@ BUILD_PULSED_DEVICE_META_PARAMETER(
     return this->dw_min;
     ,
     /*add*/
-);
+    bool supportsProceduralParams() const override { return true; };);
 
 template <typename T> class ConstantStepRPUDevice : public PulsedRPUDevice<T> {
 

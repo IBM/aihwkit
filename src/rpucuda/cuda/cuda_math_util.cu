@@ -1868,5 +1868,286 @@ template <> const half_t *fakeCastConst<half_t, const half_t *>(const half_t *X)
 template <> half_t *fakeCast<half_t, half_t *>(half_t *X) { return X; };
 #endif
 
+/*********************************************************************************/
+/* Procedural auxiliary kernels                                                  */
+/*********************************************************************************/
+
+template <typename T>
+__global__ void kernelElemSatProcedural(
+    T *dev_W, const int size, const FastDiv d_div, const ProceduralBaseParams bp) {
+  RPU_CUDA_1D_KERNEL_LOOP(idx, size) {
+    int x_idx = 0;
+    int d_idx = 0;
+    d_div.divmod(idx, x_idx, d_idx);
+    float w_min, sd, w_max, su;
+    procedural::generateBaseParam4(bp, d_idx, x_idx, w_min, sd, w_max, su);
+    T w = dev_W[idx];
+    const T mn = (T)w_min;
+    const T mx = (T)w_max;
+    w = (w > mx) ? mx : w;
+    w = (w < mn) ? mn : w;
+    dev_W[idx] = w;
+  }
+}
+
+template <typename T>
+void elemsatProcedural(
+    const CudaContextPtr context, T *W, const int size, const ProceduralBaseParams &bp) {
+  if (size <= 0) {
+    return;
+  }
+  const int nthreads = context->getNThreads();
+  const int nblocks = context->getNBlocks(size, nthreads);
+  kernelElemSatProcedural<T>
+      <<<nblocks, nthreads, 0, context->getStream()>>>(W, size, FastDiv(bp.d_size), bp);
+}
+
+template <typename T, bool with_alpha>
+__global__ void kernelElemScaleProcedural(
+    T *dev_W, const int size, const FastDiv d_div, const ProceduralBaseParams bp, const T alpha) {
+  const bool has_decay = bp.hasDecay();
+  RPU_CUDA_1D_KERNEL_LOOP(idx, size) {
+    int x_idx = 0;
+    int d_idx = 0;
+    d_div.divmod(idx, x_idx, d_idx);
+    float w_min, w_max, ds, df, rb;
+    procedural::generateWeightBoundsAndAux(bp, d_idx, x_idx, w_min, w_max, ds, df, rb);
+    T w = dev_W[idx];
+    if (has_decay) {
+      const T shift = (T)rb;
+      const T scale = with_alpha ? ((T)1.0 + alpha * ((T)ds - (T)1.0)) : (T)ds;
+      w = (w - shift) * scale + shift;
+    }
+    const T mn = (T)w_min;
+    const T mx = (T)w_max;
+    w = (w > mx) ? mx : w;
+    w = (w < mn) ? mn : w;
+    dev_W[idx] = w;
+  }
+}
+
+template <typename T>
+void elemscaleProcedural(
+    const CudaContextPtr context, T *W, const int size, const ProceduralBaseParams &bp) {
+  if (size <= 0) {
+    return;
+  }
+  const int nthreads = context->getNThreads();
+  const int nblocks = context->getNBlocks(size, nthreads);
+  kernelElemScaleProcedural<T, false>
+      <<<nblocks, nthreads, 0, context->getStream()>>>(W, size, FastDiv(bp.d_size), bp, (T)1.0);
+}
+
+template <typename T>
+void elemscalealphaProcedural(
+    const CudaContextPtr context,
+    T *W,
+    const int size,
+    const ProceduralBaseParams &bp,
+    const T alpha) {
+  if (size <= 0) {
+    return;
+  }
+  const int nthreads = context->getNThreads();
+  const int nblocks = context->getNBlocks(size, nthreads);
+  kernelElemScaleProcedural<T, true>
+      <<<nblocks, nthreads, 0, context->getStream()>>>(W, size, FastDiv(bp.d_size), bp, alpha);
+}
+
+template <typename T, typename T_A>
+__global__ void kernelElemAsb02Procedural(
+    T *dev_W, const int size, const T_A *dev_A, const FastDiv d_div, const ProceduralBaseParams bp) {
+  RPU_CUDA_1D_KERNEL_LOOP(idx, size) {
+    int x_idx = 0;
+    int d_idx = 0;
+    d_div.divmod(idx, x_idx, d_idx);
+    float w_min, w_max, ds, df, rb;
+    procedural::generateWeightBoundsAndAux(bp, d_idx, x_idx, w_min, w_max, ds, df, rb);
+    T w = dev_W[idx] + (T)dev_A[idx] * (T)df;
+    const T mn = (T)w_min;
+    const T mx = (T)w_max;
+    w = (w > mx) ? mx : w;
+    w = (w < mn) ? mn : w;
+    dev_W[idx] = w;
+  }
+}
+
+template <typename T, typename T_A>
+void elemasb02Procedural(
+    const CudaContextPtr context,
+    T *W,
+    const int size,
+    const T_A *A,
+    const ProceduralBaseParams &bp) {
+  if (size <= 0) {
+    return;
+  }
+  const int nthreads = context->getNThreads();
+  const int nblocks = context->getNBlocks(size, nthreads);
+  kernelElemAsb02Procedural<T, T_A>
+      <<<nblocks, nthreads, 0, context->getStream()>>>(W, size, A, FastDiv(bp.d_size), bp);
+}
+
+template <typename T>
+__global__ void kernelElemAddCopySatProcedural(
+    T *dev_W, T *dev_A, const int size, const FastDiv d_div, const ProceduralBaseParams bp) {
+  RPU_CUDA_1D_KERNEL_LOOP(idx, size) {
+    int x_idx = 0;
+    int d_idx = 0;
+    d_div.divmod(idx, x_idx, d_idx);
+    float w_min, sd, w_max, su;
+    procedural::generateBaseParam4(bp, d_idx, x_idx, w_min, sd, w_max, su);
+    T w = dev_W[idx] + dev_A[idx];
+    const T mn = (T)w_min;
+    const T mx = (T)w_max;
+    w = (w > mx) ? mx : w;
+    w = (w < mn) ? mn : w;
+    dev_W[idx] = w;
+    dev_A[idx] = w;
+  }
+}
+
+template <typename T>
+void elemaddcopysatProcedural(
+    const CudaContextPtr context, T *W, T *A, const int size, const ProceduralBaseParams &bp) {
+  if (size <= 0) {
+    return;
+  }
+  const int nthreads = context->getNThreads();
+  const int nblocks = context->getNBlocks(size, nthreads);
+  kernelElemAddCopySatProcedural<T>
+      <<<nblocks, nthreads, 0, context->getStream()>>>(W, A, size, FastDiv(bp.d_size), bp);
+}
+
+template <typename T>
+__global__ void kernelElemResetSatProcedural(
+    T *dev_W,
+    const int size,
+    const int elem_offset,
+    const float *dev_B,
+    const float *dev_P,
+    const T thres,
+    const FastDiv d_div,
+    const ProceduralBaseParams bp) {
+  const bool with_B = dev_B != nullptr;
+  const bool with_P = dev_P != nullptr;
+  RPU_CUDA_1D_KERNEL_LOOP(idx, size) {
+    const T p = with_P ? (T)dev_P[idx] : (T)0.0;
+    if (p < thres) {
+      int x_idx = 0;
+      int d_idx = 0;
+      d_div.divmod(idx + elem_offset, x_idx, d_idx);
+      float w_min, w_max, ds, df, rb;
+      procedural::generateWeightBoundsAndAux(bp, d_idx, x_idx, w_min, w_max, ds, df, rb);
+      T w = (T)rb + (with_B ? (T)dev_B[idx] : (T)0.0);
+      const T mn = (T)w_min;
+      const T mx = (T)w_max;
+      w = (w > mx) ? mx : w;
+      w = (w < mn) ? mn : w;
+      dev_W[idx] = w;
+    }
+  }
+}
+
+template <typename T>
+void elemresetsatProcedural(
+    const CudaContextPtr context,
+    T *W,
+    const int size,
+    const int elem_offset,
+    const float *B,
+    const float *P,
+    T thres,
+    const ProceduralBaseParams &bp) {
+  if (size <= 0) {
+    return;
+  }
+  const int nthreads = context->getNThreads();
+  const int nblocks = context->getNBlocks(size, nthreads);
+  kernelElemResetSatProcedural<T><<<nblocks, nthreads, 0, context->getStream()>>>(
+      W, size, elem_offset, B, P, thres, FastDiv(bp.d_size), bp);
+}
+
+template <typename T>
+__global__ void kernelElemResetSatMskProcedural(
+    T *weights,
+    const int size,
+    const char *msk,
+    const T reset_std,
+    const FastDiv d_div,
+    const ProceduralBaseParams bp,
+    curandState_t *random_states) {
+  const unsigned int tid = blockDim.x * blockIdx.x + threadIdx.x;
+  const int total_threads = blockDim.x * gridDim.x;
+  curandState_t local_state;
+  const bool has_std = reset_std != (T)0.0;
+  if (has_std) {
+    local_state = random_states[tid];
+  }
+  for (int idx = tid; idx < size; idx += total_threads) {
+    if (msk[idx] != 0) {
+      int x_idx = 0;
+      int d_idx = 0;
+      d_div.divmod(idx, x_idx, d_idx);
+      float w_min, w_max, ds, df, rb;
+      procedural::generateWeightBoundsAndAux(bp, d_idx, x_idx, w_min, w_max, ds, df, rb);
+      T w = has_std ? ((T)rb + reset_std * (T)curand_normal(&local_state)) : (T)rb;
+      const T mn = (T)w_min;
+      const T mx = (T)w_max;
+      w = (w > mx) ? mx : w;
+      w = (w < mn) ? mn : w;
+      weights[idx] = w;
+    }
+  }
+  if (has_std) {
+    random_states[tid] = local_state;
+  }
+}
+
+template <typename T>
+void elemresetsatmskProcedural(
+    CudaContextPtr context,
+    T *W,
+    const int size,
+    const char *msk,
+    const T reset_std,
+    const ProceduralBaseParams &bp) {
+  if (size <= 0) {
+    return;
+  }
+  const int nthreads = context->getNThreads();
+  const int nblocks_batch_max = context->getSMCount() * (context->maxThreadsPerBlock() / nthreads);
+  const int nblocks = MIN(context->getNBlocks(size, nthreads), nblocks_batch_max);
+  kernelElemResetSatMskProcedural<T><<<nblocks, nthreads, 0, context->getStream()>>>(
+      W, size, msk, reset_std, FastDiv(bp.d_size), bp,
+      context->getRandomStates(nblocks * nthreads));
+}
+
+#define RPU_CMU_INSTANTIATE_PROCEDURAL(T)                                                          \
+  template void elemsatProcedural<T>(                                                              \
+      const CudaContextPtr, T *, const int, const ProceduralBaseParams &);                         \
+  template void elemscaleProcedural<T>(                                                            \
+      const CudaContextPtr, T *, const int, const ProceduralBaseParams &);                         \
+  template void elemscalealphaProcedural<T>(                                                       \
+      const CudaContextPtr, T *, const int, const ProceduralBaseParams &, const T);                \
+  template void elemasb02Procedural<T, float>(                                                     \
+      const CudaContextPtr, T *, const int, const float *, const ProceduralBaseParams &);          \
+  template void elemaddcopysatProcedural<T>(                                                       \
+      const CudaContextPtr, T *, T *, const int, const ProceduralBaseParams &);                    \
+  template void elemresetsatProcedural<T>(                                                         \
+      const CudaContextPtr, T *, const int, const int, const float *, const float *, T,            \
+      const ProceduralBaseParams &);                                                               \
+  template void elemresetsatmskProcedural<T>(                                                      \
+      CudaContextPtr, T *, const int, const char *, const T, const ProceduralBaseParams &);
+
+RPU_CMU_INSTANTIATE_PROCEDURAL(float);
+#ifdef RPU_USE_DOUBLE
+RPU_CMU_INSTANTIATE_PROCEDURAL(double);
+#endif
+#ifdef RPU_DEFINE_CUDA_HALF_ARRAY
+RPU_CMU_INSTANTIATE_PROCEDURAL(half_t);
+#endif
+#undef RPU_CMU_INSTANTIATE_PROCEDURAL
+
 } // namespace math
 } // namespace RPU

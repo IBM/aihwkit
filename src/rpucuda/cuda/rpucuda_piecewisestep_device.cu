@@ -101,9 +101,17 @@ template <typename T, bool has_write_noise>
 using UpdateFunctorPiecewiseStep128 = UpdateFunctorPiecewiseStep<T, 128, has_write_noise>;
 
 #define ADD_KERNELS(GC)                                                                            \
-  addWriteNoiseFunctorKernels<T, UpdateFunctorPiecewiseStep##GC, GC>(                              \
-      v, has_wn, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, \
-      up, par.getName())
+  if (this->isProceduralParams()) {                                                                \
+    procedural::NoExtraParamGen gen{};                                                             \
+    addWriteNoiseProceduralFunctorKernels<                                                         \
+        T, UpdateFunctorPiecewiseStep##GC, GC, procedural::NoExtraParamGen>(                       \
+        v, has_wn, gen, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64,     \
+        out_trans, up, par.getName());                                                             \
+  } else {                                                                                         \
+    addWriteNoiseFunctorKernels<T, UpdateFunctorPiecewiseStep##GC, GC>(                            \
+        v, has_wn, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64,          \
+        out_trans, up, par.getName());                                                             \
+  }
 
 template <typename T>
 pwukpvec_t<T> PiecewiseStepRPUDeviceCuda<T>::getUpdateKernels(

@@ -385,16 +385,19 @@ void PulsedWeightUpdater<T>::update(
 
   // check need for init (or re-init)
   DeviceUpdateType update_type = rpucuda_device->implements();
+  const bool is_procedural = rpucuda_device->hasProceduralParams();
   const int one_hot_size =
       EyeIterHelper<T, XInputIteratorT>::isFastEye(x_in, x_size_, x_trans)
           ? x_size_
           : (EyeIterHelper<T, DInputIteratorT>::isFastEye(d_in, d_size_, d_trans) ? d_size_ : 0);
-  if (update_type != update_type_ || one_hot_size != one_hot_size_) {
+  if (update_type != update_type_ || one_hot_size != one_hot_size_ ||
+      is_procedural != is_procedural_) {
     // we do not check for change in x_size/d_size, but they are assumed to be constant as well!
 
     force_tuning = true;
     update_type_ = update_type;
     one_hot_size_ = one_hot_size;
+    is_procedural_ = is_procedural;
 
     update_count_ = 0;
     tuned_m_batch_ = 0; // reset so the m_batch check below will also retune

@@ -512,6 +512,7 @@ void RPUCudaPulsed<T>::loadExtra(const RPU::state_t &extra, const std::string pr
 
   rpu_device_->loadExtra(state, "rpu_device", strict);
   rpucuda_device_->loadExtra(state, "rpucuda_device", strict);
+  rpucuda_device_->syncProceduralParamsFrom(*rpu_device_);
 
   f_iom_->loadExtra(state, "f_iom", strict);
   b_iom_->loadExtra(state, "b_iom", strict);

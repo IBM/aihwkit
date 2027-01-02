@@ -70,6 +70,11 @@ template <typename T> struct MixedPrecRPUDeviceBaseMetaParameter : SimpleRPUDevi
 
   void printToStream(std::stringstream &ss) const override;
   void initialize() override;
+  void setProceduralParamsMode(ProceduralParamsMode mode) override {
+    if (device_par) {
+      device_par->setProceduralParamsMode(mode);
+    }
+  }
 };
 
 template <typename T> class MixedPrecRPUDeviceBase : public SimpleRPUDevice<T> {
@@ -113,6 +118,7 @@ public:
   void getDeviceParameter(T **weights, std::vector<T *> &data_ptrs) override;
   void setDeviceParameter(T **out_weights, const std::vector<T *> &data_ptrs) override;
   int getHiddenWeightsCount() const override;
+  std::vector<T> getHiddenWeightsData() const override;
   void setHiddenWeights(const std::vector<T> &data) override;
 
   void dumpExtra(RPU::state_t &extra, const std::string prefix) override;
@@ -138,6 +144,9 @@ public:
   inline const AbstractRPUDevice<T> &getRPUDevice() const { return *rpu_device_; };
 
   bool hasDirectUpdate() const override { return true; };
+  bool hasProceduralParams() const override {
+    return rpu_device_ && rpu_device_->hasProceduralParams();
+  };
 
 protected:
   void populate(const MixedPrecRPUDeviceBaseMetaParameter<T> &par, RealWorldRNG<T> *rng);

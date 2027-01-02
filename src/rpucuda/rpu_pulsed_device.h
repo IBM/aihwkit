@@ -89,6 +89,22 @@ template <typename T> struct PulsedRPUDeviceMetaParameter : PulsedRPUDeviceMetaP
   T write_noise_std = (T)0.0;
   bool apply_write_noise_on_set = true;
   bool count_pulses = false; // whether to count the pulses. Some runtime penalty
+  ProceduralParamsMode procedural_params = ProceduralParamsMode::Off;
+
+  void setProceduralParamsMode(ProceduralParamsMode mode) override { procedural_params = mode; }
+  virtual bool supportsProceduralParams() const { return false; }
+  bool shouldUseProceduralParams() const {
+    if (procedural_params == ProceduralParamsMode::Off) {
+      return false;
+    }
+    if (procedural_params == ProceduralParamsMode::On) {
+      if (!supportsProceduralParams()) {
+        RPU_FATAL("procedural_params='on' is not supported for device " << getName());
+      }
+      return true;
+    }
+    return supportsProceduralParams();
+  }
 
   void printToStream(std::stringstream &ss) const override;
   using SimpleMetaParameter<T>::print;
@@ -225,7 +241,7 @@ public:
      objects reside in derived. Derived populate method needs to
      make sure to call the populate of base class */
 
-  PulsedRPUDevice(int x_size, int d_size);
+  PulsedRPUDevice(int x_size, int d_size, bool allocate_containers = true);
   ~PulsedRPUDevice();
 
   PulsedRPUDevice(const PulsedRPUDevice<T> &);
@@ -247,6 +263,9 @@ public:
     swap(a.w_reset_bias_, b.w_reset_bias_);
 
     swap(a.containers_allocated_, b.containers_allocated_);
+    swap(a.procedural_active_, b.procedural_active_);
+    swap(a.procedural_seed_, b.procedural_seed_);
+    swap(a.invert_params_, b.invert_params_);
   }
 
   PulsedRPUDevice<T> *clone() const override { RPU_FATAL("Needs implementation"); };
@@ -256,6 +275,7 @@ public:
   void setDeviceParameter(T **out_weights, const std::vector<T *> &data_ptrs) override;
   void printDP(int x_count, int d_count) const override;
   int getHiddenWeightsCount() const override;
+  std::vector<T> getHiddenWeightsData() const override;
   void setHiddenWeights(const std::vector<T> &data) override;
 
   inline T **getPersistentWeights() const { return w_persistent_; };
@@ -266,6 +286,11 @@ public:
   inline T **getResetBias() const { return w_reset_bias_; };
   inline T **getScaleUp() const { return w_scale_up_; };
   inline T **getScaleDown() const { return w_scale_down_; };
+  inline bool isProceduralParams() const { return procedural_active_; };
+  bool hasProceduralParams() const override { return procedural_active_; };
+  inline uint64_t getProceduralSeed() const { return procedural_seed_; };
+  inline bool isInvertParams() const { return invert_params_; };
+  virtual ProceduralBaseParams buildProceduralBaseParams() const;
   PulsedRPUDeviceMetaParameter<T> &getPar() const override {
     return static_cast<PulsedRPUDeviceMetaParameter<T> &>(SimpleRPUDevice<T>::getPar());
   };
@@ -286,11 +311,12 @@ public:
   virtual void resetAtIndices(T **weights, std::vector<int> x_major_indices, RealWorldRNG<T> &rng);
   void copyInvertDeviceParameter(const PulsedRPUDeviceBase<T> *rpu_device) override;
 
-  using PulsedRPUDeviceBase<T>::dumpExtra;
-  using PulsedRPUDeviceBase<T>::loadExtra;
+  void dumpExtra(RPU::state_t &extra, const std::string prefix) override;
+  void loadExtra(const RPU::state_t &extra, const std::string prefix, bool strict) override;
 
 protected:
   void populate(const PulsedRPUDeviceMetaParameter<T> &par, RealWorldRNG<T> *rng);
+  void freeStaticContainers();
   T **ensureDecayScale();
   T **ensureDiffusionRate();
   T **ensureResetBias();
@@ -304,6 +330,10 @@ protected:
   T **w_diffusion_rate_ = nullptr;
   T **w_reset_bias_ = nullptr;
   T **w_persistent_ = nullptr;
+
+  bool procedural_active_ = false;
+  uint64_t procedural_seed_ = 0;
+  bool invert_params_ = false;
 
   RealWorldRNG<T> write_noise_rng_{0};
   virtual void applyUpdateWriteNoise(T **weights);
@@ -325,8 +355,10 @@ public:                                                                         
   };                                                                                               \
   explicit CLASSNAME(                                                                              \
       int x_size, int d_size, const CLASSNAME##MetaParameter<T> &par, RealWorldRNG<T> *rng)        \
-      : PulsedRPUDevice<T>(x_size, d_size) {                                                       \
-    initialize();                                                                                  \
+      : PulsedRPUDevice<T>(x_size, d_size, !par.shouldUseProceduralParams()) {                     \
+    if (!par.shouldUseProceduralParams()) {                                                        \
+      initialize();                                                                                \
+    }                                                                                              \
     populate(par, rng);                                                                            \
   };                                                                                               \
   ~CLASSNAME() {                                                                                   \
@@ -365,6 +397,9 @@ public:                                                                         
     if (rpu == nullptr) {                                                                          \
       RPU_FATAL("Wrong device class");                                                             \
     };                                                                                             \
+    if (this->isProceduralParams()) {                                                              \
+      return;                                                                                      \
+    }                                                                                              \
     INVERT_COPY_BODY;                                                                              \
   };                                                                                               \
                                                                                                    \
@@ -412,6 +447,9 @@ public:                                                                         
                                                                                                    \
   void setDeviceParameter(T **out_weights, const std::vector<T *> &data_ptrs) override {           \
     PulsedRPUDevice<T>::setDeviceParameter(out_weights, data_ptrs);                                \
+    if (!initialized_) {                                                                           \
+      initialize();                                                                                \
+    }                                                                                              \
                                                                                                    \
     std::vector<std::string> names;                                                                \
     PulsedRPUDevice<T>::getDPNames(names);                                                         \

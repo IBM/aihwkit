@@ -320,6 +320,9 @@ public:
   virtual void getDeviceParameterNames(std::vector<std::string> &names) const { names.clear(); };
   virtual void getDeviceParameter(std::vector<T *> &data_ptrs) {};
   virtual void setDeviceParameter(const std::vector<T *> &data_ptrs) {};
+  virtual bool hasProceduralParams() const { return false; };
+  virtual std::vector<T> getHiddenWeightsData() const { return std::vector<T>(); };
+  virtual void setHiddenWeightsData(const std::vector<T> &data) { UNUSED(data); };
 
   /* These dumps extra state vectors that are not returned by
      getDeviuceParameters or getWeights*/

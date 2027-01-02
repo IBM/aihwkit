@@ -180,6 +180,21 @@ pwukpvec_t<T> SoftBoundsReferenceRPUDeviceCuda<T>::getUpdateKernels(
   pwukpvec_t<T> v;
   const auto &par = getPar();
   const bool has_wn = par.usesPersistentWeight();
+  if (this->isProceduralParams()) {
+    procedural::SoftBoundsRefParamGen gen{(float)par.reference_mean, (float)par.reference_std};
+    if (par.mult_noise) {
+      addWriteNoiseProceduralFunctorKernels<
+          T, UpdateFunctorSoftBoundsReferenceMult, 1, procedural::SoftBoundsRefParamGen>(
+          v, has_wn, gen, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64,
+          out_trans, up, par.getName());
+    } else {
+      addWriteNoiseProceduralFunctorKernels<
+          T, UpdateFunctorSoftBoundsReferenceAdd, 1, procedural::SoftBoundsRefParamGen>(
+          v, has_wn, gen, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64,
+          out_trans, up, par.getName());
+    }
+    return v;
+  }
   if (par.mult_noise) {
     addWriteNoiseFunctorKernels<T, UpdateFunctorSoftBoundsReferenceMult, 1>(
         v, has_wn, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans,

@@ -722,6 +722,502 @@ void addWriteNoiseFunctorKernels(
 }
 
 /********************************************************************************
+ * Procedural (on-the-fly parameter generation) kernel parameter classes
+ *********************************************************************************/
+
+DEFINE_PWU_KERNEL_BASE(
+    BatchSharedProceduralBase,
+    /*ctor*/
+    // Allows m_batch >= 1 so procedural devices do not need separate Single/Batch instantiations.
+    int nK32_shared = this->implicit_pulses ? 1 : nK32;
+    int reserved_shared_mem = 128 * sizeof(T);
+    int sz = ((d_size + 31) / 32 * 32) * ((x_size + 15) / 16 * 16);
+    this->nthreads = MIN(RPU_THREADS_PER_BLOCK_UPDATE, sz);
+    this->nthreads = (this->nthreads + 31) / 32 * 32;
+    this->nblocks =
+        MIN(this->max_block_count, construction_context->getNBlocks(sz, this->nthreads));
+    int x_bs = this->nthreads / 32;
+    int x_shared_bs = ((x_bs & 1) == 0) ? (x_bs + 1) : x_bs;
+    int d_shared_bs = RPU_UPDATE_D_BLOCK_SIZE + 1;
+    this->shared_mem_per_batch = (x_shared_bs + d_shared_bs) * this->sizeof_count * nK32_shared;
+    int max_shared_mem =
+        this->getMaxSharedMem(construction_context, RPU_UPDATE_RESIDENT_BLOCKS) -
+        reserved_shared_mem;
+    this->max_batch_load_stride = MAX(max_shared_mem / this->shared_mem_per_batch, 1);
+    this->shared_mem = this->shared_mem_per_batch * this->max_batch_load_stride;
+    this->nstates = this->nthreads * this->nblocks;);
+
+template <typename T, typename FunctorT, int gp_count, typename SynapseParamGen>
+class PWUKernelParameterBatchSharedProceduralFunctor
+    : public PWUKernelParameterBatchSharedProceduralBase<T> {
+public:
+  PWUKernelParameterBatchSharedProceduralFunctor(
+      CudaContextPtr construction_context,
+      int x_size,
+      int d_size,
+      int m_batch,
+      int nK32,
+      int use_bo64,
+      bool out_trans_in,
+      const PulsedUpdateMetaParameter<T> &up,
+      std::string update_name,
+      SynapseParamGen synapse_gen)
+      : PWUKernelParameterBatchSharedProceduralBase<T>(
+            construction_context,
+            x_size,
+            d_size,
+            m_batch,
+            nK32,
+            use_bo64,
+            out_trans_in,
+            up,
+            update_name + "Proc"),
+        synapse_gen_(synapse_gen) {}
+
+  void run(
+      cudaStream_t s,
+      T *dev_weights,
+      int m_batch,
+      const BitLineMaker<T> *blm,
+      PulsedRPUDeviceCuda<T> *rpucuda_device,
+      const PulsedUpdateMetaParameter<T> &up,
+      curandState_t *dev_states,
+      int one_sided = 0,
+      uint32_t *x_counts_chunk = nullptr,
+      uint32_t *d_counts_chunk = nullptr,
+      const ChoppedWeightOutput<T> *cwo = nullptr) override {
+    UNUSED(cwo);
+    RPU_PWU_START_BATCH_SHARED_INIT;
+    using LoaderT = ProceduralParamLoader<SynapseParamGen>;
+    LoaderT loader{rpucuda_device->getProceduralBaseParams(), synapse_gen_};
+
+    auto launch = [&](auto os_tag) {
+      constexpr int OS = decltype(os_tag)::value;
+      if (this->implicit_pulses) {
+        if (this->out_trans) {
+          kernelUpdateWBatchSharedFunctor<T, OS, T, true, true, FunctorT, gp_count, LoaderT>
+              <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                  dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
+                  nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                  rpucuda_device->getGlobalParamsData(), 1, m_batch, batch_load_stride,
+                  rpucuda_device->getWeightGranularityNoise(), dev_states, nullptr, loader);
+        } else {
+          kernelUpdateWBatchSharedFunctor<T, OS, T, false, false, FunctorT, gp_count, LoaderT>
+              <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                  dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
+                  nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                  rpucuda_device->getGlobalParamsData(), 1, m_batch, batch_load_stride,
+                  rpucuda_device->getWeightGranularityNoise(), dev_states, nullptr, loader);
+        }
+      } else if (this->use_bo64) {
+        kernelUpdateWBatchSharedFunctor<T, OS, uint64_t, true, true, FunctorT, gp_count, LoaderT>
+            <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                dev_weights, blm->getXCountsBo64Data(), this->x_size, blm->getDCountsBo64Data(),
+                this->d_size, nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                rpucuda_device->getGlobalParamsData(), this->nK32, blm->getBo64Batch(m_batch),
+                batch_load_stride, rpucuda_device->getWeightGranularityNoise(), dev_states,
+                blm->getKnData(up.update_bl_management, m_batch), loader);
+      } else {
+        if (this->out_trans) {
+          kernelUpdateWBatchSharedFunctor<T, OS, uint32_t, true, true, FunctorT, gp_count, LoaderT>
+              <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                  dev_weights, x_counts_chunk ? x_counts_chunk : blm->getXCountsData(),
+                  this->x_size, d_counts_chunk ? d_counts_chunk : blm->getDCountsData(),
+                  this->d_size, nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                  rpucuda_device->getGlobalParamsData(), this->nK32, m_batch, batch_load_stride,
+                  rpucuda_device->getWeightGranularityNoise(), dev_states, nullptr, loader);
+        } else {
+          kernelUpdateWBatchSharedFunctor<
+              T, OS, uint32_t, false, false, FunctorT, gp_count, LoaderT>
+              <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                  dev_weights, x_counts_chunk ? x_counts_chunk : blm->getXCountsData(),
+                  this->x_size, d_counts_chunk ? d_counts_chunk : blm->getDCountsData(),
+                  this->d_size, nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                  rpucuda_device->getGlobalParamsData(), this->nK32, m_batch, batch_load_stride,
+                  rpucuda_device->getWeightGranularityNoise(), dev_states, nullptr, loader);
+        }
+      }
+    };
+    if (one_sided == -1) {
+      launch(std::integral_constant<int, -1>{});
+    } else if (one_sided == 1) {
+      launch(std::integral_constant<int, 1>{});
+    } else {
+      launch(std::integral_constant<int, 0>{});
+    }
+  }
+
+private:
+  SynapseParamGen synapse_gen_;
+};
+
+template <typename T, typename FunctorT, int gp_count, typename SynapseParamGen>
+class PWUKernelParameterOneHotProceduralFunctor : public PWUKernelParameterOneHotBase<T> {
+public:
+  PWUKernelParameterOneHotProceduralFunctor(
+      CudaContextPtr construction_context,
+      int x_size,
+      int d_size,
+      int m_batch,
+      int nK32,
+      int use_bo64,
+      bool out_trans_in,
+      const PulsedUpdateMetaParameter<T> &up,
+      std::string update_name,
+      SynapseParamGen synapse_gen)
+      : PWUKernelParameterOneHotBase<T>(
+            construction_context,
+            x_size,
+            d_size,
+            m_batch,
+            nK32,
+            use_bo64,
+            out_trans_in,
+            up,
+            update_name + "Proc"),
+        synapse_gen_(synapse_gen) {}
+
+  void run(
+      cudaStream_t s,
+      T *dev_weights,
+      int m_batch,
+      const BitLineMaker<T> *blm,
+      PulsedRPUDeviceCuda<T> *rpucuda_device,
+      const PulsedUpdateMetaParameter<T> &up,
+      curandState_t *dev_states,
+      int one_sided = 0,
+      uint32_t *x_counts_chunk = nullptr,
+      uint32_t *d_counts_chunk = nullptr,
+      const ChoppedWeightOutput<T> *cwo = nullptr) override {
+    UNUSED(up);
+    const bool x_hot = blm->getXOneHotStart() >= 0;
+    const int hot_start = x_hot ? blm->getXOneHotStart() : blm->getDOneHotStart();
+    if (hot_start < 0) {
+      RPU_FATAL("This kernel can only be used for one-hot vectors.");
+    }
+    if (x_counts_chunk || d_counts_chunk || cwo) {
+      RPU_FATAL("Chunking and weight output is not supported for one-hot vectors.");
+    }
+    if (!this->implicit_pulses && blm->getNK32Current() != this->nK32) {
+      RPU_FATAL("nK32 changed. This is not supported");
+    }
+
+    const int n_elements = x_hot ? MIN(m_batch, this->x_size) * this->d_size
+                                 : MIN(m_batch, this->d_size) * this->x_size;
+    const int nblocks = MIN(this->nblocks, (n_elements + this->nthreads - 1) / this->nthreads);
+    using LoaderT = ProceduralParamLoader<SynapseParamGen>;
+    LoaderT loader{rpucuda_device->getProceduralBaseParams(), synapse_gen_};
+
+    auto launch = [&](auto os_tag) {
+      constexpr int OS = decltype(os_tag)::value;
+      if (this->implicit_pulses) {
+        if (x_hot) {
+          kernelUpdateWOneHotFunctor<T, OS, T, true, FunctorT, gp_count, LoaderT>
+              <<<nblocks, this->nthreads, 0, s>>>(
+                  dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
+                  nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                  rpucuda_device->getGlobalParamsData(), 1, m_batch, hot_start,
+                  rpucuda_device->getWeightGranularityNoise(), dev_states, loader);
+        } else {
+          kernelUpdateWOneHotFunctor<T, OS, T, false, FunctorT, gp_count, LoaderT>
+              <<<nblocks, this->nthreads, 0, s>>>(
+                  dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
+                  nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                  rpucuda_device->getGlobalParamsData(), 1, m_batch, hot_start,
+                  rpucuda_device->getWeightGranularityNoise(), dev_states, loader);
+        }
+      } else {
+        if (x_hot) {
+          kernelUpdateWOneHotFunctor<T, OS, uint32_t, true, FunctorT, gp_count, LoaderT>
+              <<<nblocks, this->nthreads, 0, s>>>(
+                  dev_weights, blm->getXCountsData(), this->x_size, blm->getDCountsData(),
+                  this->d_size, nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                  rpucuda_device->getGlobalParamsData(), this->nK32, m_batch, hot_start,
+                  rpucuda_device->getWeightGranularityNoise(), dev_states, loader);
+        } else {
+          kernelUpdateWOneHotFunctor<T, OS, uint32_t, false, FunctorT, gp_count, LoaderT>
+              <<<nblocks, this->nthreads, 0, s>>>(
+                  dev_weights, blm->getXCountsData(), this->x_size, blm->getDCountsData(),
+                  this->d_size, nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                  rpucuda_device->getGlobalParamsData(), this->nK32, m_batch, hot_start,
+                  rpucuda_device->getWeightGranularityNoise(), dev_states, loader);
+        }
+      }
+    };
+    if (one_sided == -1) {
+      launch(std::integral_constant<int, -1>{});
+    } else if (one_sided == 1) {
+      launch(std::integral_constant<int, 1>{});
+    } else {
+      launch(std::integral_constant<int, 0>{});
+    }
+  }
+
+private:
+  SynapseParamGen synapse_gen_;
+};
+
+template <typename T, typename FunctorT, int gp_count, typename SynapseParamGen>
+class PWUKernelParameterBatchSharedWeightOutputProceduralFunctor
+    : public PWUKernelParameterBatchSharedWeightOutputBase<T> {
+public:
+  PWUKernelParameterBatchSharedWeightOutputProceduralFunctor(
+      CudaContextPtr construction_context,
+      int x_size,
+      int d_size,
+      int m_batch,
+      int nK32,
+      int use_bo64,
+      bool out_trans_in,
+      const PulsedUpdateMetaParameter<T> &up,
+      std::string update_name,
+      SynapseParamGen synapse_gen)
+      : PWUKernelParameterBatchSharedWeightOutputBase<T>(
+            construction_context,
+            x_size,
+            d_size,
+            m_batch,
+            nK32,
+            use_bo64,
+            out_trans_in,
+            up,
+            update_name + "Proc"),
+        synapse_gen_(synapse_gen) {}
+
+  void run(
+      cudaStream_t s,
+      T *dev_weights,
+      int m_batch,
+      const BitLineMaker<T> *blm,
+      PulsedRPUDeviceCuda<T> *rpucuda_device,
+      const PulsedUpdateMetaParameter<T> &up,
+      curandState_t *dev_states,
+      int one_sided = 0,
+      uint32_t *x_counts_chunk = nullptr,
+      uint32_t *d_counts_chunk = nullptr,
+      const ChoppedWeightOutput<T> *cwo = nullptr) override {
+    RPU_PWU_START_BATCH_SHARED_INIT;
+    if (this->use_bo64 && up.update_bl_management && (batch_load_stride & 1)) {
+      shared_mem += sizeof(uint32_t);
+    }
+    if (one_sided) {
+      RPU_FATAL("One sided is not supported by weight-output kernels.");
+    }
+    if (x_counts_chunk || d_counts_chunk) {
+      RPU_FATAL("Chunking and weight output is not supported together.");
+    }
+
+    const T dw_min_std = rpucuda_device->getWeightGranularityNoise();
+    const bool has_noise = dw_min_std > (T)0.0;
+    using LoaderT = ProceduralParamLoader<SynapseParamGen>;
+    LoaderT loader{rpucuda_device->getProceduralBaseParams(), synapse_gen_};
+
+    auto launch_wo = [&](auto noise_tag) {
+      constexpr bool HN = decltype(noise_tag)::value;
+      if (cwo) {
+        const auto &cwo_par = cwo->getPar();
+        if (this->implicit_pulses) {
+          if (this->out_trans) {
+            kernelUpdateWBatchSharedWeightOutputFunctor<
+                T, 0, T, true, true, FunctorT, gp_count, HN, 2, LoaderT>
+                <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                    dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
+                    nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                    rpucuda_device->getGlobalParamsData(), 1, m_batch, batch_load_stride,
+                    dw_min_std, cwo->getWeightOutputData(), cwo->getWeightOutputInChopperData(),
+                    cwo->getWeightOutputOutChopperData(), cwo->getNumWeightOutputs(),
+                    cwo->getNWOCounter(), cwo_par.every, cwo_par.use_columns, cwo->getValStart(),
+                    cwo->getBatchStart(), cwo->getFlexibleInSize(), cwo_par.in_chop_prob,
+                    cwo_par.out_chop_prob, cwo->getXChopperInData(), cwo->getDChopperInData(),
+                    cwo->getXChopperOutData(), cwo->getDChopperOutData(),
+                    cwo->getXSwitchingProbData(), cwo->getDSwitchingProbData(), dev_states,
+                    nullptr, 0, nullptr, loader);
+          } else {
+            kernelUpdateWBatchSharedWeightOutputFunctor<
+                T, 0, T, false, false, FunctorT, gp_count, HN, 2, LoaderT>
+                <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                    dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
+                    nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                    rpucuda_device->getGlobalParamsData(), 1, m_batch, batch_load_stride,
+                    dw_min_std, cwo->getWeightOutputData(), cwo->getWeightOutputInChopperData(),
+                    cwo->getWeightOutputOutChopperData(), cwo->getNumWeightOutputs(),
+                    cwo->getNWOCounter(), cwo_par.every, cwo_par.use_columns, cwo->getValStart(),
+                    cwo->getBatchStart(), cwo->getFlexibleInSize(), cwo_par.in_chop_prob,
+                    cwo_par.out_chop_prob, cwo->getXChopperInData(), cwo->getDChopperInData(),
+                    cwo->getXChopperOutData(), cwo->getDChopperOutData(),
+                    cwo->getXSwitchingProbData(), cwo->getDSwitchingProbData(), dev_states,
+                    nullptr, 0, nullptr, loader);
+          }
+        } else if (this->use_bo64) {
+          const int chop_mode =
+              (cwo_par.out_chop_prob > (T)0.0) ? 2 : ((cwo_par.in_chop_prob > (T)0.0) ? 1 : 0);
+          auto launch_bo64 = [&](auto cm_tag) {
+            constexpr int CM = decltype(cm_tag)::value;
+            kernelUpdateWBatchSharedWeightOutputFunctor<
+                T, 0, uint64_t, true, true, FunctorT, gp_count, HN, CM, LoaderT>
+                <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                    dev_weights, blm->getXCountsBo64Data(), this->x_size,
+                    blm->getDCountsBo64Data(), this->d_size, nullptr, nullptr,
+                    rpucuda_device->get1ParamsData(), rpucuda_device->getGlobalParamsData(),
+                    blm->getCurrentBL(), blm->getBo64Batch(m_batch), batch_load_stride, dw_min_std,
+                    cwo->getWeightOutputData(), cwo->getWeightOutputInChopperData(),
+                    cwo->getWeightOutputOutChopperData(), cwo->getNumWeightOutputs(),
+                    cwo->getNWOCounter(), cwo_par.every, cwo_par.use_columns, cwo->getValStart(),
+                    cwo->getBatchStart(), cwo->getFlexibleInSize(), cwo_par.in_chop_prob,
+                    cwo_par.out_chop_prob, cwo->getXChopperInData(), cwo->getDChopperInData(),
+                    cwo->getXChopperOutData(), cwo->getDChopperOutData(),
+                    cwo->getXSwitchingProbData(), cwo->getDSwitchingProbData(), dev_states,
+                    cwo->getWeightOutputSignalsData(), m_batch,
+                    blm->getKnData(up.update_bl_management, m_batch), loader);
+          };
+          if (chop_mode == 0) {
+            launch_bo64(std::integral_constant<int, 0>{});
+          } else if (chop_mode == 1) {
+            launch_bo64(std::integral_constant<int, 1>{});
+          } else {
+            launch_bo64(std::integral_constant<int, 2>{});
+          }
+        } else {
+          if (this->out_trans) {
+            kernelUpdateWBatchSharedWeightOutputFunctor<
+                T, 0, uint32_t, true, true, FunctorT, gp_count, HN, 2, LoaderT>
+                <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                    dev_weights, blm->getXCountsData(), this->x_size, blm->getDCountsData(),
+                    this->d_size, nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                    rpucuda_device->getGlobalParamsData(), blm->getCurrentBL(), m_batch,
+                    batch_load_stride, dw_min_std, cwo->getWeightOutputData(),
+                    cwo->getWeightOutputInChopperData(), cwo->getWeightOutputOutChopperData(),
+                    cwo->getNumWeightOutputs(), cwo->getNWOCounter(), cwo_par.every,
+                    cwo_par.use_columns, cwo->getValStart(), cwo->getBatchStart(),
+                    cwo->getFlexibleInSize(), cwo_par.in_chop_prob, cwo_par.out_chop_prob,
+                    cwo->getXChopperInData(), cwo->getDChopperInData(), cwo->getXChopperOutData(),
+                    cwo->getDChopperOutData(), cwo->getXSwitchingProbData(),
+                    cwo->getDSwitchingProbData(), dev_states, nullptr, 0, nullptr, loader);
+          } else {
+            kernelUpdateWBatchSharedWeightOutputFunctor<
+                T, 0, uint32_t, false, false, FunctorT, gp_count, HN, 2, LoaderT>
+                <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                    dev_weights, blm->getXCountsData(), this->x_size, blm->getDCountsData(),
+                    this->d_size, nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                    rpucuda_device->getGlobalParamsData(), blm->getCurrentBL(), m_batch,
+                    batch_load_stride, dw_min_std, cwo->getWeightOutputData(),
+                    cwo->getWeightOutputInChopperData(), cwo->getWeightOutputOutChopperData(),
+                    cwo->getNumWeightOutputs(), cwo->getNWOCounter(), cwo_par.every,
+                    cwo_par.use_columns, cwo->getValStart(), cwo->getBatchStart(),
+                    cwo->getFlexibleInSize(), cwo_par.in_chop_prob, cwo_par.out_chop_prob,
+                    cwo->getXChopperInData(), cwo->getDChopperInData(), cwo->getXChopperOutData(),
+                    cwo->getDChopperOutData(), cwo->getXSwitchingProbData(),
+                    cwo->getDSwitchingProbData(), dev_states, nullptr, 0, nullptr, loader);
+          }
+        }
+      } else {
+        // Without CWO (e.g. tuning fallback)
+        if (this->implicit_pulses) {
+          if (this->out_trans) {
+            kernelUpdateWBatchSharedWeightOutputFunctor<
+                T, 0, T, true, true, FunctorT, gp_count, HN, 0, LoaderT>
+                <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                    dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
+                    nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                    rpucuda_device->getGlobalParamsData(), 1, m_batch, batch_load_stride,
+                    dw_min_std, nullptr, nullptr, nullptr, 0, 0, 0, false, 0, 0, false, (T)0, (T)0,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, dev_states, nullptr, 0,
+                    nullptr, loader);
+          } else {
+            kernelUpdateWBatchSharedWeightOutputFunctor<
+                T, 0, T, false, false, FunctorT, gp_count, HN, 0, LoaderT>
+                <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                    dev_weights, blm->getXData(), this->x_size, blm->getDData(), this->d_size,
+                    nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                    rpucuda_device->getGlobalParamsData(), 1, m_batch, batch_load_stride,
+                    dw_min_std, nullptr, nullptr, nullptr, 0, 0, 0, false, 0, 0, false, (T)0, (T)0,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, dev_states, nullptr, 0,
+                    nullptr, loader);
+          }
+        } else if (this->use_bo64) {
+          kernelUpdateWBatchSharedWeightOutputFunctor<
+              T, 0, uint64_t, true, true, FunctorT, gp_count, HN, 0, LoaderT>
+              <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                  dev_weights, blm->getXCountsBo64Data(), this->x_size, blm->getDCountsBo64Data(),
+                  this->d_size, nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                  rpucuda_device->getGlobalParamsData(), blm->getCurrentBL(),
+                  blm->getBo64Batch(m_batch), batch_load_stride, dw_min_std, nullptr, nullptr,
+                  nullptr, 0, 0, 0, false, 0, 0, false, (T)0, (T)0, nullptr, nullptr, nullptr,
+                  nullptr, nullptr, nullptr, dev_states, nullptr, m_batch,
+                  blm->getKnData(up.update_bl_management, m_batch), loader);
+        } else {
+          if (this->out_trans) {
+            kernelUpdateWBatchSharedWeightOutputFunctor<
+                T, 0, uint32_t, true, true, FunctorT, gp_count, HN, 0, LoaderT>
+                <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                    dev_weights, blm->getXCountsData(), this->x_size, blm->getDCountsData(),
+                    this->d_size, nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                    rpucuda_device->getGlobalParamsData(), blm->getCurrentBL(), m_batch,
+                    batch_load_stride, dw_min_std, nullptr, nullptr, nullptr, 0, 0, 0, false, 0, 0,
+                    false, (T)0, (T)0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    dev_states, nullptr, 0, nullptr, loader);
+          } else {
+            kernelUpdateWBatchSharedWeightOutputFunctor<
+                T, 0, uint32_t, false, false, FunctorT, gp_count, HN, 0, LoaderT>
+                <<<this->nblocks, this->nthreads, shared_mem, s>>>(
+                    dev_weights, blm->getXCountsData(), this->x_size, blm->getDCountsData(),
+                    this->d_size, nullptr, nullptr, rpucuda_device->get1ParamsData(),
+                    rpucuda_device->getGlobalParamsData(), blm->getCurrentBL(), m_batch,
+                    batch_load_stride, dw_min_std, nullptr, nullptr, nullptr, 0, 0, 0, false, 0, 0,
+                    false, (T)0, (T)0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    dev_states, nullptr, 0, nullptr, loader);
+          }
+        }
+      }
+    };
+    if (has_noise) {
+      launch_wo(std::true_type{});
+    } else {
+      launch_wo(std::false_type{});
+    }
+  }
+
+private:
+  SynapseParamGen synapse_gen_;
+};
+
+template <typename T, typename FunctorT, int gp_count, typename SynapseParamGen, typename... Args>
+void addProceduralFunctorKernels(
+    pwukpvec_t<T> &v, const SynapseParamGen &synapse_gen, const Args &...args) {
+  v.push_back(
+      RPU::make_unique<
+          PWUKernelParameterBatchSharedProceduralFunctor<T, FunctorT, gp_count, SynapseParamGen>>(
+          args..., synapse_gen));
+  v.push_back(
+      RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputProceduralFunctor<
+          T, FunctorT, gp_count, SynapseParamGen>>(args..., synapse_gen));
+  v.push_back(
+      RPU::make_unique<
+          PWUKernelParameterOneHotProceduralFunctor<T, FunctorT, gp_count, SynapseParamGen>>(
+          args..., synapse_gen));
+}
+
+template <
+    typename T,
+    template <typename, bool> class FunctorT,
+    int gp_count,
+    typename SynapseParamGen,
+    typename... Args>
+void addWriteNoiseProceduralFunctorKernels(
+    pwukpvec_t<T> &v,
+    const bool has_write_noise,
+    const SynapseParamGen &synapse_gen,
+    const Args &...args) {
+  if (has_write_noise) {
+    addProceduralFunctorKernels<T, FunctorT<T, true>, gp_count, SynapseParamGen>(
+        v, synapse_gen, args...);
+  } else {
+    addProceduralFunctorKernels<T, FunctorT<T, false>, gp_count, SynapseParamGen>(
+        v, synapse_gen, args...);
+  }
+}
+
+/********************************************************************************
  * PWUKernelCounter
  *********************************************************************************/
 

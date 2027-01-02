@@ -26,13 +26,14 @@ PulsedRPUDeviceCuda<T>::PulsedRPUDeviceCuda(CudaContextPtr c, int x_size, int d_
 
 template <typename T> void PulsedRPUDeviceCuda<T>::initialize() {
 
-  dev_4params_ = RPU::make_unique<CudaArray<param_t>>(this->context_, 4 * this->size_);
-  dev_decay_scale_ = nullptr; // on the fly (lazy)
+  dev_4params_ = nullptr;        // allocated in copyParametersFrom when non-procedural
+  dev_decay_scale_ = nullptr;    // on the fly (lazy)
   dev_diffusion_rate_ = nullptr; // on the fly
   dev_reset_bias_ = nullptr;
   dev_persistent_weights_ = nullptr;
   dev_neg_pulse_counter_ = nullptr;
   dev_pos_pulse_counter_ = nullptr;
+  procedural_active_ = false;
 
   this->context_->synchronize();
 };
@@ -42,7 +43,13 @@ PulsedRPUDeviceCuda<T>::PulsedRPUDeviceCuda(const PulsedRPUDeviceCuda<T> &other)
     : PulsedRPUDeviceCudaBase<T>(other) {
   initialize();
 
-  dev_4params_->assign(*other.dev_4params_);
+  procedural_active_ = other.procedural_active_;
+  procedural_base_params_ = other.procedural_base_params_;
+
+  if (other.dev_4params_ != nullptr) {
+    dev_4params_ = RPU::make_unique<CudaArray<param_t>>(this->context_, 4 * this->size_);
+    dev_4params_->assign(*other.dev_4params_);
+  }
 
   if (other.dev_decay_scale_ != nullptr) {
     dev_decay_scale_ = RPU::make_unique<CudaArray<T>>(this->context_, this->size_);
@@ -96,6 +103,8 @@ PulsedRPUDeviceCuda<T> &PulsedRPUDeviceCuda<T>::operator=(PulsedRPUDeviceCuda<T>
   dev_persistent_weights_ = std::move(other.dev_persistent_weights_);
   dev_pos_pulse_counter_ = std::move(other.dev_pos_pulse_counter_);
   dev_neg_pulse_counter_ = std::move(other.dev_neg_pulse_counter_);
+  procedural_active_ = other.procedural_active_;
+  procedural_base_params_ = other.procedural_base_params_;
   return *this;
 };
 
@@ -130,11 +139,64 @@ void PulsedRPUDeviceCuda<T>::setDeviceParameterFrom(
 }
 
 template <typename T>
+void PulsedRPUDeviceCuda<T>::syncProceduralParamsFrom(const AbstractRPUDevice<T> &rpu_device_in) {
+  const auto *rpu_device = dynamic_cast<const PulsedRPUDevice<T> *>(&rpu_device_in);
+  if (rpu_device == nullptr) {
+    return;
+  }
+  if (rpu_device->isProceduralParams()) {
+    procedural_active_ = true;
+    procedural_base_params_ = rpu_device->buildProceduralBaseParams();
+    dev_4params_ = nullptr;
+    dev_decay_scale_ = nullptr;
+    dev_diffusion_rate_ = nullptr;
+    dev_reset_bias_ = nullptr;
+  }
+}
+
+template <typename T>
 void PulsedRPUDeviceCuda<T>::copyParametersFrom(const PulsedRPUDevice<T> &rpu_device) {
 
   int x_size = rpu_device.getXSize();
   int d_size = rpu_device.getDSize();
   int size = x_size * d_size;
+
+  if (rpu_device.isProceduralParams()) {
+    procedural_active_ = true;
+    procedural_base_params_ = rpu_device.buildProceduralBaseParams();
+    dev_4params_ = nullptr;
+    dev_decay_scale_ = nullptr;
+    dev_diffusion_rate_ = nullptr;
+    dev_reset_bias_ = nullptr;
+
+    if (getPar().usesPersistentWeight()) {
+      if (dev_persistent_weights_ == nullptr) {
+        dev_persistent_weights_ = RPU::make_unique<CudaArray<T>>(this->context_, size);
+      }
+      if (rpu_device.getPersistentWeights()) {
+        T *pw = rpu_device.getPersistentWeights()[0];
+        T *tmp_pw = new T[size];
+        for (int i = 0; i < d_size; ++i) {
+          for (int j = 0; j < x_size; ++j) {
+            tmp_pw[j * d_size + i] = pw[i * x_size + j];
+          }
+        }
+        dev_persistent_weights_->assign(tmp_pw);
+        this->context_->synchronize();
+        delete[] tmp_pw;
+      } else {
+        dev_persistent_weights_->setConst((T)0.0);
+      }
+    } else {
+      dev_persistent_weights_ = nullptr;
+    }
+    return;
+  }
+
+  procedural_active_ = false;
+  if (dev_4params_ == nullptr) {
+    dev_4params_ = RPU::make_unique<CudaArray<param_t>>(this->context_, 4 * size);
+  }
 
   T *mn = rpu_device.getMinBound()[0];
   T *mx = rpu_device.getMaxBound()[0];
@@ -255,6 +317,13 @@ void PulsedRPUDeviceCuda<T>::dumpExtra(RPU::state_t &extra, const std::string pr
 
   RPU::insert(state, "dev_pos_pulse_counter", dev_pos_pulse_counter_);
   RPU::insert(state, "dev_neg_pulse_counter", dev_neg_pulse_counter_);
+  if (procedural_active_ || getPar().procedural_params != ProceduralParamsMode::Off) {
+    RPU::insert(state, "procedural_active", (int)procedural_active_);
+    RPU::insert(
+        state, "procedural_seed_lo", (uint64_t)(procedural_base_params_.seed & 0xFFFFFFFFull));
+    RPU::insert(state, "procedural_seed_hi", (uint64_t)(procedural_base_params_.seed >> 32));
+    RPU::insert(state, "invert_params", (int)procedural_base_params_.invertParams());
+  }
 
   RPU::insertWithPrefix(extra, state, prefix);
 };
@@ -268,6 +337,29 @@ void PulsedRPUDeviceCuda<T>::loadExtra(
 
   RPU::load(this->context_, state, "dev_pos_pulse_counter", dev_pos_pulse_counter_, strict);
   RPU::load(this->context_, state, "dev_neg_pulse_counter", dev_neg_pulse_counter_, strict);
+  if (state.count("procedural_active")) {
+    int pa = 0;
+    uint64_t slo = 0ull;
+    uint64_t shi = 0ull;
+    int inv = 0;
+    RPU::load(state, "procedural_active", pa, false);
+    RPU::load(state, "procedural_seed_lo", slo, false);
+    RPU::load(state, "procedural_seed_hi", shi, false);
+    RPU::load(state, "invert_params", inv, false);
+    procedural_active_ = (pa != 0);
+    procedural_base_params_.seed = ((shi & 0xFFFFFFFFull) << 32) | (slo & 0xFFFFFFFFull);
+    if (inv != 0) {
+      procedural_base_params_.flags |= procedural::kFlagInvertParams;
+    } else {
+      procedural_base_params_.flags &= ~procedural::kFlagInvertParams;
+    }
+    if (procedural_active_) {
+      dev_4params_ = nullptr;
+      dev_decay_scale_ = nullptr;
+      dev_diffusion_rate_ = nullptr;
+      dev_reset_bias_ = nullptr;
+    }
+  }
 };
 
 template <typename T>
@@ -275,6 +367,11 @@ void PulsedRPUDeviceCuda<T>::applyWeightUpdate(T *weights, T *dw_and_current_wei
 
   if (getPar().usesPersistentWeight()) {
     RPU_FATAL("ApplyWeightUpdate is not supported with write_noise_std>0!");
+  }
+  if (procedural_active_) {
+    RPU::math::elemaddcopysatProcedural<T>(
+        this->context_, weights, dw_and_current_weight_out, this->size_, procedural_base_params_);
+    return;
   }
   RPU::math::elemaddcopysat<T>(
       this->context_, weights, dw_and_current_weight_out, this->size_,
@@ -286,6 +383,17 @@ void PulsedRPUDeviceCuda<T>::decayWeights(T *weights, T alpha, bool bias_no_deca
 
   T *w = getPar().usesPersistentWeight() ? dev_persistent_weights_->getData() : weights;
   const int decay_size = bias_no_decay ? MAX(this->size_ - this->d_size_, 0) : this->size_;
+
+  if (procedural_active_) {
+    if (!procedural_base_params_.hasDecay()) {
+      RPU::math::elemsatProcedural<T>(this->context_, w, decay_size, procedural_base_params_);
+    } else {
+      RPU::math::elemscalealphaProcedural<T>(
+          this->context_, w, decay_size, procedural_base_params_, alpha);
+    }
+    applyUpdateWriteNoise(weights);
+    return;
+  }
 
   if (dev_decay_scale_ == nullptr) {
     RPU::math::elemsat<T>(this->context_, w, decay_size, dev_4params_->getData());
@@ -304,6 +412,16 @@ template <typename T> void PulsedRPUDeviceCuda<T>::decayWeights(T *weights, bool
 
   T *w = getPar().usesPersistentWeight() ? dev_persistent_weights_->getData() : weights;
   const int decay_size = bias_no_decay ? MAX(this->size_ - this->d_size_, 0) : this->size_;
+
+  if (procedural_active_) {
+    if (!procedural_base_params_.hasDecay()) {
+      RPU::math::elemsatProcedural<T>(this->context_, w, decay_size, procedural_base_params_);
+    } else {
+      RPU::math::elemscaleProcedural<T>(this->context_, w, decay_size, procedural_base_params_);
+    }
+    applyUpdateWriteNoise(weights);
+    return;
+  }
 
   if (dev_decay_scale_ == nullptr) {
     RPU::math::elemsat<T>(this->context_, w, decay_size, dev_4params_->getData());
@@ -324,14 +442,22 @@ void PulsedRPUDeviceCuda<T>::driftWeights(T *weights, T time_since_last_call) {
   T *w = getPar().usesPersistentWeight() ? dev_persistent_weights_->getData() : weights;
 
   PulsedRPUDeviceCudaBase<T>::driftWeights(w, time_since_last_call);
-  this->wdrifter_cuda_->saturate(w, dev_4params_->getData());
+  if (procedural_active_) {
+    this->wdrifter_cuda_->saturateProcedural(w, procedural_base_params_);
+  } else {
+    this->wdrifter_cuda_->saturate(w, dev_4params_->getData());
+  }
 
   applyUpdateWriteNoise(weights);
 }
 
 template <typename T> void PulsedRPUDeviceCuda<T>::diffuseWeights(T *weights) {
 
-  if (dev_diffusion_rate_ == nullptr) {
+  if (procedural_active_) {
+    if (!procedural_base_params_.hasDiffusion()) {
+      return; // no diffusion
+    }
+  } else if (dev_diffusion_rate_ == nullptr) {
     return; // no diffusion
   }
 
@@ -344,9 +470,15 @@ template <typename T> void PulsedRPUDeviceCuda<T>::diffuseWeights(T *weights) {
   }
   this->rnd_context_->synchronize();
 
-  RPU::math::elemasb02<T>(
-      this->context_, w, this->size_, this->dev_diffusion_nrnd_->getData(),
-      dev_diffusion_rate_->getData(), dev_4params_->getData());
+  if (procedural_active_) {
+    RPU::math::elemasb02Procedural<T>(
+        this->context_, w, this->size_, this->dev_diffusion_nrnd_->getData(),
+        procedural_base_params_);
+  } else {
+    RPU::math::elemasb02<T>(
+        this->context_, w, this->size_, this->dev_diffusion_nrnd_->getData(),
+        dev_diffusion_rate_->getData(), dev_4params_->getData());
+  }
 
   this->rnd_context_->recordWaitEvent(this->context_->getStream());
   this->rnd_context_->randNormal(
@@ -362,7 +494,11 @@ template <typename T> void PulsedRPUDeviceCuda<T>::clipWeights(T *weights, T cli
 
   T *w = getPar().usesPersistentWeight() ? dev_persistent_weights_->getData() : weights;
 
-  RPU::math::elemsat<T>(this->context_, w, this->size_, dev_4params_->getData());
+  if (procedural_active_) {
+    RPU::math::elemsatProcedural<T>(this->context_, w, this->size_, procedural_base_params_);
+  } else {
+    RPU::math::elemsat<T>(this->context_, w, this->size_, dev_4params_->getData());
+  }
   if (clip >= (T)0.0) {
     RPU::math::aclip<T>(this->context_, w, this->size_, clip);
   }
@@ -450,6 +586,13 @@ void PulsedRPUDeviceCuda<T>::resetAt(T *dev_weights, const char *dev_non_zero_ms
     RPU_FATAL("ResetAt is not supported with write_noise_std>0!");
   }
 
+  if (procedural_active_) {
+    RPU::math::elemresetsatmskProcedural<T>(
+        this->context_, dev_weights, this->size_, dev_non_zero_msk, par.reset_std,
+        procedural_base_params_);
+    return;
+  }
+
   RPU::math::elemresetsatmsk<T>(
       this->context_, dev_weights, this->size_, dev_non_zero_msk,
       dev_reset_bias_ == nullptr ? nullptr : dev_reset_bias_->getDataConst(), par.reset_std,
@@ -491,6 +634,36 @@ void PulsedRPUDeviceCuda<T>::resetCols(T *weights, int start_col, int n_cols_in,
   }
   if (with_flag || with_nrnd) {
     this->context_->recordWaitEvent(this->rnd_context_->getStream());
+  }
+
+  if (procedural_active_) {
+    if (n >= this->size_) {
+      RPU::math::elemresetsatProcedural<T>(
+          this->context_, w, this->size_, 0,
+          with_nrnd ? this->dev_reset_nrnd_->getDataConst() : nullptr,
+          with_flag ? this->dev_reset_flag_->getDataConst() : nullptr, reset_prob,
+          procedural_base_params_);
+    } else if (offset + n <= this->size_) {
+      RPU::math::elemresetsatProcedural<T>(
+          this->context_, w + offset, n, offset,
+          with_nrnd ? this->dev_reset_nrnd_->getDataConst() : nullptr,
+          with_flag ? this->dev_reset_flag_->getDataConst() : nullptr, reset_prob,
+          procedural_base_params_);
+    } else {
+      int m = this->size_ - offset;
+      RPU::math::elemresetsatProcedural<T>(
+          this->context_, w + offset, m, offset,
+          with_nrnd ? this->dev_reset_nrnd_->getDataConst() : nullptr,
+          with_flag ? this->dev_reset_flag_->getDataConst() : nullptr, reset_prob,
+          procedural_base_params_);
+      RPU::math::elemresetsatProcedural<T>(
+          this->context_, w, n - m, 0,
+          with_nrnd ? this->dev_reset_nrnd_->getDataConst() + m : nullptr,
+          with_flag ? this->dev_reset_flag_->getDataConst() + m : nullptr, reset_prob,
+          procedural_base_params_);
+    }
+    applyUpdateWriteNoise(weights);
+    return;
   }
 
   if (n >= this->size_) {

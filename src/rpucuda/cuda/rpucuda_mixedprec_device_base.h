@@ -55,6 +55,15 @@ public:
     swap(a.granularity_, b.granularity_);
   };
   bool hasDirectUpdate() const override { return true; };
+  bool hasProceduralParams() const override {
+    return rpucuda_device_ && rpucuda_device_->hasProceduralParams();
+  };
+  void syncProceduralParamsFrom(const AbstractRPUDevice<T> &rpu_device_in) override {
+    const auto *mp = dynamic_cast<const MixedPrecRPUDeviceBase<T> *>(&rpu_device_in);
+    if (mp && rpucuda_device_) {
+      rpucuda_device_->syncProceduralParamsFrom(mp->getRPUDevice());
+    }
+  };
   std::vector<T> getHiddenWeights() const override;
   void dumpExtra(RPU::state_t &extra, const std::string prefix) override;
   void loadExtra(const RPU::state_t &extra, const std::string prefix, bool strict) override;

@@ -131,6 +131,40 @@ pwukpvec_t<T> LinearStepRPUDeviceCuda<T>::getUpdateKernels(
   pwukpvec_t<T> v;
   const auto &par = getPar();
   const bool has_wn = par.usesPersistentWeight();
+  if (this->isProceduralParams()) {
+    procedural::LinearStepParamGen gen;
+    gen.ls_decrease_up = (float)par.ls_decrease_up;
+    gen.ls_decrease_down = (float)par.ls_decrease_down;
+    gen.ls_decrease_up_dtod = (float)par.ls_decrease_up_dtod;
+    gen.ls_decrease_down_dtod = (float)par.ls_decrease_down_dtod;
+    gen.ls_reverse_offset = (float)par.ls_reverse_offset;
+    uint32_t f = 0u;
+    if (par.ls_allow_increasing_slope) {
+      f |= procedural::LinearStepParamGen::kAllowIncSlope;
+    }
+    if (par.ls_mean_bound_reference) {
+      f |= procedural::LinearStepParamGen::kMeanBoundRef;
+    }
+    if (par.ls_reverse_up) {
+      f |= procedural::LinearStepParamGen::kReverseUp;
+    }
+    if (par.ls_reverse_down) {
+      f |= procedural::LinearStepParamGen::kReverseDown;
+    }
+    gen.ls_flags = f;
+    if (par.ls_mult_noise) {
+      addWriteNoiseProceduralFunctorKernels<
+          T, UpdateFunctorLinearStepMult, 1, procedural::LinearStepParamGen>(
+          v, has_wn, gen, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64,
+          out_trans, up, par.getName());
+    } else {
+      addWriteNoiseProceduralFunctorKernels<
+          T, UpdateFunctorLinearStepAdd, 1, procedural::LinearStepParamGen>(
+          v, has_wn, gen, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64,
+          out_trans, up, par.getName());
+    }
+    return v;
+  }
   if (par.ls_mult_noise) {
     addWriteNoiseFunctorKernels<T, UpdateFunctorLinearStepMult, 1>(
         v, has_wn, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans,

@@ -62,6 +62,21 @@ pwukpvec_t<T> ConstantStepRPUDeviceCuda<T>::getUpdateKernels(
 
   pwukpvec_t<T> v;
 
+  if (this->isProceduralParams()) {
+    procedural::NoExtraParamGen gen{};
+    if (getPar().dw_min_std > (T)0.33) {
+      addProceduralFunctorKernels<
+          T, UpdateFunctorConstantStepLargeNoise<T>, 1, procedural::NoExtraParamGen>(
+          v, gen, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans,
+          up, getPar().getName() + "FunctorLargeNoise");
+    } else {
+      addProceduralFunctorKernels<T, UpdateFunctorConstantStep<T>, 1, procedural::NoExtraParamGen>(
+          v, gen, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans,
+          up, getPar().getName() + "Functor");
+    }
+    return v;
+  }
+
   if (getPar().dw_min_std > (T)0.33) { // 3 sigma
     addFunctorKernels<T, UpdateFunctorConstantStepLargeNoise<T>, 1>(
         v, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,

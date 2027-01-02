@@ -536,7 +536,16 @@ template <typename T> void declare_rpu_devices(py::module &m, std::string type_n
   py::class_<AbstractParam, PyAbstractParam, RPU::SimpleMetaParameter<T>>(
       m, NAME("AbstractResistiveDeviceParameter"))
       .def(py::init<>())
-      .def_readwrite("construction_seed", &AbstractParam::construction_seed);
+      .def_readwrite("construction_seed", &AbstractParam::construction_seed)
+      .def(
+          "set_procedural_params_mode",
+          [](AbstractParam &self, int mode) {
+            if (mode < 0 || mode > 2) {
+              throw std::invalid_argument("Invalid procedural_params mode (expected 0, 1, or 2).");
+            }
+            self.setProceduralParamsMode(static_cast<RPU::ProceduralParamsMode>(mode));
+          },
+          py::arg("mode"));
 
   py::class_<PulsedBaseParam, PyPulsedBaseParam, AbstractParam>(
       m, NAME("PulsedBaseResistiveDeviceParameter"))
@@ -574,6 +583,15 @@ template <typename T> void declare_rpu_devices(py::module &m, std::string type_n
       .def_readwrite("w_min", &PulsedParam::w_min)
       .def_readwrite("w_min_dtod", &PulsedParam::w_min_dtod)
       .def_readwrite("count_pulses", &PulsedParam::count_pulses)
+      .def_property(
+          "procedural_params",
+          [](const PulsedParam &self) { return static_cast<int>(self.procedural_params); },
+          [](PulsedParam &self, int mode) {
+            if (mode < 0 || mode > 2) {
+              throw std::invalid_argument("Invalid procedural_params mode (expected 0, 1, or 2).");
+            }
+            self.procedural_params = static_cast<RPU::ProceduralParamsMode>(mode);
+          })
       .def("__str__", [](PulsedParam &self) {
         std::stringstream ss;
         self.printToStream(ss);

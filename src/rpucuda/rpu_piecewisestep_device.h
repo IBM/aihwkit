@@ -38,6 +38,7 @@ BUILD_PULSED_DEVICE_META_PARAMETER(
     } else { return this->dw_min; },
     /*Add*/
     bool implementsWriteNoise() const override { return true; };
+    bool supportsProceduralParams() const override { return true; };
     void initialize() override {
       PulsedRPUDeviceMetaParameter<T>::initialize();
       if ((piecewise_up_vec.size() == 0) || (piecewise_down_vec.size() == 0)) {
