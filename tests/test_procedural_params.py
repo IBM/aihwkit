@@ -294,3 +294,142 @@ def test_cuda_vram_savings_agad():
         f"Expected procedural VRAM ({mem_proc / 1e6:.1f} MB) < 45% of stored "
         f"({mem_stored / 1e6:.1f} MB)"
     )
+
+
+@mark.parametrize("device", DEVICES)
+def test_off_vs_on_params_exact_distributions_and_exported_parity(device):
+    """Compare OFF vs ON get_hidden_parameters (exact, distributional, and exported updates)."""
+    # 1. Exact element-wise match when *_dtod == 0 across synapses
+    zero_dtod_kwargs = {
+        "dw_min": 0.015,
+        "dw_min_dtod": 0.0,
+        "dw_min_std": 0.0,
+        "w_max": 0.9,
+        "w_max_dtod": 0.0,
+        "w_min": -0.5,
+        "w_min_dtod": 0.0,
+        "up_down": 0.15,
+        "up_down_dtod": 0.0,
+        "lifetime": 15.0,
+        "lifetime_dtod": 0.0,
+        "diffusion": 0.02,
+        "diffusion_dtod": 0.0,
+        "reset": 0.07,
+        "reset_dtod": 0.0,
+        "reset_std": 0.0,
+        "construction_seed": 42,
+    }
+    synapse_factories = [
+        lambda: ConstantStepDevice(**zero_dtod_kwargs),
+        lambda: SoftBoundsReferenceDevice(
+            **zero_dtod_kwargs,
+            slope_up_dtod=0.0,
+            slope_down_dtod=0.0,
+            reference_mean=0.08,
+            reference_std=0.0,
+            subtract_symmetry_point=True,
+        ),
+        lambda: LinearStepDevice(
+            **zero_dtod_kwargs,
+            gamma_up=0.6,
+            gamma_down=0.4,
+            gamma_up_dtod=0.0,
+            gamma_down_dtod=0.0,
+        ),
+        lambda: SoftBoundsDevice(**zero_dtod_kwargs),
+        lambda: ExpStepDevice(**zero_dtod_kwargs),
+        lambda: PiecewiseStepDevice(**zero_dtod_kwargs),
+    ]
+    for factory in synapse_factories:
+        tile_off = next(
+            AnalogLinear(9, 7, bias=True, rpu_config=_make_config(factory(), False))
+            .to(device)
+            .analog_tiles()
+        )
+        tile_on = next(
+            AnalogLinear(9, 7, bias=True, rpu_config=_make_config(factory(), True))
+            .to(device)
+            .analog_tiles()
+        )
+        p_off = tile_off.get_hidden_parameters()
+        p_on = tile_on.get_hidden_parameters()
+        assert p_off.keys() == p_on.keys()
+        for key in p_off:
+            assert allclose(p_off[key], p_on[key], atol=1e-5), key
+
+    # 2. Fixed-seed distribution parity (mean & std) when dtod > 0 + seed determinism
+    dist_dev = SoftBoundsReferenceDevice(
+        dw_min=0.02,
+        dw_min_dtod=0.25,
+        dw_min_std=0.0,
+        w_max=0.8,
+        w_max_dtod=0.25,
+        w_min=-0.7,
+        w_min_dtod=0.25,
+        up_down=0.1,
+        up_down_dtod=0.05,
+        slope_up_dtod=0.15,
+        slope_down_dtod=0.15,
+        reference_mean=0.05,
+        reference_std=0.04,
+        subtract_symmetry_point=True,
+        lifetime=10.0,
+        lifetime_dtod=0.1,
+        reset=0.05,
+        reset_dtod=0.05,
+        reset_std=0.0,
+        construction_seed=123,
+    )
+    t_off = next(
+        AnalogLinear(128, 128, bias=False, rpu_config=_make_config(deepcopy(dist_dev), False))
+        .to(device)
+        .analog_tiles()
+    )
+    t_on = next(
+        AnalogLinear(128, 128, bias=False, rpu_config=_make_config(deepcopy(dist_dev), True))
+        .to(device)
+        .analog_tiles()
+    )
+    t_on_same = next(
+        AnalogLinear(128, 128, bias=False, rpu_config=_make_config(deepcopy(dist_dev), True))
+        .to(device)
+        .analog_tiles()
+    )
+    p_off = t_off.get_hidden_parameters()
+    p_on = t_on.get_hidden_parameters()
+    p_on_same = t_on_same.get_hidden_parameters()
+    for key in p_off:
+        assert allclose(p_on[key], p_on_same[key], atol=0.0), key
+        m_off, s_off = float(p_off[key].mean()), float(p_off[key].std())
+        m_on, s_on = float(p_on[key].mean()), float(p_on[key].std())
+        assert abs(m_on - m_off) <= max(1e-5, 0.06 * s_off + 0.01 * abs(m_off)), key
+        assert abs(s_on - s_off) <= max(1e-5, 0.06 * s_off), key
+
+    # 3. Export ON params into OFF tile -> identical updates and aux ops
+    manual_seed(7)
+    l_on = AnalogLinear(11, 9, bias=False, rpu_config=_make_config(deepcopy(dist_dev), True)).to(
+        device
+    )
+    l_off = AnalogLinear(11, 9, bias=False, rpu_config=_make_config(deepcopy(dist_dev), False)).to(
+        device
+    )
+    tile_on = next(l_on.analog_tiles())
+    tile_off = next(l_off.analog_tiles())
+    tile_off.set_hidden_parameters(tile_on.get_hidden_parameters())
+    w0 = 0.2 * randn(9, 11, device=device)
+    tile_on.set_weights(w0)
+    tile_off.set_weights(w0)
+    tile_on.set_learning_rate(0.15)
+    tile_off.set_learning_rate(0.15)
+
+    for m_batch in (1, 8):
+        x = randn(m_batch, 11, device=device)
+        d = randn(m_batch, 9, device=device)
+        tile_on.update(x, d)
+        tile_off.update(x, d)
+
+    tile_on.decay_weights()
+    tile_off.decay_weights()
+    tile_on.reset_columns(2, 3, 1.0)
+    tile_off.reset_columns(2, 3, 1.0)
+    assert allclose(tile_on.get_weights()[0], tile_off.get_weights()[0], atol=1e-4)

@@ -542,6 +542,567 @@ TEST(ProceduralParamsTest, StatisticalDistributionSeedPersistenceAndWriteNoise) 
   ASSERT_EQ((int)hw.size(), size);
 }
 
+namespace {
+
+template <typename T>
+void readAllParams(
+    RPUPulsed<T> &rpu, std::vector<std::string> &names, std::vector<std::vector<T>> &bufs) {
+  rpu.getDeviceParameterNames(names);
+  const int size = rpu.getXSize() * rpu.getDSize();
+  bufs.assign(names.size(), std::vector<T>(size));
+  std::vector<T *> ptrs(names.size());
+  for (size_t k = 0; k < names.size(); ++k) {
+    ptrs[k] = bufs[k].data();
+  }
+  rpu.getDeviceParameter(ptrs);
+}
+
+template <typename T>
+void readAllParamsCuda(
+    RPUCudaPulsed<T> &rpu, std::vector<std::string> &names, std::vector<std::vector<T>> &bufs) {
+  rpu.getDeviceParameterNames(names);
+  const int size = rpu.getXSize() * rpu.getDSize();
+  bufs.assign(names.size(), std::vector<T>(size));
+  std::vector<T *> ptrs(names.size());
+  for (size_t k = 0; k < names.size(); ++k) {
+    ptrs[k] = bufs[k].data();
+  }
+  rpu.getDeviceParameter(ptrs);
+}
+
+template <typename T>
+void compareOffVsOnExact(
+    AbstractRPUDeviceMetaParameter<T> &dp_off,
+    AbstractRPUDeviceMetaParameter<T> &dp_on,
+    const std::string &label,
+    int x_size = 13,
+    int d_size = 17) {
+  SCOPED_TRACE(label);
+  dp_off.setProceduralParamsMode(ProceduralParamsMode::Off);
+  dp_on.setProceduralParamsMode(ProceduralParamsMode::On);
+
+  PulsedMetaParameter<T> p;
+  p.f_io.is_perfect = true;
+  p.b_io.is_perfect = true;
+
+  RPUPulsed<T> rpu_off(x_size, d_size);
+  rpu_off.populateParameter(&p, &dp_off);
+  ASSERT_FALSE(rpu_off.hasProceduralParams());
+
+  RPUPulsed<T> rpu_on(x_size, d_size);
+  rpu_on.populateParameter(&p, &dp_on);
+  ASSERT_TRUE(rpu_on.hasProceduralParams());
+
+  CudaContext context_container{-1, false};
+  RPUCudaPulsed<T> rpu_on_cuda(&context_container, rpu_on);
+  ASSERT_TRUE(rpu_on_cuda.hasProceduralParams());
+
+  std::vector<std::string> names_off, names_on, names_cuda;
+  std::vector<std::vector<T>> b_off, b_on, b_cuda;
+  readAllParams(rpu_off, names_off, b_off);
+  readAllParams(rpu_on, names_on, b_on);
+  readAllParamsCuda(rpu_on_cuda, names_cuda, b_cuda);
+
+  ASSERT_EQ(names_off, names_on);
+  ASSERT_EQ(names_off, names_cuda);
+
+  const int size = x_size * d_size;
+  for (size_t k = 0; k < names_off.size(); ++k) {
+    for (int i = 0; i < size; ++i) {
+      ASSERT_NEAR(b_off[k][i], b_on[k][i], (T)1e-5)
+          << "CPU OFF vs ON mismatch in " << names_off[k] << " idx=" << i;
+      ASSERT_NEAR(b_off[k][i], b_cuda[k][i], (T)1e-5)
+          << "CPU OFF vs CUDA ON mismatch in " << names_off[k] << " idx=" << i;
+    }
+  }
+}
+
+template <typename T>
+void configureDeterministicZeroDtod(PulsedRPUDeviceMetaParameter<T> &dp, int seed) {
+  dp.construction_seed = seed;
+  dp.dw_min = (T)0.015;
+  dp.dw_min_dtod = (T)0.0;
+  dp.dw_min_std = (T)0.0;
+  dp.w_max = (T)0.9;
+  dp.w_max_dtod = (T)0.0;
+  dp.w_min = (T)-0.5;
+  dp.w_min_dtod = (T)0.0;
+  dp.up_down = (T)0.15;
+  dp.up_down_dtod = (T)0.0;
+  dp.enforce_consistency = true;
+  dp.perfect_bias = true;
+  dp.lifetime = (T)15.0;
+  dp.lifetime_dtod = (T)0.0;
+  dp.diffusion = (T)0.02;
+  dp.diffusion_dtod = (T)0.0;
+  dp.reset = (T)0.07;
+  dp.reset_dtod = (T)0.0;
+  dp.reset_std = (T)0.0;
+  dp.corrupt_devices_prob = (T)0.0;
+  dp.write_noise_std = (T)0.0;
+}
+
+template <typename T>
+void compareOffVsOnDistributions(
+    PulsedRPUDeviceMetaParameter<T> &dp_off,
+    PulsedRPUDeviceMetaParameter<T> &dp_on,
+    const std::string &label,
+    int x_size = 256,
+    int d_size = 256) {
+  SCOPED_TRACE(label);
+  dp_off.setProceduralParamsMode(ProceduralParamsMode::Off);
+  dp_on.setProceduralParamsMode(ProceduralParamsMode::On);
+
+  PulsedMetaParameter<T> p;
+  p.f_io.is_perfect = true;
+  p.b_io.is_perfect = true;
+
+  RPUPulsed<T> rpu_off(x_size, d_size);
+  rpu_off.populateParameter(&p, &dp_off);
+
+  RPUPulsed<T> rpu_on(x_size, d_size);
+  rpu_on.populateParameter(&p, &dp_on);
+
+  CudaContext context_container{-1, false};
+  RPUCudaPulsed<T> rpu_on_cuda(&context_container, rpu_on);
+
+  std::vector<std::string> names_off, names_on, names_cuda;
+  std::vector<std::vector<T>> b_off, b_on, b_cuda;
+  readAllParams(rpu_off, names_off, b_off);
+  readAllParams(rpu_on, names_on, b_on);
+  readAllParamsCuda(rpu_on_cuda, names_cuda, b_cuda);
+
+  ASSERT_EQ(names_off, names_on);
+  ASSERT_EQ(names_off, names_cuda);
+
+  const int x_end = dp_off.perfect_bias ? (x_size - 1) : x_size;
+  const double count = (double)d_size * (double)x_end;
+
+  for (size_t k = 0; k < names_off.size(); ++k) {
+    // Check CPU-ON vs CUDA-ON exact parity across all entries
+    for (int i = 0; i < x_size * d_size; ++i) {
+      ASSERT_NEAR(b_on[k][i], b_cuda[k][i], (T)1e-6)
+          << "CPU ON vs CUDA ON mismatch in " << names_off[k] << " idx=" << i;
+    }
+
+    // If perfect_bias is active, last column base bounds/scales must match OFF exactly
+    if (dp_off.perfect_bias && k < 4) {
+      for (int i = 0; i < d_size; ++i) {
+        const int bias_idx = i * x_size + (x_size - 1);
+        ASSERT_NEAR(b_off[k][bias_idx], b_on[k][bias_idx], (T)1e-5)
+            << "perfect_bias mismatch in " << names_off[k] << " row=" << i;
+      }
+    }
+
+    double sum_off = 0.0, sum_on = 0.0;
+    for (int i = 0; i < d_size; ++i) {
+      for (int j = 0; j < x_end; ++j) {
+        const int idx = i * x_size + j;
+        sum_off += (double)b_off[k][idx];
+        sum_on += (double)b_on[k][idx];
+      }
+    }
+    const double mean_off = sum_off / count;
+    const double mean_on = sum_on / count;
+
+    double var_off = 0.0, var_on = 0.0;
+    for (int i = 0; i < d_size; ++i) {
+      for (int j = 0; j < x_end; ++j) {
+        const int idx = i * x_size + j;
+        const double doff = (double)b_off[k][idx] - mean_off;
+        const double don = (double)b_on[k][idx] - mean_on;
+        var_off += doff * doff;
+        var_on += don * don;
+      }
+    }
+    const double std_off = std::sqrt(var_off / count);
+    const double std_on = std::sqrt(var_on / count);
+
+    // 256x256 => SE(mean) ~ std/256, SE(std) ~ std/362; allow generous 5% margin + floor
+    const double mean_tol = std::max(1e-5, 0.04 * std_off + 0.005 * std::fabs(mean_off));
+    const double std_tol = std::max(1e-5, 0.05 * std_off);
+    ASSERT_NEAR(mean_on, mean_off, mean_tol)
+        << "mean mismatch in " << names_off[k] << " (std_off=" << std_off << ")";
+    ASSERT_NEAR(std_on, std_off, std_tol) << "std mismatch in " << names_off[k];
+  }
+}
+
+} // namespace
+
+TEST(ProceduralParamsTest, OffVsOnDeterministicExactParamsAllSynapses) {
+  // 1. ConstantStep (+up_down, -up_down, adjust_bounds_with_up_down)
+  {
+    ConstantStepRPUDeviceMetaParameter<num_t> dp_off, dp_on;
+    configureDeterministicZeroDtod(dp_off, 1001);
+    configureDeterministicZeroDtod(dp_on, 1001);
+    dp_off.adjust_bounds_with_up_down = true;
+    dp_on.adjust_bounds_with_up_down = true;
+    dp_off.adjust_bounds_with_up_down_dev = (num_t)0.25;
+    dp_on.adjust_bounds_with_up_down_dev = (num_t)0.25;
+    compareOffVsOnExact(dp_off, dp_on, "ConstantStep_PosUpDown_AdjBounds");
+  }
+  {
+    ConstantStepRPUDeviceMetaParameter<num_t> dp_off, dp_on;
+    configureDeterministicZeroDtod(dp_off, 1002);
+    configureDeterministicZeroDtod(dp_on, 1002);
+    dp_off.up_down = (num_t)-0.2;
+    dp_on.up_down = (num_t)-0.2;
+    dp_off.adjust_bounds_with_up_down = true;
+    dp_on.adjust_bounds_with_up_down = true;
+    dp_off.adjust_bounds_with_up_down_dev = (num_t)0.0;
+    dp_on.adjust_bounds_with_up_down_dev = (num_t)0.0;
+    compareOffVsOnExact(dp_off, dp_on, "ConstantStep_NegUpDown_AdjBoundsDev0");
+  }
+
+  // 2. SoftBoundsReference (subtract_symmetry_point = false and true)
+  for (bool sub_sp : {false, true}) {
+    SoftBoundsReferenceRPUDeviceMetaParameter<num_t> dp_off, dp_on;
+    configureDeterministicZeroDtod(dp_off, 1003);
+    configureDeterministicZeroDtod(dp_on, 1003);
+    dp_off.reference_mean = (num_t)0.08;
+    dp_on.reference_mean = (num_t)0.08;
+    dp_off.reference_std = (num_t)0.0;
+    dp_on.reference_std = (num_t)0.0;
+    dp_off.slope_up_dtod = (num_t)0.0;
+    dp_on.slope_up_dtod = (num_t)0.0;
+    dp_off.slope_down_dtod = (num_t)0.0;
+    dp_on.slope_down_dtod = (num_t)0.0;
+    dp_off.subtract_symmetry_point = sub_sp;
+    dp_on.subtract_symmetry_point = sub_sp;
+    compareOffVsOnExact(
+        dp_off, dp_on, sub_sp ? "SoftBoundsReference_SubSP" : "SoftBoundsReference_NoSubSP");
+  }
+
+  // 3. LinearStep (mean_bound_ref + reverse, and actual_bound_ref + allow_increasing_slope)
+  {
+    LinearStepRPUDeviceMetaParameter<num_t> dp_off, dp_on;
+    configureDeterministicZeroDtod(dp_off, 1004);
+    configureDeterministicZeroDtod(dp_on, 1004);
+    dp_off.ls_decrease_up = (num_t)0.6;
+    dp_on.ls_decrease_up = (num_t)0.6;
+    dp_off.ls_decrease_down = (num_t)0.4;
+    dp_on.ls_decrease_down = (num_t)0.4;
+    dp_off.ls_decrease_up_dtod = (num_t)0.0;
+    dp_on.ls_decrease_up_dtod = (num_t)0.0;
+    dp_off.ls_decrease_down_dtod = (num_t)0.0;
+    dp_on.ls_decrease_down_dtod = (num_t)0.0;
+    dp_off.ls_mean_bound_reference = true;
+    dp_on.ls_mean_bound_reference = true;
+    dp_off.ls_reverse_up = true;
+    dp_on.ls_reverse_up = true;
+    dp_off.ls_reverse_down = true;
+    dp_on.ls_reverse_down = true;
+    dp_off.ls_reverse_offset = (num_t)0.05;
+    dp_on.ls_reverse_offset = (num_t)0.05;
+    compareOffVsOnExact(dp_off, dp_on, "LinearStep_MeanRef_Reverse");
+  }
+  {
+    LinearStepRPUDeviceMetaParameter<num_t> dp_off, dp_on;
+    configureDeterministicZeroDtod(dp_off, 1005);
+    configureDeterministicZeroDtod(dp_on, 1005);
+    dp_off.ls_decrease_up = (num_t)-0.35;
+    dp_on.ls_decrease_up = (num_t)-0.35;
+    dp_off.ls_decrease_down = (num_t)0.5;
+    dp_on.ls_decrease_down = (num_t)0.5;
+    dp_off.ls_decrease_up_dtod = (num_t)0.0;
+    dp_on.ls_decrease_up_dtod = (num_t)0.0;
+    dp_off.ls_decrease_down_dtod = (num_t)0.0;
+    dp_on.ls_decrease_down_dtod = (num_t)0.0;
+    dp_off.ls_mean_bound_reference = false;
+    dp_on.ls_mean_bound_reference = false;
+    dp_off.ls_allow_increasing_slope = true;
+    dp_on.ls_allow_increasing_slope = true;
+    compareOffVsOnExact(dp_off, dp_on, "LinearStep_ActualRef_IncSlope");
+  }
+
+  // 4. SoftBounds, ExpStep, PiecewiseStep
+  {
+    SoftBoundsRPUDeviceMetaParameter<num_t> dp_off, dp_on;
+    configureDeterministicZeroDtod(dp_off, 1006);
+    configureDeterministicZeroDtod(dp_on, 1006);
+    compareOffVsOnExact(dp_off, dp_on, "SoftBounds");
+  }
+  {
+    ExpStepRPUDeviceMetaParameter<num_t> dp_off, dp_on;
+    configureDeterministicZeroDtod(dp_off, 1007);
+    configureDeterministicZeroDtod(dp_on, 1007);
+    compareOffVsOnExact(dp_off, dp_on, "ExpStep");
+  }
+  {
+    PiecewiseStepRPUDeviceMetaParameter<num_t> dp_off, dp_on;
+    configureDeterministicZeroDtod(dp_off, 1008);
+    configureDeterministicZeroDtod(dp_on, 1008);
+    compareOffVsOnExact(dp_off, dp_on, "PiecewiseStep");
+  }
+
+  // 5. OneSided(copy_inverted = true) wrapping SoftBoundsReference & LinearStep
+  {
+    SoftBoundsReferenceRPUDeviceMetaParameter<num_t> sub_off, sub_on;
+    configureDeterministicZeroDtod(sub_off, 1009);
+    configureDeterministicZeroDtod(sub_on, 1009);
+    sub_off.reference_mean = (num_t)0.08;
+    sub_on.reference_mean = (num_t)0.08;
+    sub_off.subtract_symmetry_point = false;
+    sub_on.subtract_symmetry_point = false;
+    OneSidedRPUDeviceMetaParameter<num_t> dp_off(sub_off, 1), dp_on(sub_on, 1);
+    dp_off.copy_inverted = true;
+    dp_on.copy_inverted = true;
+    dp_off.refresh_every = 0;
+    dp_on.refresh_every = 0;
+    compareOffVsOnExact(dp_off, dp_on, "OneSided_CopyInverted_SoftBoundsRef");
+  }
+  {
+    LinearStepRPUDeviceMetaParameter<num_t> sub_off, sub_on;
+    configureDeterministicZeroDtod(sub_off, 1010);
+    configureDeterministicZeroDtod(sub_on, 1010);
+    sub_off.ls_decrease_up = (num_t)0.6;
+    sub_on.ls_decrease_up = (num_t)0.6;
+    sub_off.ls_decrease_down = (num_t)0.4;
+    sub_on.ls_decrease_down = (num_t)0.4;
+    sub_off.ls_decrease_up_dtod = (num_t)0.0;
+    sub_on.ls_decrease_up_dtod = (num_t)0.0;
+    sub_off.ls_decrease_down_dtod = (num_t)0.0;
+    sub_on.ls_decrease_down_dtod = (num_t)0.0;
+    OneSidedRPUDeviceMetaParameter<num_t> dp_off(sub_off, 1), dp_on(sub_on, 1);
+    dp_off.copy_inverted = true;
+    dp_on.copy_inverted = true;
+    dp_off.refresh_every = 0;
+    dp_on.refresh_every = 0;
+    compareOffVsOnExact(dp_off, dp_on, "OneSided_CopyInverted_LinearStep");
+  }
+}
+
+TEST(ProceduralParamsTest, OffVsOnDistributionParityAndSeedDeterminism) {
+  // 1. ConstantStep with all dtod features enabled (fixed seeds -> zero flakiness)
+  {
+    ConstantStepRPUDeviceMetaParameter<num_t> dp_off, dp_on;
+    configureCommonPulsedParams(dp_off, ProceduralParamsMode::Off, 42);
+    configureCommonPulsedParams(dp_on, ProceduralParamsMode::On, 42);
+    dp_off.dw_min_dtod_log_normal = true;
+    dp_on.dw_min_dtod_log_normal = true;
+    dp_off.diffusion = (num_t)0.03;
+    dp_on.diffusion = (num_t)0.03;
+    dp_off.diffusion_dtod = (num_t)0.2;
+    dp_on.diffusion_dtod = (num_t)0.2;
+    dp_off.corrupt_devices_prob = (num_t)0.05;
+    dp_on.corrupt_devices_prob = (num_t)0.05;
+    dp_off.corrupt_devices_range = (num_t)0.4;
+    dp_on.corrupt_devices_range = (num_t)0.4;
+    compareOffVsOnDistributions(dp_off, dp_on, "ConstantStep_FullDtod");
+  }
+
+  // 2. SoftBoundsReference with slope_*_dtod, reference_std, and subtract_symmetry_point
+  {
+    SoftBoundsReferenceRPUDeviceMetaParameter<num_t> dp_off, dp_on;
+    configureCommonPulsedParams(dp_off, ProceduralParamsMode::Off, 43);
+    configureCommonPulsedParams(dp_on, ProceduralParamsMode::On, 43);
+    dp_off.slope_up_dtod = (num_t)0.15;
+    dp_on.slope_up_dtod = (num_t)0.15;
+    dp_off.slope_down_dtod = (num_t)0.15;
+    dp_on.slope_down_dtod = (num_t)0.15;
+    dp_off.reference_mean = (num_t)0.05;
+    dp_on.reference_mean = (num_t)0.05;
+    dp_off.reference_std = (num_t)0.04;
+    dp_on.reference_std = (num_t)0.04;
+    dp_off.subtract_symmetry_point = true;
+    dp_on.subtract_symmetry_point = true;
+    compareOffVsOnDistributions(dp_off, dp_on, "SoftBoundsReference_FullDtod_SubSP");
+  }
+
+  // 3. LinearStep with slope dtod and actual-bound reference
+  {
+    LinearStepRPUDeviceMetaParameter<num_t> dp_off, dp_on;
+    configureCommonPulsedParams(dp_off, ProceduralParamsMode::Off, 44);
+    configureCommonPulsedParams(dp_on, ProceduralParamsMode::On, 44);
+    dp_off.ls_decrease_up = (num_t)0.7;
+    dp_on.ls_decrease_up = (num_t)0.7;
+    dp_off.ls_decrease_down = (num_t)0.6;
+    dp_on.ls_decrease_down = (num_t)0.6;
+    dp_off.ls_decrease_up_dtod = (num_t)0.15;
+    dp_on.ls_decrease_up_dtod = (num_t)0.15;
+    dp_off.ls_decrease_down_dtod = (num_t)0.15;
+    dp_on.ls_decrease_down_dtod = (num_t)0.15;
+    dp_off.ls_mean_bound_reference = false;
+    dp_on.ls_mean_bound_reference = false;
+    compareOffVsOnDistributions(dp_off, dp_on, "LinearStep_FullDtod");
+  }
+
+  // 4. ExpStep with adjust_bounds_with_up_down
+  {
+    ExpStepRPUDeviceMetaParameter<num_t> dp_off, dp_on;
+    configureCommonPulsedParams(dp_off, ProceduralParamsMode::Off, 45);
+    configureCommonPulsedParams(dp_on, ProceduralParamsMode::On, 45);
+    dp_off.adjust_bounds_with_up_down = true;
+    dp_on.adjust_bounds_with_up_down = true;
+    dp_off.adjust_bounds_with_up_down_dev = (num_t)0.3;
+    dp_on.adjust_bounds_with_up_down_dev = (num_t)0.3;
+    compareOffVsOnDistributions(dp_off, dp_on, "ExpStep_AdjBounds");
+  }
+
+  // 5. Construction seed determinism in ON mode: same seed -> identical, different seed -> distinct
+  {
+    SoftBoundsReferenceRPUDeviceMetaParameter<num_t> dp_a, dp_b, dp_c;
+    configureCommonPulsedParams(dp_a, ProceduralParamsMode::On, 12345);
+    configureCommonPulsedParams(dp_b, ProceduralParamsMode::On, 12345);
+    configureCommonPulsedParams(dp_c, ProceduralParamsMode::On, 12346);
+
+    PulsedMetaParameter<num_t> p;
+    RPUPulsed<num_t> rpu_a(16, 16), rpu_b(16, 16), rpu_c(16, 16);
+    rpu_a.populateParameter(&p, &dp_a);
+    rpu_b.populateParameter(&p, &dp_b);
+    rpu_c.populateParameter(&p, &dp_c);
+
+    std::vector<std::string> na, nb, nc;
+    std::vector<std::vector<num_t>> ba, bb, bc;
+    readAllParams(rpu_a, na, ba);
+    readAllParams(rpu_b, nb, bb);
+    readAllParams(rpu_c, nc, bc);
+
+    ASSERT_EQ(na, nb);
+    for (size_t k = 0; k < na.size(); ++k) {
+      ASSERT_EQ(ba[k], bb[k]) << "same construction_seed must match bit-for-bit in " << na[k];
+    }
+    ASSERT_NE(ba[0], bc[0]) << "different construction_seed must yield distinct max_bound";
+  }
+}
+
+TEST(ProceduralParamsTest, OnExportedParamsMatchOffUpdatesAndAuxBitForBit) {
+  const int x_size = 15;
+  const int d_size = 19;
+  const int size = x_size * d_size;
+
+  PulsedMetaParameter<num_t> p;
+  p.up.pulse_type = PulseType::DeterministicImplicit;
+  p.up.desired_BL = 20;
+  p.up.update_management = true;
+  p.up.update_bl_management = true;
+  p.up.x_res_implicit = (num_t)1.0 / (num_t)101.0;
+  p.up.d_res_implicit = (num_t)1.0 / (num_t)101.0;
+  p.f_io.is_perfect = true;
+  p.b_io.is_perfect = true;
+
+  auto runExportedCheck = [&](PulsedRPUDeviceMetaParameter<num_t> &dp_on,
+                              PulsedRPUDeviceMetaParameter<num_t> &dp_off,
+                              const std::string &label) {
+    SCOPED_TRACE(label);
+    dp_on.setProceduralParamsMode(ProceduralParamsMode::On);
+    dp_off.setProceduralParamsMode(ProceduralParamsMode::Off);
+
+    RPUPulsed<num_t> rpu_on_cpu(x_size, d_size);
+    rpu_on_cpu.populateParameter(&p, &dp_on);
+    RPUPulsed<num_t> rpu_off_cpu(x_size, d_size);
+    rpu_off_cpu.populateParameter(&p, &dp_off);
+
+    // Copy ON's exact readback parameters into OFF tile
+    std::vector<std::string> names;
+    std::vector<std::vector<num_t>> bufs;
+    readAllParams(rpu_on_cpu, names, bufs);
+    std::vector<num_t *> ptrs(names.size());
+    for (size_t k = 0; k < names.size(); ++k) {
+      ptrs[k] = bufs[k].data();
+    }
+    rpu_off_cpu.setDeviceParameter(ptrs);
+
+    std::default_random_engine gen{777};
+    std::uniform_real_distribution<float> wdist(-0.25f, 0.25f);
+    std::vector<num_t> w_init(size);
+    for (auto &v : w_init) {
+      v = (num_t)wdist(gen);
+    }
+    rpu_on_cpu.setWeights(w_init.data());
+    rpu_off_cpu.setWeights(w_init.data());
+    rpu_on_cpu.setLearningRate((num_t)0.15);
+    rpu_off_cpu.setLearningRate((num_t)0.15);
+
+    CudaContext ctx_on{-1, false}, ctx_off{-1, false};
+    RPUCudaPulsed<num_t> rpu_on_cuda(&ctx_on, rpu_on_cpu);
+    RPUCudaPulsed<num_t> rpu_off_cuda(&ctx_off, rpu_off_cpu);
+    rpu_on_cuda.setLearningRate((num_t)0.15);
+    rpu_off_cuda.setLearningRate((num_t)0.15);
+
+    std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+    for (int m_batch : {1, 12}) {
+      std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+      for (auto &v : x) {
+        v = (num_t)udist(gen);
+      }
+      for (auto &v : d) {
+        v = (num_t)udist(gen);
+      }
+      rpu_on_cpu.update(x.data(), d.data(), false, m_batch, false, false);
+      rpu_off_cpu.update(x.data(), d.data(), false, m_batch, false, false);
+
+      CudaArray<num_t> dx_on(&ctx_on, x), dd_on(&ctx_on, d);
+      CudaArray<num_t> dx_off(&ctx_off, x), dd_off(&ctx_off, d);
+      ctx_on.synchronize();
+      ctx_off.synchronize();
+      rpu_on_cuda.update(dx_on.getData(), dd_on.getData(), false, m_batch, false, false);
+      rpu_off_cuda.update(dx_off.getData(), dd_off.getData(), false, m_batch, false, false);
+      ctx_on.synchronize();
+      ctx_off.synchronize();
+    }
+
+    rpu_on_cpu.decayWeights(false);
+    rpu_off_cpu.decayWeights(false);
+    rpu_on_cuda.decayWeights(false);
+    rpu_off_cuda.decayWeights(false);
+
+    rpu_on_cpu.clipWeights((num_t)0.45);
+    rpu_off_cpu.clipWeights((num_t)0.45);
+    rpu_on_cuda.clipWeights((num_t)0.45);
+    rpu_off_cuda.clipWeights((num_t)0.45);
+
+    rpu_on_cpu.resetCols(2, 4, (num_t)1.0);
+    rpu_off_cpu.resetCols(2, 4, (num_t)1.0);
+    rpu_on_cuda.resetCols(2, 4, (num_t)1.0);
+    rpu_off_cuda.resetCols(2, 4, (num_t)1.0);
+    ctx_on.synchronize();
+    ctx_off.synchronize();
+
+    std::vector<num_t> w_on_cpu(size), w_off_cpu(size), w_on_gpu(size), w_off_gpu(size);
+    rpu_on_cpu.getWeights(w_on_cpu.data());
+    rpu_off_cpu.getWeights(w_off_cpu.data());
+    rpu_on_cuda.getWeights(w_on_gpu.data());
+    rpu_off_cuda.getWeights(w_off_gpu.data());
+
+    for (int i = 0; i < size; ++i) {
+      ASSERT_NEAR(w_on_cpu[i], w_off_cpu[i], (num_t)1e-5) << "CPU ON vs exported OFF idx=" << i;
+      ASSERT_NEAR(w_on_gpu[i], w_off_gpu[i], (num_t)1e-5) << "CUDA ON vs exported OFF idx=" << i;
+    }
+  };
+
+  {
+    SoftBoundsReferenceRPUDeviceMetaParameter<num_t> dp_on, dp_off;
+    configureCommonPulsedParams(dp_on, ProceduralParamsMode::On, 777);
+    configureCommonPulsedParams(dp_off, ProceduralParamsMode::Off, 777);
+    dp_on.slope_up_dtod = (num_t)0.15;
+    dp_off.slope_up_dtod = (num_t)0.15;
+    dp_on.slope_down_dtod = (num_t)0.15;
+    dp_off.slope_down_dtod = (num_t)0.15;
+    dp_on.reference_mean = (num_t)0.04;
+    dp_off.reference_mean = (num_t)0.04;
+    dp_on.reference_std = (num_t)0.03;
+    dp_off.reference_std = (num_t)0.03;
+    dp_on.subtract_symmetry_point = true;
+    dp_off.subtract_symmetry_point = true;
+    runExportedCheck(dp_on, dp_off, "SoftBoundsReference_SubSP");
+  }
+  {
+    LinearStepRPUDeviceMetaParameter<num_t> dp_on, dp_off;
+    configureCommonPulsedParams(dp_on, ProceduralParamsMode::On, 778);
+    configureCommonPulsedParams(dp_off, ProceduralParamsMode::Off, 778);
+    dp_on.ls_decrease_up = (num_t)0.7;
+    dp_off.ls_decrease_up = (num_t)0.7;
+    dp_on.ls_decrease_down = (num_t)0.6;
+    dp_off.ls_decrease_down = (num_t)0.6;
+    dp_on.ls_decrease_up_dtod = (num_t)0.1;
+    dp_off.ls_decrease_up_dtod = (num_t)0.1;
+    dp_on.ls_decrease_down_dtod = (num_t)0.1;
+    dp_off.ls_decrease_down_dtod = (num_t)0.1;
+    runExportedCheck(dp_on, dp_off, "LinearStep");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
