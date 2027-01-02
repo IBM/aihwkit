@@ -865,6 +865,7 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
             self.digital_bias
             or self.out_scaling_alpha is not None
             or self.mapping_scales is not None
+            or getattr(self, "_output_is_private", False)
         )
 
     def post_forward(

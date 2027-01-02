@@ -122,6 +122,10 @@ class TileModuleArray(Module, TileModuleBase):
                 tile = rpu_config.tile_class(
                     out_tile_size, in_tile_size, rpu_config, bias=False, **kwargs
                 )
+                if self.analog_tile_count > 1:
+                    # Sub-tile outputs are combined into a new tensor by _TileArrayCombine,
+                    # so callers never receive or mutate them in-place.
+                    tile._output_is_private = True  # pylint: disable=protected-access
                 in_tiles.append(tile)
             self.array.append(in_tiles)
 
