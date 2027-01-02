@@ -63,6 +63,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 * Fix `VectorRPUDevice` copy constructor clearing `reduce_weightening_` inside `allocateContainers()`, which caused cloned compound devices and CUDA `dump_extra` states to lose `reduce_weightening`
 * Fix missing `assignTranspose` for `dev_running_mean_` and `dev_past_mean_` in `DynamicTransferRPUDeviceCuda::populateFrom` and `setDeviceParameterFrom` when `transfer_columns == true`
 * Fix `PulsedRPUDevice::copyInvertDeviceParameter` and `SoftBoundsReferenceRPUDevice::copyInvertDeviceParameter` to copy inverted parameters from the source device rather than mutating `this`'s own arrays
+* Fix CPU `BufferedTransferRPUDevice::readAndUpdate` heap buffer overflow when `transfer_columns == false` and `x_size > d_size` (`transfer_tmp_` was resized to `d_size_` instead of `out_size`)
 * Fix host temporary-buffer memory leak (`tmp_reference`) in `PowStepReferenceRPUDeviceCuda`, and ensure `ChoppedTransfer` updates visible weights (`gamma > 0`) on batches with zero weight outputs (`n_wo == 0`)
 
 ## [1.2.0] - 2026/10/21
