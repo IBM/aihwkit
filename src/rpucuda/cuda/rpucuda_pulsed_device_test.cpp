@@ -755,8 +755,8 @@ TEST(RPUDeviceLazyParamsAndRNGTest, SetGetDeviceParameterPropagationAndLazyDecay
   cpu_layer.getWeights(w_cpu.data());
   cuda_layer.getWeights(w_gpu.data());
   for (int i = 0; i < size; i++) {
-    ASSERT_NEAR(w_cpu[i], (num_t)0.8, TOLERANCE);
-    ASSERT_NEAR(w_gpu[i], (num_t)0.8, TOLERANCE);
+    ASSERT_NEAR(w_cpu[i], (num_t)0.8, (num_t)1e-5);
+    ASSERT_NEAR(w_gpu[i], (num_t)0.8, (num_t)1e-5);
   }
 
   // 2. User sets custom decay_scales and reset_bias via setDeviceParameter -> must reach CUDA!
@@ -819,8 +819,8 @@ TEST(RPUDeviceLazyParamsAndRNGTest, SetGetDeviceParameterPropagationAndLazyDecay
   cpu_layer.getWeights(w_cpu.data());
   cuda_layer.getWeights(w_gpu.data());
   for (int i = 0; i < size; i++) {
-    ASSERT_NEAR(w_cpu[i], (num_t)0.5, TOLERANCE);
-    ASSERT_NEAR(w_gpu[i], (num_t)0.5, TOLERANCE);
+    ASSERT_NEAR(w_cpu[i], (num_t)0.5, (num_t)1e-5);
+    ASSERT_NEAR(w_gpu[i], (num_t)0.5, (num_t)1e-5);
   }
 
   // Verify copy constructor preserves lazy-allocated dev_decay_scale_
@@ -830,7 +830,7 @@ TEST(RPUDeviceLazyParamsAndRNGTest, SetGetDeviceParameterPropagationAndLazyDecay
   std::vector<num_t> w_copy(size);
   cuda_copy.getWeights(w_copy.data());
   for (int i = 0; i < size; i++) {
-    ASSERT_NEAR(w_copy[i], (num_t)0.35, TOLERANCE); // (0.5 - 0.2) * 0.5 + 0.2 = 0.35
+    ASSERT_NEAR(w_copy[i], (num_t)0.35, (num_t)1e-5); // (0.5 - 0.2) * 0.5 + 0.2 = 0.35
   }
 
   // 3. Reset decay_scales back to 1.0 and reset_bias to 0.0 -> frees lazy arrays cleanly
@@ -843,7 +843,7 @@ TEST(RPUDeviceLazyParamsAndRNGTest, SetGetDeviceParameterPropagationAndLazyDecay
   context->synchronize();
   cuda_layer.getWeights(w_gpu.data());
   for (int i = 0; i < size; i++) {
-    ASSERT_NEAR(w_gpu[i], (num_t)0.5, TOLERANCE);
+    ASSERT_NEAR(w_gpu[i], (num_t)0.5, (num_t)1e-5);
   }
 
   // 4. Verify fast RealWorldRNG construction_seed determinism + Gaussian distribution statistics
