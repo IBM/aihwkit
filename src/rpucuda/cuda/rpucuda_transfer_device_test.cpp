@@ -717,7 +717,10 @@ TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
         dp.transfer_up.desired_BL = implicit_transfer ? 20 : BL;
         dp.transfer_up.x_res_implicit = 1.0 / 101.0;
         dp.transfer_up.d_res_implicit = 1.0 / 101.0;
-        dp.transfer_up.update_management = true;
+        // For implicit_transfer: UM+UBLM (100% deterministic, tests exact scale & K).
+        // For StochasticCompressed: UBLM only (with UM=true and transfer_columns=false, UM
+        // normalizes x_sprob = 1/x_amax regardless of lr, making |x[j]| < x_amax stochastic).
+        dp.transfer_up.update_management = implicit_transfer;
         dp.transfer_up.update_bl_management = true;
         dp.transfer_up.initialize();
 
