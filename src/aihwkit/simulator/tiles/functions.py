@@ -8,7 +8,7 @@
 
 from typing import Any, Optional, Tuple
 
-from torch import Tensor, empty_like
+from torch import Tensor, clamp, empty_like
 from torch.autograd import Function, no_grad
 from aihwkit.optim.context import AnalogContext
 
@@ -106,8 +106,8 @@ class AnalogFunction(Function):
                 if input_range is None:
                     input_ = input_.clamp(-inp_bound, inp_bound)
                 elif inp_bound < 1.0:
-                    eff_bound = abs(input_range.item()) * inp_bound
-                    input_ = input_.clamp(-eff_bound, eff_bound)
+                    eff_bound = input_range.abs().to(input_.dtype) * inp_bound
+                    input_ = clamp(input_, min=-eff_bound, max=eff_bound)
 
             # Grad computed directly (for inference training)
             shared_weights_grad = empty_like(ctx.shared_weights)

@@ -1181,7 +1181,7 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
                     self.input_range.grad += grad
 
                 # Zero grad_input for inputs strictly beyond the effective input clip bound
-                eff_inp_bound = self.input_range.abs()
+                eff_inp_bound = self.input_range.abs().to(x_input.dtype)
                 inp_bound = self.get_forward_inp_bound()  # pylint: disable=assignment-from-none
                 if inp_bound is not None and inp_bound < 1.0:
                     eff_inp_bound = eff_inp_bound * inp_bound
@@ -1239,8 +1239,8 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
         """
         # pylint: disable=unused-argument
         if self.input_range is not None:
-            x_input = self.apply_input_range(x_input, False) / self.input_range
-            d_input = d_input * self.input_range
+            x_input = self.apply_input_range(x_input, False) / self.input_range.to(x_input.dtype)
+            d_input = d_input * self.input_range.to(d_input.dtype)
 
         if self.mapping_scales is not None:
             tensor_view = self.get_tensor_view(d_input.dim(), d_dim)

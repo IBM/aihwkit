@@ -319,7 +319,7 @@ void BufferedTransferRPUDeviceCuda<T>::readAndUpdateWeightOutputs(
   const T weight_granularity = this->rpucuda_device_vec_[1]->getWeightGranularity();
   const T sub_momentum = (T)1.0 - MAX(MIN(par.momentum, (T)1.0), (T)0.0);
 
-  if (cwo.getFlexibleInSize() && detail::canUseDirectDiagRead(par.transfer_io)) {
+  if (n_vec <= in_size && cwo.getFlexibleInSize() && detail::canUseDirectDiagRead(par.transfer_io)) {
     const auto read_par = detail::makeDirectDiagReadParams(par.transfer_io, par.transfer_columns, (T)1.0);
     const int n = MIN(in_size * out_size, t_size);
     const int nthreads = this->context_->getNThreads(n);

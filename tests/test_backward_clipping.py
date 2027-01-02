@@ -329,3 +329,199 @@ def test_matches_torch_inference_tile_bounds(
             layer_torch.analog_module.input_range.grad,
             atol=1e-4,
         )
+
+
+def test_divided_tile_array_inplace_activation_and_bounds(device: str) -> None:
+    """Divided TileModuleArray (_output_is_private + _TileArrayCombine) with bounds and ReLU_."""
+    manual_seed(321)
+    rpu_config = create_rpu_config(0.0, False)
+    rpu_config.forward.inp_bound = 0.7
+    rpu_config.forward.out_bound = 0.5
+    rpu_config.mapping.max_input_size = 4
+    rpu_config.mapping.max_output_size = 3
+
+    layer = AnalogLinear(8, 6, bias=True, rpu_config=rpu_config).to(device)
+    assert len(list(layer.analog_tiles())) == 4
+    x_input = 1.5 * randn(16, 8, device=device)
+
+    def get_grad(inplace: bool) -> Tensor:
+        x_g = x_input.clone().requires_grad_(True)
+        nn.ReLU(inplace=inplace)(layer(x_g)).sum().backward()
+        return x_g.grad
+
+    grad_inplace = get_grad(True)
+    grad_outplace = get_grad(False)
+    assert allclose(grad_inplace, grad_outplace, atol=1e-5)
+    # Inputs strictly outside inp_bound must have zero gradient across all sub-tiles
+    assert (grad_outplace[x_input.abs() > 0.7] == 0.0).all()
+
+
+def test_conv2d_indexed_matches_torch_inference_tile_bounds(device: str) -> None:
+    """AnalogConv2d (use_indexed) matches TorchInferenceTile for inp_bound and out_bound."""
+    manual_seed(555)
+
+    def configure(rpu_config: Any) -> Any:
+        rpu_config.forward.is_perfect = False
+        rpu_config.forward.out_noise = 0.0
+        rpu_config.forward.inp_res = -1
+        rpu_config.forward.out_res = -1
+        rpu_config.forward.inp_bound = 0.75
+        rpu_config.forward.out_bound = 0.55
+        rpu_config.forward.noise_management = NoiseManagementType.NONE
+        rpu_config.forward.bound_management = BoundManagementType.NONE
+        rpu_config.backward.is_perfect = True
+        return rpu_config
+
+    conv_rpu = AnalogConv2d(
+        3, 4, kernel_size=3, padding=1, bias=False, rpu_config=configure(InferenceRPUConfig())
+    ).to(device)
+    conv_torch = AnalogConv2d(
+        3, 4, kernel_size=3, padding=1, bias=False, rpu_config=configure(TorchInferenceRPUConfig())
+    ).to(device)
+
+    w = 0.35 * (2 * rand(4, 3, 3, 3) - 1)
+    conv_rpu.set_weights(w)
+    conv_torch.set_weights(w)
+
+    x_base = 1.4 * randn(4, 3, 6, 6, device=device)
+    d_input = randn(4, 4, 6, 6, device=device)
+    x_rpu = x_base.clone().requires_grad_(True)
+    x_torch = x_base.clone().requires_grad_(True)
+
+    out_rpu = conv_rpu(x_rpu)
+    out_torch = conv_torch(x_torch)
+    assert allclose(out_rpu.detach(), out_torch.detach(), atol=1e-5)
+
+    out_rpu.backward(d_input)
+    out_torch.backward(d_input)
+
+    assert allclose(x_rpu.grad, x_torch.grad, atol=1e-4)
+    sw_grad = conv_rpu.analog_module.shared_weights.grad
+    w_grad_rpu = (sw_grad.t() if device == "cuda" else sw_grad).reshape(4, 3, 3, 3)
+    w_grad_torch = conv_torch.analog_module.tile.weight.grad.reshape(4, 3, 3, 3)
+    assert allclose(w_grad_rpu, w_grad_torch, atol=1e-4)
+
+
+def test_input_range_with_sub_unit_inp_bound_and_mapping_scales(device: str) -> None:
+    """input_range composes cleanly with inp_bound < 1.0 and weight_scaling_omega > 0."""
+    manual_seed(777)
+    rpu_config = InferenceRPUConfig()
+    rpu_config.forward.is_perfect = False
+    rpu_config.forward.inp_res = -1
+    rpu_config.forward.out_res = -1
+    rpu_config.forward.out_noise = 0.0
+    rpu_config.forward.inp_bound = 0.5  # effective input clip = 0.5 * input_range = 1.0
+    rpu_config.forward.out_bound = 1e6
+    rpu_config.forward.noise_management = NoiseManagementType.NONE
+    rpu_config.forward.bound_management = BoundManagementType.NONE
+    rpu_config.backward.is_perfect = True
+    rpu_config.mapping.weight_scaling_omega = 0.8
+    rpu_config.pre_post.input_range.enable = True
+    rpu_config.pre_post.input_range.init_from_data = 0
+    rpu_config.pre_post.input_range.init_value = 2.0
+    rpu_config.pre_post.input_range.decay = 0.0
+    rpu_config.pre_post.input_range.manage_output_clipping = False
+
+    layer = AnalogLinear(6, 5, bias=False, rpu_config=rpu_config).to(device)
+    layer.set_weights(0.5 * (2 * rand(5, 6) - 1))
+
+    x_input = (2.5 * randn(20, 6, device=device)).requires_grad_(True)
+    d_input = randn(20, 5, device=device)
+    layer(x_input).backward(d_input)
+
+    # Inputs with |x| > 0.5 * 2.0 = 1.0 must have zero x.grad
+    assert (x_input.grad[x_input.abs() > 1.0] == 0.0).all()
+    # Inputs with |x| < 1.0 must have non-zero gradients matching W^T d
+    w_eff = layer.get_weights()[0].to(device)
+    expected_unclipped = d_input @ w_eff
+    inside = x_input.abs() < 1.0
+    assert inside.any()
+    assert allclose(x_input.grad[inside], expected_unclipped[inside], atol=1e-4)
+
+
+def test_analog_tile_update_zero_on_saturated_outputs(device: str) -> None:
+    """AnalogTile weight updates do not modify rows whose outputs saturated out_bound."""
+    manual_seed(888)
+    rpu_config = create_rpu_config(0.0, False)
+    rpu_config.forward.out_bound = 0.5
+    rpu_config.device.dw_min_dtod = 0.0
+    rpu_config.device.dw_min_std = 0.0
+    rpu_config.device.up_down_dtod = 0.0
+
+    layer = AnalogLinear(4, 3, bias=False, rpu_config=rpu_config).to(device)
+    # Row 0 produces large output (>> 0.5, saturates); row 1 stays inside (-0.5, 0.5)
+    w_init = Tensor(
+        [
+            [2.0, 2.0, 2.0, 2.0],
+            [0.05, 0.05, 0.05, 0.05],
+            [-2.0, -2.0, -2.0, -2.0],
+        ]
+    )
+    layer.set_weights(w_init)
+    optimizer = AnalogSGD(layer.parameters(), lr=0.1)
+
+    x_input = Tensor([[1.0, 1.0, 1.0, 1.0]] * 8).to(device)
+    d_input = Tensor([[1.0, 1.0, 1.0]] * 8).to(device)
+    layer(x_input).backward(d_input)
+    optimizer.step()
+
+    w_after = layer.get_weights()[0]
+    # Saturated rows 0 and 2 must remain unchanged; unsaturated row 1 must update
+    assert allclose(w_after[0], w_init[0], atol=1e-6)
+    assert allclose(w_after[2], w_init[2], atol=1e-6)
+    assert not allclose(w_after[1], w_init[1], atol=1e-4)
+
+
+def test_two_layer_bound_gradient_flow_vs_torch_inference(device: str) -> None:
+    """Two-layer InferenceTile matches TorchInferenceTile grads through inp_bound/out_bound."""
+    manual_seed(999)
+
+    def make_net(rpu_cls: Any) -> nn.Sequential:
+        cfg = rpu_cls()
+        cfg.forward.is_perfect = False
+        cfg.forward.inp_res = -1
+        cfg.forward.out_res = -1
+        cfg.forward.out_noise = 0.0
+        cfg.forward.inp_bound = 0.8
+        cfg.forward.out_bound = 0.7
+        cfg.forward.noise_management = NoiseManagementType.NONE
+        cfg.forward.bound_management = BoundManagementType.NONE
+        cfg.backward.is_perfect = True
+        return nn.Sequential(
+            AnalogLinear(6, 5, bias=True, rpu_config=cfg),
+            nn.Tanh(),
+            AnalogLinear(5, 4, bias=True, rpu_config=cfg),
+        ).to(device)
+
+    net_rpu = make_net(InferenceRPUConfig)
+    net_torch = make_net(TorchInferenceRPUConfig)
+
+    for idx in (0, 2):
+        w, b = net_torch[idx].get_weights()
+        net_rpu[idx].set_weights(w * 2.0, b)
+        net_torch[idx].set_weights(w * 2.0, b)
+
+    x_base = 1.5 * randn(20, 6, device=device)
+    target = randn(20, 4, device=device)
+
+    x_rpu = x_base.clone().requires_grad_(True)
+    x_torch = x_base.clone().requires_grad_(True)
+
+    loss_rpu = ((net_rpu(x_rpu) - target) ** 2).mean()
+    loss_torch = ((net_torch(x_torch) - target) ** 2).mean()
+    assert allclose(loss_rpu.detach(), loss_torch.detach(), atol=1e-5)
+
+    loss_rpu.backward()
+    loss_torch.backward()
+
+    assert allclose(x_rpu.grad, x_torch.grad, atol=1e-4)
+    for idx in (0, 2):
+        sw_grad = net_rpu[idx].analog_module.shared_weights.grad
+        w_grad_rpu = sw_grad.t() if device == "cuda" else sw_grad
+        w_grad_torch = net_torch[idx].analog_module.tile.weight.grad
+        assert allclose(w_grad_rpu, w_grad_torch, atol=1e-4)
+        assert allclose(
+            net_rpu[idx].analog_module.bias.grad,
+            net_torch[idx].analog_module.bias.grad,
+            atol=1e-4,
+        )

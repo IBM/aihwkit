@@ -129,7 +129,7 @@ class RPUCudaSimulatorTileWrapper(SimulatorTileWrapper):
                 and fwd.noise_management == NoiseManagementType.NONE
                 and fwd.bound_management == BoundManagementType.NONE
             ):
-                return fwd.out_scale * fwd.out_bound * 0.999
+                return abs(fwd.out_scale) * fwd.out_bound * 0.999
         return None
 
     def get_forward_inp_bound(self) -> Optional[float]:

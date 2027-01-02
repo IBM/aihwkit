@@ -227,7 +227,7 @@ void ChoppedTransferRPUDeviceCuda<T>::writeMatrix(
    (with io-managed forward) and buffer the results in
    digital. Transfer only to next device if threshold is reached. */
 
-template <typename T>
+template <typename T, bool direct_read>
 __global__ void kernelChoppedTransfer(
     T *transfer_out,
     T *W_buffer,
@@ -264,12 +264,16 @@ __global__ void kernelChoppedTransfer(
   // if less than one wrap, all other elements are not part of the transfer
   const int n_elements = MIN(w_size, t_size);
 
-  const int tid = blockDim.x * blockIdx.x + threadIdx.x;
-  const int total_states = MIN((int)(blockDim.x * gridDim.x), n_elements);
-  curandState local_state;
-  const bool use_rng = read_par.enabled && read_par.need_rng && tid < total_states;
-  if (use_rng) {
-    local_state = random_states[tid];
+  typename std::conditional<direct_read, curandState, char>::type local_state;
+  int tid = 0;
+  bool use_rng = false;
+  if constexpr (direct_read) {
+    tid = blockDim.x * blockIdx.x + threadIdx.x;
+    const int total_states = MIN((int)(blockDim.x * gridDim.x), n_elements);
+    use_rng = read_par.need_rng && tid < total_states;
+    if (use_rng) {
+      local_state = random_states[tid];
+    }
   }
 
   RPU_CUDA_1D_KERNEL_LOOP(idx, n_elements) {
@@ -285,11 +289,13 @@ __global__ void kernelChoppedTransfer(
     for (int inp_idx = (int)idx; inp_idx < t_size; inp_idx += w_size, i_wo += in_size) {
 
       chop_t out_chop = out_chopper[inp_idx];
-      T x = read_par.enabled
-                ? detail::readDirectDiagValue<T>(
-                      transfer_in, inp_idx, i_wo, out_idx, n_vec, in_chopper[i_wo], read_par,
-                      local_state)
-                : transfer_in[inp_idx];
+      T x;
+      if constexpr (direct_read) {
+        x = detail::readDirectDiagValue<T>(
+            transfer_in, inp_idx, i_wo, out_idx, n_vec, in_chopper[i_wo], read_par, local_state);
+      } else {
+        x = transfer_in[inp_idx];
+      }
 
       x = out_chop > 0 ? x : -x;
       omega += x * lr_scale;
@@ -313,8 +319,10 @@ __global__ void kernelChoppedTransfer(
       W_buffer[buffer_idx] = omega;
     }
   }
-  if (use_rng) {
-    random_states[tid] = local_state;
+  if constexpr (direct_read) {
+    if (use_rng) {
+      random_states[tid] = local_state;
+    }
   }
 }
 
@@ -404,8 +412,11 @@ void ChoppedTransferRPUDeviceCuda<T>::readAndUpdate(
   T to_weight_granularity = this->rpucuda_device_vec_[to_device_idx]->getWeightGranularity();
   T from_weight_granularity = this->rpucuda_device_vec_[from_device_idx]->getWeightGranularity();
 
-  const bool fuse_direct_read =
-      cwo_->getFlexibleInSize() && detail::canUseDirectDiagRead(par.transfer_io);
+  // Fuse direct diagonal readout only for single-wrap transfers (n_vec <= in_size).
+  // For multi-wrap Conv2D transfers (n_vec >> in_size), keeping kernelDirectDiagRead separate
+  // parallelizes RNG/quantization across all t_size elements instead of serializing per weight.
+  const bool fuse_direct_read = (n_vec <= in_size) && cwo_->getFlexibleInSize() &&
+                                detail::canUseDirectDiagRead(par.transfer_io);
   DirectDiagReadParams<T> read_par;
   T *transfer_tmp = nullptr;
   const T *transfer_in = nullptr;
@@ -438,10 +449,17 @@ void ChoppedTransferRPUDeviceCuda<T>::readAndUpdate(
   // `transfer_in` is either pre-read columns/rows or direct weight outputs
   // transfer a column/row from `from_device_idx` to the digital buffer `B`
   // `transfer_out`: the number of step to increase weight in `to_device_idx` by `B`;
-  kernelChoppedTransfer<T><<<nblocks, nthreads, 0, this->context_->getStream()>>>(
-      transfer_out, B, transfer_in, cwo_->getWeightOutputInChopperData(),
-      cwo_->getWeightOutputOutChopperData(), out_size, in_size, n_vec, i_slice_start, lr_scale,
-      sub_momentum, up.desired_BL, par.forget_buffer, par.no_buffer, read_par, read_states);
+  if (fuse_direct_read) {
+    kernelChoppedTransfer<T, true><<<nblocks, nthreads, 0, this->context_->getStream()>>>(
+        transfer_out, B, transfer_in, cwo_->getWeightOutputInChopperData(),
+        cwo_->getWeightOutputOutChopperData(), out_size, in_size, n_vec, i_slice_start, lr_scale,
+        sub_momentum, up.desired_BL, par.forget_buffer, par.no_buffer, read_par, read_states);
+  } else {
+    kernelChoppedTransfer<T, false><<<nblocks, nthreads, 0, this->context_->getStream()>>>(
+        transfer_out, B, transfer_in, cwo_->getWeightOutputInChopperData(),
+        cwo_->getWeightOutputOutChopperData(), out_size, in_size, n_vec, i_slice_start, lr_scale,
+        sub_momentum, up.desired_BL, par.forget_buffer, par.no_buffer, read_par, read_states);
+  }
 
   DEBUG_OUT("Out chopper: ");
   DEBUG_CALL(

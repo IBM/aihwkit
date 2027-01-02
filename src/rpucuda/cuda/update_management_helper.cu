@@ -570,47 +570,6 @@ __global__ void kernelUMGetAbsMax(
   }
 }
 
-/* Fused transposed AbsMax for both x and d in a single launch (blockIdx.z == 0 -> x, 1 -> d).
-   Eliminates a second kernel launch for Conv2D (x_trans && d_trans) updates. */
-template <typename T, typename XInputIteratorT, typename DInputIteratorT>
-__global__ void kernelUMGetAbsMaxTrans(
-    T *x_amax_values,
-    T *d_amax_values,
-    XInputIteratorT x_in,
-    DInputIteratorT d_in,
-    const int x_size,
-    const int d_size,
-    const int m_batch) {
-
-  const int midx = blockDim.x * blockIdx.x + threadIdx.x;
-  if (midx >= m_batch) {
-    return;
-  }
-
-  T local_max = (T)0.0;
-  if (blockIdx.z == 0) {
-    const int total_size = x_size * m_batch;
-    for (int idx = midx; idx < total_size; idx += m_batch) {
-      T value = (T)x_in[idx];
-      value = (value >= (T)0.0) ? value : -value;
-      if (value > local_max) {
-        local_max = value;
-      }
-    }
-    x_amax_values[midx] = local_max;
-  } else {
-    const int total_size = d_size * m_batch;
-    for (int idx = midx; idx < total_size; idx += m_batch) {
-      T value = (T)d_in[idx];
-      value = (value >= (T)0.0) ? value : -value;
-      if (value > local_max) {
-        local_max = value;
-      }
-    }
-    d_amax_values[midx] = local_max;
-  }
-}
-
 /* Fused AbsMax + Scale/K/Sprob for one-hot (x_eye XOR d_eye) updates when Kc/sum_abs_max are not
    needed (e.g., UI32 transfer writes). Replaces kernelUMGetAbsMax + kernelUMGetScaleAndKValues. */
 template <typename T, typename XInputIteratorT, typename DInputIteratorT>
@@ -1116,14 +1075,6 @@ void UpdateManagementHelper<T>::computeKandScaleValues(
               x_maximizer_->initializeMaxValues(m_batch),
               d_maximizer_->initializeMaxValues(m_batch), x_in, d_in, x_size_, d_size_, m_batch,
               n_lanes, x_eye, d_eye);
-    } else if (x_trans && d_trans && !x_eye && !d_eye && m_batch >= 256) {
-      const int nthreads_trans = 256;
-      const int blocks_x = (m_batch + nthreads_trans - 1) / nthreads_trans;
-      const dim3 grid(blocks_x, 1, 2);
-      kernelUMGetAbsMaxTrans<T, XInputIteratorT, DInputIteratorT>
-          <<<grid, nthreads_trans, 0, context_->getStream()>>>(
-              x_maximizer_->initializeMaxValues(m_batch),
-              d_maximizer_->initializeMaxValues(m_batch), x_in, d_in, x_size_, d_size_, m_batch);
     } else {
       x_maximizer_->compute(x_in, m_batch, x_trans);
       d_maximizer_->compute(d_in, m_batch, d_trans);
