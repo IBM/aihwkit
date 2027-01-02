@@ -753,6 +753,7 @@ TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
         std::uniform_int_distribution<int> idist(-1, 1);
 
         // Include batches with n_wo == 0 (2, 2), single-wrap (10, 25), and multi-wrap (75 > 10*5)
+        int step_idx = 0;
         for (int m_batch : {2, 2, 10, 1, 25, 3, 75}) {
           std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
           for (auto &v : x) {
@@ -772,22 +773,30 @@ TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
               dev_x.getDataConst(), dev_d.getDataConst(), w_ref.getData(), &*dev_ref, up,
               (num_t)1.0, m_batch);
           context->synchronize();
+
+          std::vector<num_t> hv_fused, hv_ref, wv_fused, wv_ref;
+          w_fused.copyTo(wv_fused);
+          w_ref.copyTo(wv_ref);
+          hv_fused = static_cast<TransferRPUDeviceCuda<num_t> &>(*dev_fused).getHiddenWeights();
+          hv_ref = static_cast<TransferRPUDeviceCuda<num_t> &>(*dev_ref).getHiddenWeights();
+          ASSERT_EQ(hv_fused.size(), hv_ref.size());
+
+          for (size_t i = 0; i < hv_fused.size(); i++) {
+            ASSERT_NEAR(hv_fused[i], hv_ref[i], TOLERANCE)
+                << "hidden mismatch at step=" << step_idx << " m_batch=" << m_batch << " idx=" << i;
+          }
+          for (size_t i = 0; i < wv_fused.size(); i++) {
+            ASSERT_NEAR(wv_fused[i], wv_ref[i], TOLERANCE)
+                << "weight mismatch at step=" << step_idx << " m_batch=" << m_batch << " idx=" << i;
+          }
+          step_idx++;
         }
 
-        std::vector<num_t> hv_fused, hv_ref, wv_fused, wv_ref;
+        std::vector<num_t> wv_fused;
         w_fused.copyTo(wv_fused);
-        w_ref.copyTo(wv_ref);
-        hv_fused = static_cast<TransferRPUDeviceCuda<num_t> &>(*dev_fused).getHiddenWeights();
-        hv_ref = static_cast<TransferRPUDeviceCuda<num_t> &>(*dev_ref).getHiddenWeights();
-        ASSERT_EQ(hv_fused.size(), hv_ref.size());
-
         double abs_sum = 0.0;
         for (size_t i = 0; i < wv_fused.size(); i++) {
-          ASSERT_NEAR(wv_fused[i], wv_ref[i], TOLERANCE) << "weight mismatch at " << i;
           abs_sum += std::fabs((double)wv_fused[i]);
-        }
-        for (size_t i = 0; i < hv_fused.size(); i++) {
-          ASSERT_NEAR(hv_fused[i], hv_ref[i], TOLERANCE) << "hidden mismatch at " << i;
         }
         ASSERT_GT(abs_sum, 0.0);
       }
