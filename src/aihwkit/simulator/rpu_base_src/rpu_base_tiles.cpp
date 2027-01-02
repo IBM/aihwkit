@@ -824,6 +824,57 @@ void declare_rpu_tiles(py::module &m, std::string type_name_add) {
                    corresponding to the parameter name.
           )pbdoc")
       .def(
+          "has_procedural_params", &Class::hasProceduralParams,
+          R"pbdoc(
+           Returns whether the tile currently generates static device parameters procedurally.
+          )pbdoc")
+      .def(
+          "get_hidden_weights",
+          [](Class &self) {
+            std::vector<T_RPU> data = self.getHiddenWeightsData();
+            DEFAULT_TENSOR_OPTIONS;
+            size_t size = (size_t)self.getDSize() * (size_t)self.getXSize();
+            if (data.empty() || size == 0) {
+              return torch::empty({0, self.getDSize(), self.getXSize()}, default_options);
+            }
+            int count = (int)(data.size() / size);
+            torch::Tensor out =
+                torch::empty({count, self.getDSize(), self.getXSize()}, default_options);
+            std::copy_n(
+                reinterpret_cast<const T *>(data.data()), data.size(),
+                out.contiguous().data_ptr<T>());
+            return out;
+          },
+          R"pbdoc(
+           Get the mutable hidden weights (excluding static D2D device parameters).
+
+           Returns:
+               3D tensor of shape [n_hidden_weights, d_size, x_size].
+          )pbdoc")
+      .def(
+          "set_hidden_weights",
+          [](Class &self, const torch::Tensor &hidden_weights_) {
+            auto hidden_weights = hidden_weights_.detach().contiguous().cpu();
+            CHECK_TORCH_INPUT(hidden_weights);
+            if (hidden_weights.numel() == 0) {
+              return;
+            }
+            if (hidden_weights.dim() != 3 ||
+                (size_t)hidden_weights.size(1) != (size_t)self.getDSize() ||
+                (size_t)hidden_weights.size(2) != (size_t)self.getXSize()) {
+              throw std::runtime_error("Hidden weights shape mismatch!");
+            }
+            std::vector<T_RPU> data((size_t)hidden_weights.numel());
+            std::copy_n(
+                reinterpret_cast<const T_RPU *>(hidden_weights.data_ptr<T>()), data.size(),
+                data.begin());
+            std::lock_guard<std::mutex> lock(self.mutex_);
+            self.setHiddenWeightsData(data);
+          },
+          R"pbdoc(
+           Set the mutable hidden weights (excluding static D2D device parameters).
+          )pbdoc")
+      .def(
           "set_hidden_update_index", &Class::setHiddenUpdateIdx,
           R"pbdoc(
            Set the updated device index (in case multiple devices per cross-point).

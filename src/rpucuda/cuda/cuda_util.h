@@ -48,37 +48,46 @@
 #define COLOR_OFF "\033[0m"
 
 #define CUBLAS_CALL(X)                                                                             \
-  if (X != CUBLAS_STATUS_SUCCESS) {                                                                \
-    std::ostringstream ss;                                                                         \
-    ss << "CUBLAS_CALL Error ";                                                                    \
-    switch (X) {                                                                                   \
-    case CUBLAS_STATUS_NOT_INITIALIZED:                                                            \
-      ss << "CUBLAS_STATUS_NOT_INITIALIZED";                                                       \
-      break;                                                                                       \
-    case CUBLAS_STATUS_INVALID_VALUE:                                                              \
-      ss << "CUBLAS_STATUS_INVALID_VALUE";                                                         \
-      break;                                                                                       \
-    case CUBLAS_STATUS_ARCH_MISMATCH:                                                              \
-      ss << "CUBLAS_STATUS_ARCH_MISMATCH";                                                         \
-      break;                                                                                       \
-    case CUBLAS_STATUS_MAPPING_ERROR:                                                              \
-      ss << "CUBLAS_STATUS_MAPPING_ERROR";                                                         \
-      break;                                                                                       \
-    case CUBLAS_STATUS_EXECUTION_FAILED:                                                           \
-      ss << "CUBLAS_STATUS_EXECUTION_FAILED";                                                      \
-      break;                                                                                       \
-    case CUBLAS_STATUS_INTERNAL_ERROR:                                                             \
-      ss << "CUBLAS_STATUS_INTERNAL_ERROR";                                                        \
-      break;                                                                                       \
-    case CUBLAS_STATUS_NOT_SUPPORTED:                                                              \
-      ss << "CUBLAS_STATUS_NOT_SUPPORTED";                                                         \
-      break;                                                                                       \
-    case CUBLAS_STATUS_LICENSE_ERROR:                                                              \
-      ss << "CUBLAS_STATUS_LICENSE_ERROR";                                                         \
-      break;                                                                                       \
+  {                                                                                                \
+    cublasStatus_t cublas_status_ = (X);                                                           \
+    if (cublas_status_ != CUBLAS_STATUS_SUCCESS) {                                                 \
+      std::ostringstream ss;                                                                       \
+      ss << "CUBLAS_CALL Error ";                                                                  \
+      switch (cublas_status_) {                                                                    \
+      case CUBLAS_STATUS_NOT_INITIALIZED:                                                          \
+        ss << "CUBLAS_STATUS_NOT_INITIALIZED";                                                     \
+        break;                                                                                     \
+      case CUBLAS_STATUS_ALLOC_FAILED:                                                             \
+        ss << "CUBLAS_STATUS_ALLOC_FAILED";                                                        \
+        break;                                                                                     \
+      case CUBLAS_STATUS_INVALID_VALUE:                                                            \
+        ss << "CUBLAS_STATUS_INVALID_VALUE";                                                       \
+        break;                                                                                     \
+      case CUBLAS_STATUS_ARCH_MISMATCH:                                                            \
+        ss << "CUBLAS_STATUS_ARCH_MISMATCH";                                                       \
+        break;                                                                                     \
+      case CUBLAS_STATUS_MAPPING_ERROR:                                                            \
+        ss << "CUBLAS_STATUS_MAPPING_ERROR";                                                       \
+        break;                                                                                     \
+      case CUBLAS_STATUS_EXECUTION_FAILED:                                                         \
+        ss << "CUBLAS_STATUS_EXECUTION_FAILED";                                                    \
+        break;                                                                                     \
+      case CUBLAS_STATUS_INTERNAL_ERROR:                                                           \
+        ss << "CUBLAS_STATUS_INTERNAL_ERROR";                                                      \
+        break;                                                                                     \
+      case CUBLAS_STATUS_NOT_SUPPORTED:                                                            \
+        ss << "CUBLAS_STATUS_NOT_SUPPORTED";                                                       \
+        break;                                                                                     \
+      case CUBLAS_STATUS_LICENSE_ERROR:                                                            \
+        ss << "CUBLAS_STATUS_LICENSE_ERROR";                                                       \
+        break;                                                                                     \
+      default:                                                                                     \
+        ss << "UNKNOWN (" << (int)cublas_status_ << ")";                                           \
+        break;                                                                                     \
+      }                                                                                            \
+      ss << " at " << __FILENAME__ << ":" << __LINE__ << std::endl;                                \
+      throw std::runtime_error(ss.str());                                                          \
     }                                                                                              \
-    ss << " at " << __FILENAME__ << ":" << __LINE__ << std::endl;                                  \
-    throw std::runtime_error(ss.str());                                                            \
   }
 
 #define CUDA_CALL(x)                                                                               \
@@ -188,8 +197,19 @@
 
 #define RPU_THREADS_PER_BLOCK 512
 #define RPU_THREADS_PER_BLOCK_UPDATE 256
+#define RPU_UPDATE_D_BLOCK_SIZE 32 // d-values per block of threads in the shared update kernels
 #define RPU_MAX_RAND_STATE_SIZE 10000
-#define RPU_UPDATE_BLOCKS_PER_SM 8.1
+// Number of blocks started per SM for the update of a large matrix. Should be a multiple of the
+// blocks that can run at the same time, as otherwise a few blocks run alone in the end.
+#define RPU_UPDATE_BLOCKS_PER_SM 8
+// Number of blocks of the shared functor kernels that should run at the same time on one SM. The
+// compiler limits the registers accordingly (64 per thread, for 4 blocks of 256 threads and 64k
+// registers per SM), and the shared memory is divided by this number.
+#define RPU_UPDATE_RESIDENT_BLOCKS 4
+// Upper limit of the shared memory that the blocks on one SM use together for the pulses. The
+// shared memory is taken from the L1 cache (128 KB in total since the A100), which the weights and
+// device parameters need as well, in particular if a weight gets only a few pulses.
+#define RPU_UPDATE_SHARED_MEM_PER_SM (40 * 1024)
 
 #define RPU_GET_BLOCKS(SIZE) (SIZE + RPU_THREADS_PER_BLOCK - 1) / RPU_THREADS_PER_BLOCK
 
@@ -247,6 +267,21 @@ public:
   ~CublasEnvironment();
 
   inline cublasHandle_t getHandle() { return handle_; };
+  inline void setStream(cudaStream_t s) {
+    if (!cached_stream_valid_ || cached_stream_ != s) {
+      CUBLAS_CALL(cublasSetStream(handle_, s));
+      cached_stream_ = s;
+      cached_stream_valid_ = true;
+    }
+  }
+  inline cublasPointerMode_t setPointerMode(cublasPointerMode_t mode) {
+    cublasPointerMode_t prev = cached_pointer_mode_;
+    if (cached_pointer_mode_ != mode) {
+      CUBLAS_CALL(cublasSetPointerMode(handle_, mode));
+      cached_pointer_mode_ = mode;
+    }
+    return prev;
+  }
   int runTest();
 
   void init();
@@ -254,6 +289,9 @@ public:
 
 private:
   cublasHandle_t handle_;
+  cudaStream_t cached_stream_ = nullptr;
+  bool cached_stream_valid_ = false;
+  cublasPointerMode_t cached_pointer_mode_ = CUBLAS_POINTER_MODE_HOST;
 
 #ifdef RPU_WITH_CUBLAS_DEVICE
 public:
@@ -359,6 +397,10 @@ public:
   void releaseExternalStream();           // to be called to release the set external stream
 
   inline cublasHandle_t getBlasHandle() const { return env_->getHandle(); }
+  inline void setBlasStream(cudaStream_t s) const { env_->setStream(s); }
+  inline cublasPointerMode_t setBlasPointerMode(cublasPointerMode_t mode) const {
+    return env_->setPointerMode(mode);
+  }
 #ifdef RPU_WITH_CUBLAS_DEVICE
   inline cublasHandle_t *getBlasDeviceHandle() const { return env_->getDeviceHandle(); }
 #endif
@@ -382,6 +424,10 @@ public:
 
   inline int getSMCount() const { return prop_->multiProcessorCount; };
   inline int getSharedMemPerBlock() const { return prop_->sharedMemPerBlock; };
+  // Shared memory per block, if n_blocks should run at the same time on one SM
+  inline int getSharedMemPerBlock(int n_blocks) const {
+    return MIN((int)prop_->sharedMemPerBlock, (int)prop_->sharedMemPerMultiprocessor / n_blocks);
+  };
   inline int getSharedMemPerSM() const {
     return this->getSharedMemPerBlock() * this->maxThreadsPerSM() / this->maxThreadsPerBlock();
   };
@@ -491,6 +537,48 @@ private:
   int mem_size_ = 0;
   int height_ = 0;
 
+  CudaContextPtr context_ = nullptr;
+};
+
+/****************************************************/
+/* A few values that are copied to the host without waiting for the device. The values are available
+   after wait(), which only waits for the work on the stream up to the last copy. */
+template <typename T> class CudaHostValues {
+
+public:
+  explicit CudaHostValues(CudaContextPtr c, int n) : size_(n), context_(c) {
+    context_->enforceDeviceId();
+    CUDA_CALL(cudaMallocHost((void **)&values_, n * sizeof(T)));
+    CUDA_CALL(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming));
+  };
+  ~CudaHostValues() {
+    cudaEventSynchronize(event_);
+    cudaEventDestroy(event_);
+    cudaFreeHost(values_);
+  };
+  CudaHostValues(const CudaHostValues<T> &) = delete;
+  CudaHostValues<T> &operator=(const CudaHostValues<T> &) = delete;
+
+  /* Note: values of an earlier copy have to be read before (see wait) */
+  void copyFromDevice(const T *device_array, int n, int offset = 0) {
+    if (offset + n > size_) {
+      RPU_FATAL("Too many values.");
+    }
+    auto s = context_->getStream();
+    CUDA_CALL(
+        cudaMemcpyAsync(values_ + offset, device_array, n * sizeof(T), cudaMemcpyDeviceToHost, s));
+    CUDA_CALL(cudaEventRecord(event_, s));
+  };
+
+  const T *wait() const {
+    CUDA_CALL(cudaEventSynchronize(event_));
+    return values_;
+  };
+
+private:
+  T *values_ = nullptr;
+  int size_ = 0;
+  cudaEvent_t event_ = nullptr;
   CudaContextPtr context_ = nullptr;
 };
 

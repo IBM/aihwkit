@@ -132,11 +132,11 @@ template <typename T>
 VectorRPUDevice<T>::VectorRPUDevice(const VectorRPUDevice<T> &other)
     : PulsedRPUDeviceBase<T>(other) {
 
-  reduce_weightening_ = other.reduce_weightening_;
   current_device_idx_ = other.current_device_idx_;
   current_update_idx_ = other.current_update_idx_;
 
   allocateContainers(other.n_devices_);
+  reduce_weightening_ = other.reduce_weightening_;
 
   if (other.weights_vec_ != nullptr) {
     RPU::math::copy<T>(
@@ -211,6 +211,21 @@ template <typename T> int VectorRPUDevice<T>::getHiddenWeightsCount() const {
     m += rpu_device_vec_[k]->getHiddenWeightsCount();
   }
   return m;
+}
+
+template <typename T> std::vector<T> VectorRPUDevice<T>::getHiddenWeightsData() const {
+  std::vector<T> data;
+  if (!n_devices_) {
+    return data;
+  }
+  const size_t size = (size_t)this->size_;
+  data.reserve((size_t)getHiddenWeightsCount() * size);
+  for (int k = 0; k < n_devices_; ++k) {
+    data.insert(data.end(), weights_vec_[k][0], weights_vec_[k][0] + size);
+    std::vector<T> sub = rpu_device_vec_[k]->getHiddenWeightsData();
+    data.insert(data.end(), sub.begin(), sub.end());
+  }
+  return data;
 }
 
 template <typename T> void VectorRPUDevice<T>::setHiddenWeights(const std::vector<T> &data) {
@@ -351,7 +366,11 @@ void VectorRPUDevice<T>::loadExtra(
   for (size_t k = 0; k < rpu_device_vec_.size(); k++) {
     rpu_device_vec_[k]->loadExtra(state, std::to_string(k), strict);
   }
-  RPU::load(state, "reduce_weightening", reduce_weightening_, strict);
+  std::vector<T> loaded_rw;
+  RPU::load(state, "reduce_weightening", loaded_rw, strict);
+  if (!loaded_rw.empty()) {
+    reduce_weightening_ = std::move(loaded_rw);
+  }
   RPU::load(state, "current_device_idx", current_device_idx_, strict);
   RPU::load(state, "current_update_idx", current_update_idx_, strict);
 }

@@ -16,6 +16,8 @@ option(RPU_USE_DOUBLE "EXPERIMENTAL: Build DOUBLE support" OFF)
 option(RPU_PARAM_FP16 "EXPERIMENTAL: Use FP16 for (4 + 2) CUDA params" OFF)
 option(RPU_BFLOAT_AS_FP16 "EXPERIMENTAL: Use bfloat instead of half for FP16 (only supported for A100+, CUDA 12)" OFF)
 
+option(RPU_USE_EXACT_PULSE_NOISE "Use the exact (but slower) normal random numbers for the noise of the pulsed CUDA update" OFF)
+
 option(RPU_DEBUG "Enable debug printing" OFF)
 option(RPU_USE_FASTMOD "Use fast mod" OFF)
 option(RPU_USE_FASTRAND "Use fastrand" OFF)
@@ -26,7 +28,7 @@ option(RPU_USE_TORCH_BUFFERS "Use torch buffers for RPUCuda" ON)
 # builds with C++17, torch >= 2.14 requires C++20.
 set(RPU_CXX_STANDARD "" CACHE STRING "C++ standard (17, 20). Empty: detect from torch headers")
 
-set(RPU_BLAS "OpenBLAS" CACHE STRING "BLAS backend of choice (OpenBLAS, MKL)")
+set(RPU_BLAS "OpenBLAS" CACHE STRING "BLAS backend of choice (OpenBLAS, MKL, Accelerate)")
 set(RPU_CUDA_ARCHITECTURES "75;80;89;120" CACHE STRING "Target CUDA architectures")
 
 # Append the virtualenv library path to cmake.
@@ -124,6 +126,11 @@ if(USE_CUDA)
     message(STATUS "Use FP16 parameters for CUDA (for all RPU number types).")
   endif(RPU_PARAM_FP16)
 
+  if (RPU_USE_EXACT_PULSE_NOISE)
+    add_compile_definitions(RPU_USE_EXACT_PULSE_NOISE)
+    message(STATUS "Use exact normal random numbers for the pulsed CUDA update.")
+  endif(RPU_USE_EXACT_PULSE_NOISE)
+
   target_link_libraries(RPU_GPU RPU_CPU cublas curand ${RPU_DEPENDENCY_LIBS})
   if(WIN32)
     target_link_libraries(RPU_GPU c10_cuda.lib torch_cuda.lib)
@@ -133,15 +140,9 @@ if(USE_CUDA)
   set_property(TARGET RPU_GPU PROPERTY CUDA_ARCHITECTURES ${RPU_CUDA_ARCHITECTURES})
 
   if (RPU_USE_TORCH_BUFFERS)
-    if (BUILD_TEST)
-      # we could just link torch to the tests in principle
-      message(STATUS "Cannot use torch buffers when BUILD_TEST=ON. Set RPU_USE_TORCH_BUFFERS=OFF")
-      set(RPU_USE_TORCH_BUFFERS OFF)
-    else (BUILD_TEST)
-      add_compile_definitions(RPU_TORCH_CUDA_BUFFERS)
-      set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
-      set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcudafe --diag_suppress=186")
-    endif(BUILD_TEST)
+    add_compile_definitions(RPU_TORCH_CUDA_BUFFERS)
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcudafe --diag_suppress=186")
   endif(RPU_USE_TORCH_BUFFERS)
 
   if(${CUDAToolkit_VERSION_MAJOR} LESS 11)
@@ -216,7 +217,7 @@ if (BUILD_EXTENSION)
     target_link_libraries(${extension_module_name} PRIVATE AIHWKIT_EXTENSION_OPS)
   endif()
 
-  install(TARGETS ${extension_module_name} DESTINATION "src/aihwkit/extension")
+  install(TARGETS ${extension_module_name} DESTINATION "aihwkit/extension")
 
   add_custom_command(TARGET ${extension_module_name} POST_BUILD
     COMMAND stubgen --module "src/aihwkit/extension" --output .
@@ -226,16 +227,25 @@ endif(BUILD_EXTENSION)
 
 
 
-# Add tests.
+# Add tests. They are only compiled with the target cpp_tests, and use the same
+# library as the python module.
 if(BUILD_TEST)
 
   enable_testing()
+  add_custom_target(cpp_tests) # builds all tests, but not the python module
+
+  # The CUDA libraries that were installed with torch might have another version
+  # than the CUDA toolkit. Load all from torch (as in python), as mixing them
+  # fails. Without such libraries in torch's environment, nothing is changed.
+  file(GLOB CMAKE_BUILD_RPATH "${TORCH_LIB_DIR}/../../nvidia/*/lib")
 
   foreach(test_src ${RPU_CPU_TEST_SRCS} ${RPU_GPU_TEST_SRCS})
     get_filename_component(test_name ${test_src} NAME_WE)
-    add_executable(${test_name} ${test_src})
+    add_executable(${test_name} EXCLUDE_FROM_ALL ${test_src})
+    target_include_directories(${test_name} SYSTEM PRIVATE ${GTest_INCLUDE_DIRS})
+    target_link_directories(${test_name} PRIVATE ${GTest_LIBRARY_DIR})
     target_link_libraries(${test_name} gtest gmock)
-    target_link_libraries(${test_name} torch_python c10 torch_cpu)
+    target_link_libraries(${test_name} c10 torch_cpu)
     set_target_properties(${test_name} PROPERTIES CXX_STANDARD ${RPU_CXX_STANDARD}
       POSITION_INDEPENDENT_CODE ON)
 
@@ -247,7 +257,18 @@ if(BUILD_TEST)
     target_link_libraries(${test_name} RPU_CPU ${RPU_DEPENDENCY_LIBS})
 
     if(${test_src} IN_LIST RPU_GPU_TEST_SRCS)
-      target_link_libraries(${test_name} torch_cuda c10_cuda cudart)
+      # Torch can only allocate GPU memory (for the buffers) if torch_cuda is
+      # loaded. Thus, link it even though none of its symbols is used directly,
+      # together with the libraries it needs, as some linkers drop them otherwise.
+      # Without the new dtags, LD_LIBRARY_PATH cannot override the paths above.
+      if(WIN32)
+        target_link_libraries(${test_name} torch_cuda c10_cuda)
+      else()
+        target_link_libraries(${test_name}
+          -Wl,--disable-new-dtags
+          -Wl,--no-as-needed,-ltorch_cuda,-ltorch_cpu,-lc10_cuda,-lc10,--as-needed)
+      endif()
+      target_link_libraries(${test_name} cudart)
       target_link_libraries(${test_name} RPU_GPU RPU_CPU cublas curand ${RPU_DEPENDENCY_LIBS})
       set_target_properties(${test_name} PROPERTIES ${CUDA_TARGET_PROPERTIES})
       set_property(TARGET ${test_name} PROPERTY CUDA_ARCHITECTURES ${RPU_CUDA_ARCHITECTURES})
@@ -260,6 +281,28 @@ if(BUILD_TEST)
 
     add_test(NAME ${test_name} COMMAND $<TARGET_FILE:${test_name}>)
     set_target_properties(${test_name} PROPERTIES FOLDER tests)
-    add_dependencies(RPU_CPU GTest)
+    add_dependencies(${test_name} GTest)
+    add_dependencies(cpp_tests ${test_name})
   endforeach()
+
+  # The random numbers for the noise of the pulses are tested with and without
+  # RPU_USE_EXACT_PULSE_NOISE, independent of how the library is compiled.
+  if(USE_CUDA)
+    set(pulse_noise_kernel src/rpucuda/cuda/pulse_noise_test_kernel.cu)
+    target_sources(pulse_noise_test PRIVATE ${pulse_noise_kernel})
+
+    add_executable(pulse_noise_exact_test EXCLUDE_FROM_ALL
+      src/rpucuda/cuda/pulse_noise_test.cpp ${pulse_noise_kernel})
+    target_compile_definitions(pulse_noise_exact_test PRIVATE RPU_USE_EXACT_PULSE_NOISE)
+    target_include_directories(pulse_noise_exact_test SYSTEM PRIVATE ${GTest_INCLUDE_DIRS})
+    target_link_directories(pulse_noise_exact_test PRIVATE ${GTest_LIBRARY_DIR})
+    target_link_libraries(pulse_noise_exact_test
+      $<TARGET_PROPERTY:pulse_noise_test,LINK_LIBRARIES>)
+    set_target_properties(pulse_noise_exact_test PROPERTIES ${CUDA_TARGET_PROPERTIES}
+      CXX_STANDARD ${RPU_CXX_STANDARD} POSITION_INDEPENDENT_CODE ON FOLDER tests
+      CUDA_ARCHITECTURES "${RPU_CUDA_ARCHITECTURES}")
+    add_test(NAME pulse_noise_exact_test COMMAND $<TARGET_FILE:pulse_noise_exact_test>)
+    add_dependencies(pulse_noise_exact_test GTest)
+    add_dependencies(cpp_tests pulse_noise_exact_test)
+  endif()
 endif()

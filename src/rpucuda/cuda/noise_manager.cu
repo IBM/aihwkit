@@ -53,91 +53,52 @@ __global__ void kernelAbsMaxNPSum(
 }
 
 template <typename InputIteratorT, typename T>
-__global__ void kernelNPSumBatchTrans(
+__global__ void kernelNPSumBatchTrans2D(
     InputIteratorT input,
-    const int total_size_in,
-    const int m_batch_in,
+    const int size,
+    const int m_batch,
+    const int buffer_m_batch,
     T *psum_values,
     T *nsum_values,
     T *psum_values0,
     T *nsum_values0) {
 
-  // -- only use this version if m_batch < blockDim.x !!!
-  // -- probably: strided version would be faster...
+  const int midx = blockDim.x * blockIdx.x + threadIdx.x;
 
-  int tid = blockDim.x * blockIdx.x + threadIdx.x;
-  // assumes that shared is of size 2*nthreads*sizeof(T) !!!!!!!!!!
-  extern __shared__ __align__(sizeof(double)) unsigned char rpu_smem_nm[];
-  T *block_sum_values = reinterpret_cast<T *>(rpu_smem_nm);
-
-  T *block_psum_values = &block_sum_values[0];
-  T *block_nsum_values = &block_sum_values[blockDim.x];
-
-  const int size = total_size_in;
-  const int m_batch = m_batch_in;
-
-  block_psum_values[threadIdx.x] = (T)0.0;
-  block_nsum_values[threadIdx.x] = (T)0.0;
-
-  __syncthreads();
-
-  if (tid < m_batch) {
-    psum_values0[tid] = (T)0.0;
-    nsum_values0[tid] = (T)0.0;
-  }
-
-  if (tid < size) {
-
-    T value = input[tid];
-    int midx = tid % m_batch;
-
-    if (value >= (T)0.0) {
-      atomicAdd(&(block_psum_values[midx]), value);
-    } else {
-      atomicAdd(&(block_nsum_values[midx]), value);
+  if (gridDim.y > 1 && blockIdx.y == 0) {
+    const int stride_x = blockDim.x * gridDim.x;
+    for (int i = midx; i < buffer_m_batch; i += stride_x) {
+      psum_values0[i] = (T)0.0;
+      nsum_values0[i] = (T)0.0;
     }
   }
-  __syncthreads();
 
-  int bidx = threadIdx.x;
-  if (bidx < m_batch) {
-    atomicAdd(&(psum_values[bidx]), block_psum_values[bidx]);
-    atomicAdd(&(nsum_values[bidx]), block_nsum_values[bidx]);
-  }
-}
+  if (midx < m_batch) {
+    T local_psum = (T)0.0;
+    T local_nsum = (T)0.0;
+    const int step = gridDim.y * m_batch;
+    int idx = midx + blockIdx.y * m_batch;
+    const int total_size = size * m_batch;
 
-template <typename InputIteratorT, typename T>
-__global__ void kernelNPSumBatchTrans_LargeBatch(
-    InputIteratorT input,
-    const int total_size_in,
-    const int m_batch_in,
-    T *psum_values,
-    T *nsum_values,
-    T *psum_values0,
-    T *nsum_values0) {
+    for (; idx < total_size; idx += step) {
+      T value = input[idx];
+      if (value >= (T)0.0) {
+        local_psum += value;
+      } else {
+        local_nsum += value;
+      }
+    }
 
-  // -- use this version if m_batch >= blockDim.x
-  // -- just uses atomic on global memory
-
-  int tid = blockDim.x * blockIdx.x + threadIdx.x;
-
-  const int size = total_size_in;
-  const int m_batch = m_batch_in;
-
-  if (tid < m_batch) {
-    psum_values0[tid] = (T)0.0;
-    nsum_values0[tid] = (T)0.0;
-  }
-
-  if (tid < size) {
-
-    T value = input[tid];
-    int midx = tid % m_batch;
-
-    if (value >= (T)0.0) {
-      atomicAdd(&psum_values[midx], value);
+    if (gridDim.y == 1) {
+      psum_values[midx] = local_psum;
+      nsum_values[midx] = local_nsum;
     } else {
-      atomicAdd(&nsum_values[midx], value);
+      if (local_psum != (T)0.0) {
+        atomicAdd(&psum_values[midx], local_psum);
+      }
+      if (local_nsum != (T)0.0) {
+        atomicAdd(&nsum_values[midx], local_nsum);
+      }
     }
   }
 }
@@ -310,27 +271,22 @@ void NoiseManager<T>::computeNPSum(InputIteratorT dev_input, int m_batch, bool t
 
     if (trans) {
 
-      std::swap(dev_psum_values_, dev_psum_values0_);
-      std::swap(dev_nsum_values_, dev_nsum_values0_);
-
-      int nthreads = context_->getNThreads();
-      int n = size_ * m_batch;
-      int nblocks = context_->getNBlocks(n, nthreads);
-      if (m_batch <= nthreads) {
-        int shared_mem = 2 * nthreads * sizeof(T);
-
-        LAUNCH_NPSUM_KERNEL(
-            kernelNPSumBatchTrans, shared_mem,
-            (dev_input, n, m_batch, dev_psum_values_->getData(), dev_nsum_values_->getData(),
-             dev_psum_values0_->getData(), dev_nsum_values0_->getData()));
-
-      } else {
-        // simple atomic global memory version
-        LAUNCH_NPSUM_KERNEL(
-            kernelNPSumBatchTrans_LargeBatch, 0,
-            (dev_input, n, m_batch, dev_psum_values_->getData(), dev_nsum_values_->getData(),
-             dev_psum_values0_->getData(), dev_nsum_values0_->getData()));
+      const int nthreads = MIN(256, ((m_batch + 31) / 32) * 32);
+      const int grid_x = (m_batch + nthreads - 1) / nthreads;
+      const int min_items_per_thread = 16;
+      const int max_grid_y = MAX(1, (size_ + min_items_per_thread - 1) / min_items_per_thread);
+      const int target_blocks = context_->getSMCount() * 4;
+      const int grid_y = MIN(max_grid_y, MAX(1, target_blocks / grid_x));
+      if (grid_y > 1) {
+        std::swap(dev_psum_values_, dev_psum_values0_);
+        std::swap(dev_nsum_values_, dev_nsum_values0_);
       }
+      dim3 nblocks(grid_x, grid_y);
+      LAUNCH_NPSUM_KERNEL(
+          kernelNPSumBatchTrans2D, 0,
+          (dev_input, size_, m_batch, buffer_m_batch_, dev_psum_values_->getData(),
+           dev_nsum_values_->getData(), dev_psum_values0_->getData(),
+           dev_nsum_values0_->getData()));
 
     } else {
 
@@ -344,6 +300,11 @@ void NoiseManager<T>::computeNPSum(InputIteratorT dev_input, int m_batch, bool t
           m_batch, dev_offsets_->getData(), dev_offsets_->getData() + 1, nsum_op_, (T)0.0, s);
     }
   }
+}
+
+template <typename T> T *NoiseManager<T>::initializeAbsMax(int m_batch) {
+  nm_type_ = NoiseManagementType::AbsMax;
+  return amaximizer_->initializeMaxValues(m_batch);
 }
 
 template <typename T> void NoiseManager<T>::setAverageAbsMax(T value) {

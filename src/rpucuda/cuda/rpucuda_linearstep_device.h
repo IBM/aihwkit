@@ -20,13 +20,16 @@ public:
       LinearStepRPUDeviceCuda,
       LinearStepRPUDevice,
       /*ctor body*/
-      dev_slope_ = RPU::make_unique<CudaArray<param_t>>(this->context_, 2 * this->size_);
+      dev_slope_ = nullptr;
       dev_write_noise_std_ = RPU::make_unique<CudaArray<T>>(this->context_, 1);
       ,
       /*dtor body*/
       ,
       /*copy body*/
-      dev_slope_->assign(*other.dev_slope_);
+      if (other.dev_slope_ != nullptr) {
+        dev_slope_ = RPU::make_unique<CudaArray<param_t>>(this->context_, 2 * this->size_);
+        dev_slope_->assign(*other.dev_slope_);
+      }
       dev_write_noise_std_->assign(*other.dev_write_noise_std_);
       ,
       /*move assigment body*/
@@ -38,23 +41,30 @@ public:
       swap(a.dev_write_noise_std_, b.dev_write_noise_std_);
       ,
       /*host copy from cpu (rpu_device). Parent device params are copyied automatically*/
-      int d_size = this->d_size_;
-      int x_size = this->x_size_;
-      T **w_slope_up = rpu_device.getSlopeUp();
-      T **w_slope_down = rpu_device.getSlopeDown();
-      param_t *tmp_slope = new param_t[2 * this->size_];
-
-      for (int i = 0; i < d_size; ++i) {
-        for (int j = 0; j < x_size; ++j) {
-          int kk = j * (d_size * 2) + 2 * i;
-          tmp_slope[kk] = w_slope_down[i][j];
-          tmp_slope[kk + 1] = w_slope_up[i][j];
-        }
-      } dev_slope_->assign(tmp_slope);
       dev_write_noise_std_->setConst(getPar().getScaledWriteNoise());
+      if (rpu_device.isProceduralParams()) {
+        dev_slope_ = nullptr;
+      } else {
+        int d_size = this->d_size_;
+        int x_size = this->x_size_;
+        T **w_slope_up = rpu_device.getSlopeUp();
+        T **w_slope_down = rpu_device.getSlopeDown();
+        param_t *tmp_slope = new param_t[2 * this->size_];
 
-      this->context_->synchronize();
-      delete[] tmp_slope;);
+        for (int i = 0; i < d_size; ++i) {
+          for (int j = 0; j < x_size; ++j) {
+            int kk = j * (d_size * 2) + 2 * i;
+            tmp_slope[kk] = w_slope_down[i][j];
+            tmp_slope[kk + 1] = w_slope_up[i][j];
+          }
+        }
+        if (dev_slope_ == nullptr) {
+          dev_slope_ = RPU::make_unique<CudaArray<param_t>>(this->context_, 2 * this->size_);
+        }
+        dev_slope_->assign(tmp_slope);
+        this->context_->synchronize();
+        delete[] tmp_slope;
+      });
 
   pwukpvec_t<T> getUpdateKernels(
       int m_batch,
@@ -63,7 +73,7 @@ public:
       bool out_trans,
       const PulsedUpdateMetaParameter<T> &up) override;
   T *getGlobalParamsData() override { return dev_write_noise_std_->getData(); };
-  param_t *get2ParamsData() override { return dev_slope_->getData(); };
+  param_t *get2ParamsData() override { return dev_slope_ ? dev_slope_->getData() : nullptr; };
   T *get1ParamsData() override {
     return getPar().usesPersistentWeight() ? this->dev_persistent_weights_->getData() : nullptr;
   };

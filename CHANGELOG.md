@@ -12,6 +12,60 @@ The format is based on [Keep a Changelog], and this project adheres to
 * `Fixed` for any bug fixes.
 * `Security` in case of vulnerabilities.
 
+## [Unreleased]
+
+### Added
+
+* Compile the C++/CUDA library with `pip install -e . --no-build-isolation`, optionally with CUDA (`USE_CUDA=ON`) for the detected GPU architectures, and with `cmake` options passed through the `CMAKE_ARGS` environment variable
+* Support Apple's Accelerate framework as BLAS backend on macOS with `-DRPU_BLAS=Accelerate`
+* Compile and run all C++ tests with `make cpp_tests`. They use the library compiled by `pip install -e . --no-build-isolation`, which is not compiled again (see the installation guide)
+* Targeted C++ CUDA unit tests for `Maximizer`, `IOManager`, `IOIterator`, `UpdateManagementHelper`, `BitLineMaker`, `PulsedWeightUpdater`, `TransferRPUDeviceCuda`, `BufferedTransferRPUDeviceCuda`, `ChoppedTransferRPUDeviceCuda`, `DynamicTransferRPUDeviceCuda`, `ProceduralParams`, and pulsed device noise/write-noise distributions
+* Opt-in procedural on-the-fly static device parameter generation via `rpu_config.runtime.procedural_params` (`ProceduralParamsMode.OFF`, `ON`, `AUTO`): deterministically computes static D2D parameters in registers using `Philox4x32-7` + Box-Muller (avoiding host RAM and GPU VRAM allocation of per-weight parameter arrays for `ConstantStep`, `SoftBoundsReference`, `LinearStep` / `SoftBounds`, `ExpStep`, `PiecewiseStep`, and all compound cells), with automatic materialization on `set_hidden_parameters` in `AUTO` mode, compact seed-based checkpoints (loading explicit `hidden_parameters` automatically switches to `OFF`), and compile-time golden-vector `static_assert` guards
+
+### Changed
+
+* Reduce the compile time of CUDA builds: include the torch headers only where needed, compile the kernels of `bit_line_maker.cu` in parallel, and disable link-time optimization of the Python bindings
+* CUDA tiles do not wait for the GPU anymore at the end of each forward, backward, and update, as usual in `torch`. The results do not change. Use `analog_tile.non_blocking = False` to get the old behavior back for a tile
+* Speed up CUDA pulsed weight updates while preserving strict per-device pulse order: use a compact per-thread PCG32 PRNG with lockstep Box-Muller normal pairs (opt out with `-DRPU_USE_EXACT_PULSE_NOISE`), compile-time `CanApplyOne` functor specialization for persistent vs. non-persistent write-noise devices, hoisted reference/degenerate-bound handling, compile-time `has_noise` dispatch, coalesced shared-memory batch loading for transposed batches, hoisted chopper periods, and full non-matching weight-output bit skipping when `out_chop_prob == 0`
+* Speed up CUDA `DynamicTransfer` (AGAD) and `ChoppedTransfer` (c-TTv2) updates: add a fused direct diagonal readout kernel (`kernelDirectDiagRead`) when flexible-size transfer readout has no IR drop, feed transfer writes directly via `EyeInputIterator` without materializing an identity matrix, use compact 1-D chopper switching probability buffers when `out_chop_prob == 0`, hoist buffer-accumulation parameters in `kernelDynamicTransfer`, and cache `CublasEnvironment` stream and pointer mode
+* Speed up CUDA update preparation kernels: add vectorized `float4`/warp-shuffle reductions in `Maximizer` and `NoiseManager`, fuse `UpdateManagementHelper` scale and `Kc` computation into a single-block kernel, and optimize `BitLineMaker` pulse-train generation
+* Speed up the work around the CUDA kernels of analog tiles: find the maxima, scale, and convert the input in one kernel for forward and backward, find the maxima of `x` and `d` in one kernel for the update, take the GPU memory directly from the allocator of `torch`, and avoid copies and masks in the Python part of the forward, backward, and optimizer step
+* Speed up CUDA updates with one-hot vectors, as used for the transfer writes of `MixedPrecisionCompound`, `OneSidedUnitCell` (refresh), and the transfer compounds, with a kernel that only visits the written devices
+* Speed up `TransferCompound` and `BufferedTransferCompound` on CUDA: all pulses of a batch are applied in one pass, and the transferred columns are read in between at the right time, as already done for `ChoppedTransferCompound` and `DynamicTransferCompound`
+* Limit the registers of the CUDA kernels for batched pulsed updates, so that more threads run at the same time, and use more shared memory to load more vectors at once
+* Copy each part of the input only once for all tiles that use it if a layer is divided into several tiles
+* Repeat only the vectors that exceed the output bound in the bound management of the forward pass on CUDA, as on the CPU. Before, the whole batch was repeated
+* The pulse noise on CUDA (`dw_min_std`, `write_noise_std`) never exceeds 4.85 standard deviations, and results with a fixed seed differ from earlier versions. Compile with `-DRPU_USE_EXACT_PULSE_NOISE=ON` to get exact, but slower, normal random numbers
+* Lazily allocate optional `PulsedRPUDevice` arrays (`w_decay_scale_`, `w_diffusion_rate_`, `w_reset_bias_`, `w_persistent_`) on CPU and CUDA only when enabled, skip allocating the `in_size × in_size` identity `transfer_vecs_` matrix on CPU and CUDA when default one-hot transfer vectors are used (using `EyeInputIterator` on CUDA and an `O(in_size)` slice buffer on CPU, while preserving custom `setTransferVecs`), and speed up `RealWorldRNG` tile initialization for large DNNs
+* Further reduce CUDA launch overhead and fuse transfer kernels: fuse direct diagonal readout into `kernelChoppedTransfer` and `kernelDynamicTransfer` (for single-wrap transfers) and with `UpdateManagementHelper` (`kernelDirectDiagReadWithUM`) for `TransferCompound` / `BufferedTransferCompound`, specialize BO64 `WeightOutput` kernels by chopper mode (none / in-chopper / full), and start `auto_scale` / `d_sparsity` D2H copies asynchronously before update kernels
+* Align CPU `ChoppedTransferCompound` and `DynamicTransferCompound` semantics with CUDA (taking CUDA as reference): regular `in_chopper` flip phase (`transfer_counter % ceil(1/in_chop_prob) == 0`), input-side chopper sign on readout, batch-level `auto_scale` updates, `floorf` for automatic `transfer_every < 0`, and `DynamicTransfer` batch-level post-warmup write gating and per-column `transfers_since_in_chop` tracking
+
+### Fixed
+
+* Support `scikit-build` 1.x, and stop with a clear message if it is missing when installing with `--no-build-isolation`
+* Find `OpenBLAS` installed with Homebrew on Apple silicon
+* Transfer threshold of `MixedPrecIntRPUDeviceCuda`, which was too small, so that it transferred more than the CPU version
+* Average of the maximal values (auto scale) on CUDA for a single vector after a larger batch, which wrote beyond the memory of the result
+* Use `update_bl_management` without `update_management` correctly on CUDA, where the two were swapped
+* Apply `out_asymmetry` before adding the output noise on CUDA also for batches, with bound management, and for the read-out of `ChoppedTransferCompound` and `DynamicTransferCompound`, as for single vectors and on the CPU
+* Apply a negative `out_asymmetry` on the CPU, which was ignored
+* Bound management for values below the negative bound: a single vector on CUDA handled `bm_test_negative_bound` the wrong way round, and on the CPU, such a value could hide that an earlier output exceeded the bound
+* Bound management on CUDA if the outputs of a vector exceed the bound more than once: `AnalogMVType.POS_NEG_SEPARATE` and `POS_NEG_SEPARATE_DIGITAL_SUM` lost the positive inputs in the repetitions, and without noise management, the input was reduced too much from the third round on
+* `SoftBoundsReferenceDevice` with `subtract_symmetry_point` and without `enforce_consistency`: the few devices whose up and down steps have different signs got a very large reference, as they have no symmetry point within the bounds. It is not subtracted for these anymore
+* `TransferCompound` and `BufferedTransferCompound` on CUDA skipped the vectors after the last transfer of a batch, if the batch size is not a multiple of the transfer period, and could use the wrong vectors for a period larger than the batch
+* Support `PiecewiseStepDevice` in `BufferedTransferCompound`, `ChoppedTransferCompound`, and `DynamicTransferCompound` on CUDA, which stopped with an error
+* Noise of the pulses on CUDA: it was missing for `ConstantStepDevice` if several vectors are packed together (`dw_min_std` up to 0.33), and used uninitialized random states for `write_noise_std` without `dw_min_std`
+* Invalid values (NaN) of `SoftBoundsReferenceDevice` without a step in one direction and of `PowStepReferenceDevice` for weights beyond the bounds, and wrong granularity of `ExpStepDevice`
+* Use the given `PYTHON_EXECUTABLE` in `cmake` if several Python versions are installed
+* Declare all packages needed for compiling (`setuptools`, `wheel`, `ninja`) as dependencies, add `datasets` and `wandb` to the `examples` extra, and add the missing `visualization` and `fitting` extras
+* Evaluate the `CUBLAS_CALL` argument only once and handle all `cublasStatus_t` enum values (silencing `-Wswitch` compiler warnings), and guard `hostRint(double)` with `RPU_USE_DOUBLE` in `rpucuda_chopped_transfer_device.cu`
+* Fix forward/backward input and output bound clipping gradients in `AnalogFunction` / `TileWithPeriphery` (avoiding spurious clipping under `is_perfect` or noise management and matching `TorchInferenceTile` STE bound gradients)
+* Fix `VectorRPUDevice` copy constructor clearing `reduce_weightening_` inside `allocateContainers()`, which caused cloned compound devices and CUDA `dump_extra` states to lose `reduce_weightening`
+* Fix missing `assignTranspose` for `dev_running_mean_` and `dev_past_mean_` in `DynamicTransferRPUDeviceCuda::populateFrom` and `setDeviceParameterFrom` when `transfer_columns == true`
+* Fix `PulsedRPUDevice::copyInvertDeviceParameter` and `SoftBoundsReferenceRPUDevice::copyInvertDeviceParameter` to copy inverted parameters from the source device rather than mutating `this`'s own arrays
+* Fix CPU `BufferedTransferRPUDevice::readAndUpdate` heap buffer overflow when `transfer_columns == false` and `x_size > d_size` (`transfer_tmp_` was resized to `d_size_` instead of `out_size`)
+* Fix host temporary-buffer memory leak (`tmp_reference`) in `PowStepReferenceRPUDeviceCuda`, and ensure `ChoppedTransfer` updates visible weights (`gamma > 0`) on batches with zero weight outputs (`n_wo == 0`)
+
 ## [1.2.0] - 2026/10/21
 
 ### Added 

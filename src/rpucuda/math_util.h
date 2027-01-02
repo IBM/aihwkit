@@ -16,6 +16,10 @@
 extern "C" {
 #include "cblas.h"
 }
+#else
+#ifdef RPU_USE_ACCELERATE
+#include <Accelerate/Accelerate.h>
+#endif
 #endif
 #endif
 

@@ -444,9 +444,18 @@ class ChoppedTransferCompoundTest(ParametrizedTestCase):
                 analog_tile.tile.load_extra(state, True)
                 analog_tile.set_hidden_parameters(params)
 
-                x_sign = Tensor(x_second if swapped else x_first)
-                d_sign = Tensor(d_second if swapped else d_first)
+                # In ChoppedWeightOutput, the last completed update wrote live choppers to
+                # *_chopper_out_ (buffer_1 when swapped=True, buffer_2 when swapped=False),
+                # which the next makeWeightOutputChoppers() swap feeds into *_chopper_in_.
+                x_sign = Tensor(x_first if swapped else x_second)
+                d_sign = Tensor(d_first if swapped else d_second)
                 expected = 0.1 * d_sign[:, None] * x_sign[None, :] * fast + slow
+                self.assertTensorAlmostEqual(analog_tile.tile.get_weights(), expected)
+
+                # A subsequent no-op update swaps the live buffer into *_in_ and copies it to
+                # *_out_, so the visible weight must remain unchanged.
+                analog_tile.set_learning_rate(0.1)
+                analog_tile.update(ones(1, 3, device="cuda"), zeros(1, 2, device="cuda"))
                 self.assertTensorAlmostEqual(analog_tile.tile.get_weights(), expected)
 
             # Loading the original lazy state must also clear the cached pointers.

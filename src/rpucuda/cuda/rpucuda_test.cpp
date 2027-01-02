@@ -152,8 +152,8 @@ public:
 // types
 typedef ::testing::Types<num_t> CudaTypes;
 
-TYPED_TEST_CASE(RPUCudaSimpleTestFixture, CudaTypes);
-INSTANTIATE_TEST_CASE_P(Batched, RPUCudaSimpleTestFixtureBatch, ::testing::Bool());
+TYPED_TEST_SUITE(RPUCudaSimpleTestFixture, CudaTypes);
+INSTANTIATE_TEST_SUITE_P(Batched, RPUCudaSimpleTestFixtureBatch, ::testing::Bool());
 
 // define the tests
 

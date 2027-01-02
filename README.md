@@ -121,7 +121,7 @@ for epoch in range(10):
 You can find more examples in the [`examples/`] folder of the project, and
 more information about the library in the [documentation]. Please note that
 the examples have some additional dependencies - you can install them via
-`pip install -r requirements-examples.txt`.
+`pip install "aihwkit[examples]"`.
 You can find interactive notebooks and tutorials in the [`notebooks/`] directory.
 
 ### Further reading
@@ -223,10 +223,30 @@ conda activate aihwkit_env
 conda install -c conda-forge aihwkit-gpu  # GPU, or aihwkit for CPU-only
 ```
 
-If you encounter any issues during download or want to compile the package
-for your environment, please take a look at the [advanced installation] guide.
-That section describes the additional libraries and tools required for
-compiling the sources using a build system based on `cmake`.
+If you encounter any issues during download, please take a look at the
+[advanced installation] guide.
+
+### Installation from Source
+
+To compile the package for your environment, or to work on its code, install it
+in editable mode. This needs a C++ compiler and OpenBLAS (e.g.
+`sudo apt-get install libopenblas-dev` on Ubuntu), and for GPU support the CUDA
+toolkit and a `torch` built for the same CUDA version.
+
+```shell
+git clone https://github.com/IBM/aihwkit.git
+cd aihwkit
+pip install -e .                                     # once, installs the dependencies
+
+# Then compile, with one of:
+pip install -e . --no-build-isolation                # CPU
+USE_CUDA=ON pip install -e . --no-build-isolation    # GPU, for the architecture of your GPU
+CMAKE_ARGS="-DRPU_BLAS=Accelerate" pip install -e . --no-build-isolation    # macOS without OpenBLAS
+```
+
+Run the second command again after changing C++ or CUDA code; only the changed
+files are recompiled. See the [development setup] guide for the requirements and
+all options, such as using MKL or compiling for other GPU architectures.
 
 ### Docker Installation 
 
@@ -309,6 +329,7 @@ This project is licensed under [MIT License].
 [documentation]: https://aihwkit.readthedocs.io/
 [contributors]: https://github.com/IBM/aihwkit/graphs/contributors
 [advanced installation]: https://aihwkit.readthedocs.io/en/latest/advanced_install.html
+[development setup]: https://aihwkit.readthedocs.io/en/latest/developer_install.html
 
 [von Neumann bottleneck]: https://en.wikipedia.org/wiki/Von_Neumann_architecture#Von_Neumann_bottleneck
 [phase-change memory]: https://en.wikipedia.org/wiki/Phase-change_memory
@@ -318,6 +339,6 @@ This project is licensed under [MIT License].
 [online demo]: https://aihw-composer.draco.res.ibm.com/analog-ai
 [AIHW Composer]: https://aihw-composer.draco.res.ibm.com
 [award]: https://conferences.computer.org/services/2023/awards/
-[CUDA Dockerfile instructions]: https://github.com/IBM/aihwkit/blob/master/docs/source/advanced_install.rst#cuda-enabled-docker-image
+[CUDA Dockerfile instructions]: https://github.com/IBM/aihwkit/blob/master/docs/source/developer_install.rst#via-cuda-enabled-docker-image
 [aihwkit PR #770]: https://github.com/IBM/aihwkit/pull/770
 [AMD-Ecosystem/aihwkit]: https://github.com/AMD-Ecosystem/aihwkit

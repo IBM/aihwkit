@@ -8,6 +8,7 @@
 
 #include "math_util.h"
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -41,7 +42,17 @@ inline randomint_t fastrand() {
   return (g_seed >> 16) & 0x7FFF;
 }
 
-/* this is used for construction (populate device) */
+/* Shared 128-layer Ziggurat tables for exact, fast standard-normal sampling (~1.5 KB total). */
+struct ZigguratNormalTable {
+  uint32_t kn[128];
+  float wn[128];
+  float fn[128];
+  ZigguratNormalTable();
+};
+extern const ZigguratNormalTable g_ziggurat_normal_table;
+
+/* High-quality, fast counter-free PRNG (xoshiro256++ + 128-layer Ziggurat normal) used for
+   device construction (populate) and CPU stochastic operations. Zero heap allocation per RNG. */
 template <typename T> class RealWorldRNG {
 public:
   explicit RealWorldRNG(unsigned int seed);
@@ -49,15 +60,41 @@ public:
 
   void setSeed(unsigned int seed);
 
-  FORCE_INLINE T sampleGauss() { return ndist_(*gen_); };
+  FORCE_INLINE T sampleGauss() {
+    const uint64_t u = nextU64();
+    const int32_t hz = (int32_t)(u >> 32);
+    const uint32_t iz = (uint32_t)(u & 127u);
+    const uint32_t ahz = (hz >= 0) ? (uint32_t)hz : (uint32_t)(0u - (uint32_t)hz);
+    if (ahz < g_ziggurat_normal_table.kn[iz]) {
+      return (T)((float)hz * g_ziggurat_normal_table.wn[iz]);
+    }
+    return (T)sampleGaussSlow(hz, iz);
+  };
 
-  FORCE_INLINE T sampleUniform() { return udist_(*gen_); };
+  FORCE_INLINE T sampleUniform() {
+    // 53-bit uniform in [0, 1)
+    return (T)((double)(nextU64() >> 11) * (1.0 / 9007199254740992.0));
+  };
 
 private:
+  static FORCE_INLINE uint64_t rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+
+  FORCE_INLINE uint64_t nextU64() {
+    const uint64_t result = rotl(s_[0] + s_[3], 23) + s_[0];
+    const uint64_t t = s_[1] << 17;
+    s_[2] ^= s_[0];
+    s_[3] ^= s_[1];
+    s_[1] ^= s_[2];
+    s_[0] ^= s_[3];
+    s_[2] ^= t;
+    s_[3] = rotl(s_[3], 45);
+    return result;
+  }
+
+  float sampleGaussSlow(int32_t hz, uint32_t iz);
+
   unsigned int seed_ = 0;
-  std::unique_ptr<std::default_random_engine> gen_;
-  std::uniform_real_distribution<float> udist_{0.0f, 1.0f};
-  std::normal_distribution<float> ndist_{0.0f, 1.0f};
+  uint64_t s_[4] = {0, 0, 0, 0};
 };
 
 /* Faster approximative RNG for CPU. This is used for everything
@@ -102,6 +139,9 @@ public:
   }
 
   FORCE_INLINE T sampleGauss() {
+    if (gauss_numbers_list_ == nullptr) {
+      generateNewList();
+    }
 #ifdef RPU_USE_FASTRAND
 #ifdef RPU_USE_FASTMOD
     return gauss_numbers_list_[RANDFUN()]; // assume 0x7FFF for list size

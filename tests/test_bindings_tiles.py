@@ -145,7 +145,7 @@ class BindingsTilesTest(ParametrizedTestCase):
         x_t = from_numpy(uniform(-1.2, 1.2, size=(m_batch, n_cols)).astype("float32"))
         d_t = from_numpy(uniform(-0.1, 0.1, size=(m_batch, n_rows)).astype("float32"))
 
-        init_weights = cpp_tile.get_weights()
+        init_weights = cpp_tile.get_weights().numpy()
 
         if python_tile.is_cuda:
             x_t = x_t.cuda()
@@ -154,17 +154,17 @@ class BindingsTilesTest(ParametrizedTestCase):
         # Perform forward.
         y = cpp_tile.forward(x_t).cpu()
         self.assertIsInstance(y, Tensor)
-        assert_array_almost_equal(y.numpy(), dot(x_t.cpu(), init_weights.T))
+        assert_array_almost_equal(y.numpy(), dot(x_t.cpu().numpy(), init_weights.T))
 
         # Perform backward.
         z = cpp_tile.backward(d_t).cpu()
         self.assertIsInstance(y, Tensor)
-        assert_array_almost_equal(z.numpy(), dot(d_t.cpu(), init_weights))
+        assert_array_almost_equal(z.numpy(), dot(d_t.cpu().numpy(), init_weights))
 
         # Perform update.
         cpp_tile.update(x_t, d_t, bias=False)
         post_rank_weights = cpp_tile.get_weights()
-        ref_weights = init_weights - lr * dot(d_t.cpu().T, x_t.cpu())
+        ref_weights = init_weights - lr * dot(d_t.cpu().numpy().T, x_t.cpu().numpy())
 
         assert_array_almost_equal(post_rank_weights, ref_weights)
 
@@ -222,7 +222,7 @@ class FloatingPointTileTest(ParametrizedTestCase):
         add_shape = [2, 3, 4]
 
         python_tile = self.get_tile(out_size, in_size)
-        init_weights = python_tile.get_weights()[0]
+        init_weights = python_tile.get_weights()[0].cpu().numpy()
         x_t = from_numpy(uniform(-0.1, 0.1, size=add_shape + [in_size]).astype("float32"))
 
         if python_tile.is_cuda:

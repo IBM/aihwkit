@@ -40,37 +40,62 @@ supported Python version (3.12, 3.13 or 3.14), then install the package::
     conda activate aihwkit_env
     conda install -c conda-forge aihwkit      # CPU, or aihwkit-gpu for GPU
 
-Similarly for GPU support, you can also build a ``docker`` container following the `CUDA Dockerfile instructions`_.
+Installing from source
+----------------------
+
+To compile the library for your environment, install it from a clone of the
+repository. The first command installs the dependencies and is only needed once,
+the second one compiles the library::
+
+    git clone https://github.com/IBM/aihwkit.git
+    cd aihwkit
+    pip install -e .
+    pip install -e . --no-build-isolation                # CPU, or
+    USE_CUDA=ON pip install -e . --no-build-isolation    # GPU
+
+See :doc:`developer_install` for the requirements and all options.
+
+Using Docker
+------------
+
+For GPU support, you can also build a ``docker`` container following the `CUDA Dockerfile instructions`_.
 You can then run a GPU enabled docker container using the following command from your project directory ::
 
     docker run --rm -it --gpus all -v $(pwd):$HOME --name aihwkit aihwkit:cuda bash
 
 .. note::
-    Please refer to the :doc:`advanced_install` page for instruction on how to
+    Please refer to the :doc:`developer_install` page for instructions on how to
     compile the library for your environment in case you encounter errors during
     installing from pip.
 
-The package require the following runtime libraries to be installed in your
+Requirements
+------------
+
+The package requires the following runtime libraries to be installed in your
 system:
 
-* `OpenBLAS`_: 0.3.3+
-* `CUDA Toolkit`_: 9.0+ (only required for the GPU-enabled simulator [#f1]_)
+* `OpenBLAS`_: 0.3.3+ (not needed when compiled with ``MKL``, or with ``Accelerate`` on macOS)
+* `CUDA Toolkit`_: 12.0+ (only required for the GPU-enabled simulator [#f1]_)
 
 .. note::
-    Please note that the current pip wheels are only compatible with ``PyTorch``
-    ``1.6.0``. If you need to use a different ``PyTorch`` version, please
-    refer to the :doc:`advanced_install` section in order to compile a custom
-    version. More details about the ``PyTorch`` compatibility can be found in
-    this `issue`_.
+    Please note that the pip wheels are compiled against a specific ``PyTorch``
+    version, and might not load with a different one. In this case, please refer
+    to the :doc:`developer_install` section in order to compile the library for
+    your ``PyTorch`` version. More details about the ``PyTorch`` compatibility
+    can be found in this `issue`_.
 
 Optional features
 -----------------
 
 The package contains optional functionality that is not installed as part of
 the default installed. In order to install the extra dependencies, the
-recommended way is by specifying the extra ``visualization`` dependencies::
+recommended way is by specifying the extra dependencies, for example for
+plotting::
 
-    pip install aihwkit[visualization]
+    pip install "aihwkit[visualization]"
+
+The available extras are ``visualization``, ``fitting`` (device model fitting),
+``examples`` and ``dev`` (tests and lint checks).
 
 Verifying the installation
 --------------------------
@@ -103,4 +128,4 @@ section.
 .. _issue tracker: https://github.com/IBM/aihwkit/issues
 .. _issue: https://github.com/IBM/aihwkit/issues/52
 .. _Python package index: https://pypi.org/project/aihwkit/
-.. _CUDA Dockerfile instructions: https://github.com/IBM/aihwkit/blob/master/docs/source/advanced_install.rst#cuda-enabled-docker-image
+.. _CUDA Dockerfile instructions: https://github.com/IBM/aihwkit/blob/master/docs/source/developer_install.rst#via-cuda-enabled-docker-image

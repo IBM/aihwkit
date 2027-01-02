@@ -21,6 +21,7 @@ from .enums import (
     WeightRemapType,
     VectorUnitCellUpdatePolicy,
     AnalogMVType,
+    ProceduralParamsMode,
 )
 
 from .training import UpdateParameters

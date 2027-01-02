@@ -18,8 +18,11 @@
 
 namespace RPU {
 
+#define RPU_CWO_SINGLE_BLOCK_MAX_BATCH 8192
+
 __global__ void kernelCreateWeightOutputSignalsUBLMBO64(
     uint32_t *weight_output_signals,
+    const int signals_size,
     const int m_batch,
     const int batch_start,
     const int every,
@@ -27,26 +30,31 @@ __global__ void kernelCreateWeightOutputSignalsUBLMBO64(
 
   // only for ublm == true needed
   // weight_output_signals: need to be of size: getBo64Batch(m_batch)
-  // weight_output_signals: need to be ZEROED before running this kernel.
+  // weight_output_signals: need to be ZEROED before running this kernel if there is more than one
+  // block. A single block does it here, which saves a call.
+
+  if (gridDim.x == 1) {
+    RPU_CUDA_1D_KERNEL_LOOP(i, signals_size) { weight_output_signals[i] = 0; }
+    __syncthreads();
+  }
 
   RPU_CUDA_1D_KERNEL_LOOP(i_batch, m_batch) {
     // since end position will be coded (but Kc has the start pos),
     // here we check whether the previous batch index is a weight_output index
 
     // Kc[m_batch] is sum of all and Kc[0] is always zero
-    kagg_t Kc_end = Kc_values[i_batch + 1] - 1;
+    kagg_t Kc_next = Kc_values[i_batch + 1];
+    bool weight_output_if =
+        (every > 0 && Kc_next > 0) ? ((i_batch + batch_start + 1) % every) == 0 : false;
 
-    int iB = Kc_end >> 5;             // this is the index where the last bit pos is
-    int last_bit_pos = Kc_end & 0x1f; // this is pos of last bit
-    bool weight_output_if = (every > 0) ? ((i_batch + batch_start + 1) % every) == 0 : false;
-
-    uint32_t bitwise = 0;
     if (weight_output_if) {
+      kagg_t Kc_end = Kc_next - 1;
+      int iB = Kc_end >> 5;             // this is the index where the last bit pos is
+      int last_bit_pos = Kc_end & 0x1f; // this is pos of last bit
       // printf("WO SIGNAL [BS %d, EV %d]: B %d (bit pos %d)\n", batch_start, every, (int)i_batch,
       // last_bit_pos);
-      bitwise = (uint32_t)0x00000001 << last_bit_pos;
+      atomicOr(&weight_output_signals[iB], (uint32_t)0x00000001 << last_bit_pos);
     }
-    atomicOr(&weight_output_signals[iB], bitwise);
   }
 }
 
@@ -157,6 +165,8 @@ ChoppedWeightOutput<T> &ChoppedWeightOutput<T>::operator=(ChoppedWeightOutput<T>
 
   dev_switching_probs_ = std::move(other.dev_switching_probs_);
   dev_weight_output_signals_ = std::move(other.dev_weight_output_signals_);
+  precomputed_weight_output_signals_ = other.precomputed_weight_output_signals_;
+  other.precomputed_weight_output_signals_ = nullptr;
   weight_outputs_ = nullptr;
   dev_weight_output_in_chopper_ = std::move(other.dev_weight_output_in_chopper_);
   dev_weight_output_out_chopper_ = std::move(other.dev_weight_output_out_chopper_);
@@ -219,6 +229,7 @@ void ChoppedWeightOutput<T>::loadExtra(
   RPU::load(
       this->context_, state, "dev_weight_output_in_chopper", dev_weight_output_in_chopper_, strict);
   RPU::load(this->context_, state, "dev_weight_output_signals", dev_weight_output_signals_, strict);
+  precomputed_weight_output_signals_ = nullptr;
   RPU::load(this->context_, state, "dev_x_chopper_buffer_1", dev_x_chopper_buffer_1_, strict);
   RPU::load(this->context_, state, "dev_x_chopper_buffer_2", dev_x_chopper_buffer_2_, strict);
   RPU::load(this->context_, state, "dev_d_chopper_buffer_1", dev_d_chopper_buffer_1_, strict);
@@ -307,8 +318,6 @@ void ChoppedWeightOutput<T>::makeWeightOutputChoppers(const BitLineMaker<T> *blm
     d_chopper_out_ = dev_d_chopper_buffer_2_->getData();
 
     swapped_choppers_ = false;
-    cwo_counter_ = 0;
-    nwo_counter_ = 0;
   }
 
   // need to swap input and output
@@ -336,8 +345,15 @@ void ChoppedWeightOutput<T>::makeWeightOutputChoppers(const BitLineMaker<T> *blm
   }
 
   int max_weight_outputs = par_.every > 0 ? (current_m_batch_ + par_.every - 1) / par_.every : 0;
-  int sw_size = (x_size_ + d_size_) * max_weight_outputs;
-  if (max_weight_outputs > 0 && (par_.in_chop_random || par_.out_chop_prob > (T)0.0)) {
+  const bool need_in_probs = par_.in_chop_random && par_.in_chop_prob > (T)0.0;
+  const bool need_out_probs = par_.out_chop_prob > (T)0.0;
+  // In-chopper only checks the single column/row val_weight_output at each weight output event,
+  // so only max_weight_outputs floats are needed instead of in_size * max_weight_outputs.
+  // Out-chopper only needs probabilities when out_chop_prob > 0.
+  const int in_sw_size = need_in_probs ? max_weight_outputs : 0;
+  const int out_sw_size = need_out_probs ? (getOutSize() * max_weight_outputs) : 0;
+  const int sw_size = in_sw_size + out_sw_size;
+  if (max_weight_outputs > 0 && sw_size > 0) {
     RPU_GET_CUDA_BUFFER(context_, float, dev_switching_probs_, sw_size);
   }
 
@@ -347,20 +363,51 @@ void ChoppedWeightOutput<T>::makeWeightOutputChoppers(const BitLineMaker<T> *blm
   if (max_weight_outputs > 0) {
     int n_weight_outputs = getNumWeightOutputs();
     if (n_weight_outputs > 0) {
+      static_assert(sizeof(chop_t) == 1, "chop_t must be 1 byte for cudaMemsetAsync");
+      cudaStream_t s = context_->getStream();
       nwo_counter_ += n_weight_outputs; // BEFORE applying
-      RPU_GET_CUDA_BUFFER(
-          context_, chop_t, dev_weight_output_out_chopper_, max_weight_outputs * getOutSize());
+      const int out_chop_req = max_weight_outputs * getOutSize();
+      const bool out_chop_alloc = (dev_weight_output_out_chopper_ == nullptr ||
+                                   dev_weight_output_out_chopper_->getSize() < out_chop_req);
+      const bool in_chop_alloc = (dev_weight_output_in_chopper_ == nullptr ||
+                                  dev_weight_output_in_chopper_->getSize() < max_weight_outputs);
+      RPU_GET_CUDA_BUFFER(context_, chop_t, dev_weight_output_out_chopper_, out_chop_req);
       RPU_GET_CUDA_BUFFER(context_, chop_t, dev_weight_output_in_chopper_, max_weight_outputs);
-      dev_weight_output_out_chopper_->setConst(
-          1); // should not be needed, but otherwise has some random issues
-      dev_weight_output_in_chopper_->setConst(
-          1); // should not be needed, but otherwise has some random issues
 
-      if (par_.in_chop_random || par_.out_chop_prob > (T)0.0) {
+      // Under BO64 + UBLM, zero-K batches can collapse WO signals, leaving trailing chopper slots
+      // unwritten; initialize once on allocation, and only re-fill active bytes when choppers can
+      // flip under BO64 + UBLM (using 1-byte cudaMemsetAsync instead of launching a kernel).
+      const bool need_ublm_reset = blm->usesBo64() && blm->getCurrentUBLM();
+      if (out_chop_alloc) {
+        CUDA_CALL(cudaMemsetAsync(
+            dev_weight_output_out_chopper_->getData(), 1,
+            (size_t)dev_weight_output_out_chopper_->getSize(), s));
+      } else if (par_.out_chop_prob > (T)0.0 && need_ublm_reset) {
+        CUDA_CALL(cudaMemsetAsync(
+            dev_weight_output_out_chopper_->getData(), 1,
+            (size_t)n_weight_outputs * (size_t)getOutSize(), s));
+      }
+      if (in_chop_alloc) {
+        CUDA_CALL(cudaMemsetAsync(
+            dev_weight_output_in_chopper_->getData(), 1,
+            (size_t)dev_weight_output_in_chopper_->getSize(), s));
+      } else if (par_.in_chop_prob > (T)0.0 && need_ublm_reset) {
+        CUDA_CALL(cudaMemsetAsync(
+            dev_weight_output_in_chopper_->getData(), 1, (size_t)n_weight_outputs, s));
+      }
+
+      if (sw_size > 0) {
         context_->randUniform(dev_switching_probs_->getData(), sw_size);
 
-        x_switching_probs_ = dev_switching_probs_->getData();
-        d_switching_probs_ = dev_switching_probs_->getData() + x_size_ * max_weight_outputs;
+        if (par_.use_columns) {
+          x_switching_probs_ = need_in_probs ? dev_switching_probs_->getData() : nullptr;
+          d_switching_probs_ =
+              need_out_probs ? (dev_switching_probs_->getData() + in_sw_size) : nullptr;
+        } else {
+          d_switching_probs_ = need_in_probs ? dev_switching_probs_->getData() : nullptr;
+          x_switching_probs_ =
+              need_out_probs ? (dev_switching_probs_->getData() + in_sw_size) : nullptr;
+        }
       }
       // out put is done in the correct row/col of a weight matrix
       // (where the non-output rows/cols are random). In case that n_wo
@@ -370,20 +417,28 @@ void ChoppedWeightOutput<T>::makeWeightOutputChoppers(const BitLineMaker<T> *blm
     }
   }
 
-  if (blm->usesBo64() && blm->getCurrentUBLM()) {
+  precomputed_weight_output_signals_ = nullptr;
+  if (getNumWeightOutputs() > 0 && blm->usesBo64() && blm->getCurrentUBLM()) {
 
-    RPU_GET_CUDA_BUFFER(
-        context_, uint32_t, dev_weight_output_signals_, blm->getBo64Batch(current_m_batch_));
+    int signals_size = blm->getBo64Batch(current_m_batch_);
+    uint32_t *precomp = blm->getUmh()->getPrecomputedWOSignalsData(
+        current_m_batch_, getBatchStart(), par_.every, signals_size);
+    if (precomp != nullptr) {
+      precomputed_weight_output_signals_ = precomp;
+    } else {
+      RPU_GET_CUDA_BUFFER(context_, uint32_t, dev_weight_output_signals_, signals_size);
 
-    // zero signals
-    dev_weight_output_signals_->setConst(0);
-
-    // compute weight_output signals
-    int nthreads = context_->getNThreads();
-    int nblocks = context_->getNBlocks(current_m_batch_);
-    kernelCreateWeightOutputSignalsUBLMBO64<<<nblocks, nthreads, 0, context_->getStream()>>>(
-        dev_weight_output_signals_->getData(), current_m_batch_, getBatchStart(), par_.every,
-        blm->getUmh()->getKcValueData());
+      // compute weight_output signals
+      int nthreads = context_->getNThreads();
+      int nblocks = 1; // loops over the batch and also zeros the signals
+      if (current_m_batch_ > RPU_CWO_SINGLE_BLOCK_MAX_BATCH) {
+        nblocks = context_->getNBlocks(current_m_batch_, nthreads);
+        dev_weight_output_signals_->setConst(0);
+      }
+      kernelCreateWeightOutputSignalsUBLMBO64<<<nblocks, nthreads, 0, context_->getStream()>>>(
+          dev_weight_output_signals_->getData(), signals_size, current_m_batch_, getBatchStart(),
+          par_.every, blm->getUmh()->getKcValueData());
+    }
   }
 }
 

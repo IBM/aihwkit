@@ -199,6 +199,15 @@ template <typename T> void WeightDrifterCuda<T>::saturate(T *weights, param_t *d
   RPU::math::elemsat(context_, dev_previous_weights_->getData(), size_, dev_4params);
 }
 
+template <typename T>
+void WeightDrifterCuda<T>::saturateProcedural(T *weights, const ProceduralBaseParams &bp) {
+  if (!active_) {
+    RPU_FATAL("Apply should be called first!");
+  }
+  RPU::math::elemsatProcedural<T>(context_, weights, size_, bp);
+  RPU::math::elemsatProcedural<T>(context_, dev_previous_weights_->getData(), size_, bp);
+}
+
 template <typename T> void WeightDrifterCuda<T>::initialize(const T *weights) {
 
   // only inits the volatile parameters, ie not nu_dtod

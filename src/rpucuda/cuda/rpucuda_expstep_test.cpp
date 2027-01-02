@@ -149,7 +149,7 @@ public:
 
 // types
 typedef ::testing::Types<CudaArray<num_t>> Tios;
-TYPED_TEST_CASE(RPUCudaExpstepStateTestFixture, Tios);
+TYPED_TEST_SUITE(RPUCudaExpstepStateTestFixture, Tios);
 
 #define RPU_TEST_UPDATE(CUFUN, FUN, NLOOP)                                                         \
   this->context->synchronizeDevice();                                                              \

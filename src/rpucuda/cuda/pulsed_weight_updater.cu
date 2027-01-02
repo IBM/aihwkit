@@ -68,8 +68,10 @@ template <typename T>
 pwukpvec_t<T> PulsedWeightUpdater<T>::getValidUpdateKernels(
     PulsedRPUDeviceCudaBase<T> *rpucuda_device,
     int m_batch,
-    const PulsedUpdateMetaParameter<T> &up) {
+    const PulsedUpdateMetaParameter<T> &up,
+    int one_hot_size) {
   pwukpvec_t<T> v;
+  pwukpvec_t<T> v_one_hot;
   for (int use_bo64 : {1, 0}) { // omit 2 (ie bo64 translation)
     for (int out_trans : {true, false}) {
 
@@ -77,13 +79,18 @@ pwukpvec_t<T> PulsedWeightUpdater<T>::getValidUpdateKernels(
           rpucuda_device->getUpdateKernels(m_batch, up.getNK32Default(), use_bo64, out_trans, up);
       for (int i = 0; i < v2.size(); i++) {
         if (v2[i]->isValid()) {
-          v.push_back(v2[i]);
+          (v2[i]->isOneHot() ? v_one_hot : v).push_back(v2[i]);
         }
       }
     }
-    if (v.size() > 0 && (m_batch >= 1000)) {
-      break; // prefer bo64 for large batch if possible
+  }
+  if (one_hot_size > 0 && v_one_hot.size() > 0) {
+    if (m_batch <= one_hot_size) {
+      return v_one_hot; // each weight is written once at most: much faster than the general kernels
     }
+    // The vectors write some weights several times. For small matrices and many vectors (e.g. the
+    // first convolutions), the packed formats can be faster, which is decided by the tuning.
+    v.insert(v.begin(), v_one_hot.begin(), v_one_hot.end());
   }
   return v;
 }
@@ -117,9 +124,15 @@ void PulsedWeightUpdater<T>::executeUpdate(
     const bool d_trans_in) {
 
   T pc_lr = rpucuda_device->getPulseCountLearningRate(lr, m_batch, up);
+  int wo_batch_start = 0;
+  int wo_every = 0;
+  if (kpars->getUseBo64() > 0 && up.update_bl_management && pc_lr != (T)0.0) {
+    rpucuda_device->getWeightOutputSignalParams(m_batch, up, wo_batch_start, wo_every);
+  }
   blm_->makeCounts(
       x_in, d_in, up, rpucuda_device->getWeightGranularity(), pc_lr, m_batch, x_trans_in,
-      d_trans_in, kpars->getOutTrans(), kpars->getUseBo64(), kpars->getImplicitPulses());
+      d_trans_in, kpars->getOutTrans(), kpars->getUseBo64(), kpars->getImplicitPulses(),
+      kpars->isOneHot(), wo_batch_start, wo_every);
 
   CudaContextPtr c = context_;
   if (is_async_update_) {
@@ -149,7 +162,8 @@ void PulsedWeightUpdater<T>::tuneUpdate(
   is_async_update_ = false;
 
   CUDA_TIMING_INIT;
-  int nrepeats = 3;
+  const int nrounds = 2;
+  const int nrepeats = 2;
 
   CudaArray<T> dev_tmp_weights(context_, x_size_ * d_size_);
 
@@ -161,27 +175,36 @@ void PulsedWeightUpdater<T>::tuneUpdate(
   dev_tmp_weights.assignFromDevice(dev_weights);
   context_->synchronizeDevice(); // maybe other streams exist.
 
-  T min_timing = std::numeric_limits<T>::max();
+  for (auto &kpars : v) {
+    kpars->timing = std::numeric_limits<T>::max();
+  }
+
+  // Take the fastest run of each kernel. All kernels are tried in turn, so that none of them has a
+  // disadvantage if the GPU is slower in the beginning (e.g. because of a low clock rate).
+  for (int i_round = 0; i_round < nrounds; i_round++) {
+    for (auto &kpars : v) {
+      // The first run is not used: a change of the kernel might need to (re-)allocate the pulse
+      // buffers, set up more random states, or load the code of the kernel.
+      for (int i = 0; i < nrepeats + 1; i++) {
+        CUDA_TIMING_START(context_);
+        this->executeUpdate(
+            kpars, x_in, d_in, dev_tmp_weights.getData(), tmp_device, up_tuning, lr, m_batch,
+            x_trans_in, d_trans_in);
+        CUDA_TIMING_STOP_NO_OUTPUT(context_);
+        if (i > 0) {
+          kpars->timing = MIN(kpars->timing, (T)milliseconds);
+        }
+      }
+    }
+  }
+
   int min_i = 0;
-
   for (int k = 0; k < v.size(); k++) {
-
-    CUDA_TIMING_START(context_);
-
-    for (int i = 0; i < nrepeats; i++) {
-      this->executeUpdate(
-          v[k], x_in, d_in, dev_tmp_weights.getData(), tmp_device, up_tuning, lr, m_batch,
-          x_trans_in, d_trans_in);
-    }
     if (verbose_ > 1) {
-      CUDA_TIMING_STOP(context_, v[k]->getName());
-    } else {
-      CUDA_TIMING_STOP_NO_OUTPUT(context_);
+      std::cout << "\t" << BOLD_ON << v[k]->getName() << ": " << v[k]->timing << " msec" << BOLD_OFF
+                << std::endl;
     }
-    v[k]->timing = milliseconds / nrepeats;
-
-    if (v[k]->timing < min_timing) {
-      min_timing = v[k]->timing;
+    if (v[k]->timing < v[min_i]->timing) {
       min_i = k;
     }
   }
@@ -362,17 +385,25 @@ void PulsedWeightUpdater<T>::update(
 
   // check need for init (or re-init)
   DeviceUpdateType update_type = rpucuda_device->implements();
-  if (update_type != update_type_) {
+  const bool is_procedural = rpucuda_device->hasProceduralParams();
+  const int one_hot_size =
+      EyeIterHelper<T, XInputIteratorT>::isFastEye(x_in, x_size_, x_trans)
+          ? x_size_
+          : (EyeIterHelper<T, DInputIteratorT>::isFastEye(d_in, d_size_, d_trans) ? d_size_ : 0);
+  if (update_type != update_type_ || one_hot_size != one_hot_size_ ||
+      is_procedural != is_procedural_) {
     // we do not check for change in x_size/d_size, but they are assumed to be constant as well!
 
     force_tuning = true;
     update_type_ = update_type;
+    one_hot_size_ = one_hot_size;
+    is_procedural_ = is_procedural;
 
     update_count_ = 0;
     tuned_m_batch_ = 0; // reset so the m_batch check below will also retune
 
     // init kernels
-    valid_kernels_ = getValidUpdateKernels(rpucuda_device, m_batch, up);
+    valid_kernels_ = getValidUpdateKernels(rpucuda_device, m_batch, up, one_hot_size);
     if (valid_kernels_.size() == 0) {
       RPU_FATAL("Cannot find valid update kernels");
     }
@@ -380,8 +411,10 @@ void PulsedWeightUpdater<T>::update(
 
     if (up._debug_kernel_index >= 0) {
       // set default for debugging
-      // just get a valid kpars (will be overwritten if tuning is used below)
+      // just get a valid kpars. Mark it as tuned, otherwise it would be replaced below. Note that
+      // it is still replaced if m_batch grows later
       force_tuning = false;
+      tuned_m_batch_ = m_batch;
       int kidx = up._debug_kernel_index;
       if (up._debug_kernel_index >= valid_kernels_.size()) {
         DEBUG_OUT("DEBUG WARNING: kernel index out of range " << valid_kernels_.size());
@@ -408,7 +441,7 @@ void PulsedWeightUpdater<T>::update(
   // which has no batch loop) from being reused incorrectly for larger batches.
   if (!force_tuning && m_batch > tuned_m_batch_) {
     force_tuning = true;
-    valid_kernels_ = getValidUpdateKernels(rpucuda_device, m_batch, up);
+    valid_kernels_ = getValidUpdateKernels(rpucuda_device, m_batch, up, one_hot_size);
     if (valid_kernels_.size() == 0) {
       RPU_FATAL("Cannot find valid update kernels");
     }
@@ -420,11 +453,13 @@ void PulsedWeightUpdater<T>::update(
     force_tuning = force_tuning || (update_count_ == FORCE_TUNING_THRES);
   }
 
-  // tune if requested
+  // tune if requested. Not needed if the one-hot kernel is the only one
   if (force_tuning) {
-    this->tuneUpdate(
-        kernel_pars_, valid_kernels_, x_in, d_in, dev_weights, rpucuda_device, up, lr, m_batch,
-        x_trans, d_trans);
+    if (valid_kernels_.size() > 1 || !valid_kernels_[0]->isOneHot()) {
+      this->tuneUpdate(
+          kernel_pars_, valid_kernels_, x_in, d_in, dev_weights, rpucuda_device, up, lr, m_batch,
+          x_trans, d_trans);
+    }
     tuned_m_batch_ = m_batch;
   }
 

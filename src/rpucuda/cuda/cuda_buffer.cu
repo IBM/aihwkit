@@ -6,66 +6,92 @@
 
 #include "cuda_buffer.h"
 #include "cuda_util.h"
+#if defined(RPU_TORCH_CUDA_BUFFERS)
+#include <ATen/ATen.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#endif
 
 namespace RPU {
 
 #if defined(RPU_TORCH_CUDA_BUFFERS)
 
-template <typename T> void CudaBuffer<T>::print(size_t size) const {
-  auto values = buffer_.cpu();
+/* Memory of torch's caching allocator. This is used directly, since creating a tensor takes longer
+   (a buffer is requested several times for each forward, backward or update). */
+struct TorchBuffer {
+  c10::DataPtr data;
+  size_t n_bytes;
+};
 
-  size_t n = values.numel() > size ? size : values.numel();
-  for (size_t i = 0; i < n; ++i) {
-    std::cout << "[" << i << "]:" << values[i] << ", ";
+template <typename T> void CudaBuffer<T>::print(size_t size) const {
+  if (!buffer_) {
+    return;
   }
-  if (n < values.numel()) {
+  const size_t numel = buffer_->n_bytes / sizeof(T);
+  const size_t n = numel > size ? size : numel;
+  std::vector<T> values(n);
+  CUDA_CALL(cudaMemcpy(values.data(), buffer_->data.get(), n * sizeof(T), cudaMemcpyDeviceToHost));
+  for (size_t i = 0; i < n; ++i) {
+    std::cout << "[" << i << "]:" << (float)values[i] << ", ";
+  }
+  if (n < numel) {
     std::cout << "...";
   }
   std::cout << std::endl;
 }
 
+static constexpr size_t kRetainMaxBytes = 512 * 1024;
+
 template <typename T> T *CudaBuffer<T>::get(CudaContextPtr c, size_t size) {
   mutex_.lock(); // need to be explicitely released to avoid multi-threading issues
 
-  if (buffer_.numel() < size || c->getGPUId() != buffer_.device().index()) {
+  const size_t n_bytes = size * sizeof(T);
+  const cudaStream_t cur_stream = c->getStream();
+  if (!buffer_ || buffer_->n_bytes < n_bytes || c->getGPUId() != buffer_->data.device().index() ||
+      torch_stream_ != cur_stream) {
     // Build the buffers.
-    std::vector<int64_t> dims{(signed long)size};
-    auto options = at::TensorOptions().device(at::kCUDA, c->getGPUId()).requires_grad(false);
+    if (buffer_ && torch_stream_ != cur_stream) {
+      CUDA_CALL(cudaStreamSynchronize(torch_stream_)); // the old buffer might still be used
+    }
+    buffer_ = nullptr; // before the allocation, so that the memory can be used again
 
-#ifdef RPU_DEFINE_CUDA_HALF_ARRAY
-    if (std::is_same<T, half_t>::value) {
-      options = options.dtype(at::kHalf);
+    static const bool is_initialized = []() { // torch initializes CUDA with the first tensor
+      at::empty({1}, at::TensorOptions().device(at::kCUDA));
+      return true;
+    }();
+    (void)is_initialized;
+
+    const c10::cuda::CUDAGuard guard(c->getGPUId());
+    buffer_ = std::make_shared<TorchBuffer>(
+        TorchBuffer{c10::cuda::CUDACachingAllocator::get()->allocate(n_bytes), n_bytes});
+    torch_stream_ = c10::cuda::getCurrentCUDAStream(c->getGPUId()).stream();
+    if (torch_stream_ != cur_stream) {
+      // earlier work of torch on its own stream might still use the memory
+      CUDA_CALL(cudaStreamSynchronize(torch_stream_));
     }
-#endif
-    if (std::is_same<T, double>::value) {
-      options = options.dtype(at::kDouble);
-    } else {
-      options = options.dtype(at::kFloat);
-    }
-    c->synchronize();
-    buffer_ = at::empty(dims, options);
   }
   tmp_context_ = c;
-#ifdef RPU_DEFINE_CUDA_HALF_ARRAY
-  if (std::is_same<T, half_t>::value) {
-    return reinterpret_cast<T *>(buffer_.template data_ptr<at::Half>());
-  }
-#endif
-  return buffer_.template data_ptr<T>();
+  return static_cast<T *>(buffer_->data.get());
 }
 
-// copy constructor
-template <typename T> CudaBuffer<T>::CudaBuffer(const CudaBuffer<T> &other) {
-  if (other.buffer_.numel() > 0) {
-    buffer_ = other.buffer_;
-  }
-}
+// copy constructor (scratch buffer is not shared across copied contexts)
+template <typename T> CudaBuffer<T>::CudaBuffer(const CudaBuffer<T> &other) { (void)other; }
 
 template <typename T> void CudaBuffer<T>::release() {
-  // explicitly delete to save memory (memory is cached in torch)
   if (tmp_context_ != nullptr) {
-    tmp_context_->synchronize();
-    buffer_ = at::empty(std::vector<int64_t>{});
+    // Torch gives the memory only to later work on the stream it was allocated for. Thus, no need
+    // to wait for the work that still uses the buffer if it is on the same stream.
+    const bool same_stream = (tmp_context_->getStream() == torch_stream_);
+    if (!same_stream) {
+      tmp_context_->synchronize();
+    }
+    // Retain small same-stream scratch buffers to avoid repeated
+    // CUDACachingAllocator allocate/free + CUDAGuard + shared_ptr overhead
+    // on every tile forward/backward/update call.
+    if (!same_stream || !buffer_ || buffer_->n_bytes > kRetainMaxBytes) {
+      buffer_ = nullptr;
+    }
     tmp_context_ = nullptr;
   }
   mutex_.unlock();
@@ -76,7 +102,7 @@ template <typename T> CudaBuffer<T> &CudaBuffer<T>::operator=(const CudaBuffer &
   CudaBuffer tmp(other);
   swap(*this, tmp);
   if (tmp.tmp_context_ != nullptr) {
-    tmp_context_->synchronize();
+    tmp.tmp_context_->synchronize();
   }
   return *this;
 }
@@ -136,6 +162,9 @@ template <typename T> CudaBuffer<T> &CudaBuffer<T>::operator=(CudaBuffer<T> &&ot
 
   const std::lock_guard<std::recursive_mutex> lock(other.mutex_);
   buffer_ = std::move(other.buffer_);
+#if defined(RPU_TORCH_CUDA_BUFFERS)
+  torch_stream_ = other.torch_stream_;
+#endif
   return *this;
 }
 

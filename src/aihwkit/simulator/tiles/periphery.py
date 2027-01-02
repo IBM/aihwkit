@@ -25,9 +25,10 @@ from torch import (
     eye,
     randn,
     zeros,
-    logical_or,
+    ops,
 )
 
+from torch import bool as torch_bool
 from torch import device as torch_device
 from torch import max as torch_max
 from torch.nn import Parameter, Module
@@ -91,8 +92,10 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
         else:
             self.bias = None
 
-        # Whether CUDA-calls should be blocking
-        self.non_blocking = False
+        # Whether the host can continue while the GPU still computes the forward, backward, and
+        # update of the tile, as usual in torch. Set to False to wait at the end of each of them,
+        # e.g. to measure times. Has no effect on the results.
+        self.non_blocking = True
 
         # Helpers.
         self.reference_combined_weights = None  # type: Optional[Tensor]
@@ -852,6 +855,19 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
             x_input = self.apply_input_range(x_input, not is_test) / self.input_range
         return x_input
 
+    def can_save_output(self) -> bool:
+        """Whether the raw output of the tile can be saved for the backward pass.
+
+        This is only possible if the user never gets this tensor, as it otherwise could be
+        modified in-place, e.g. by an activation function.
+        """
+        return self.input_range is None and (
+            self.digital_bias
+            or self.out_scaling_alpha is not None
+            or self.mapping_scales is not None
+            or getattr(self, "_output_is_private", False)
+        )
+
     def post_forward(
         self, x_output: Tensor, dim: int, is_test: bool = False, ctx: Any = None
     ) -> Tensor:
@@ -872,9 +888,11 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
         if self.handle_output_bound:
             bound = self.get_forward_out_bound()  # pylint: disable=assignment-from-none
         if bound is not None and ctx is not None:
-            # pylint: disable=invalid-unary-operand-type
-            grad_zero_msk = logical_or(x_output >= bound, x_output <= -bound)
-            ctx.saved_analog_tensors.append(grad_zero_msk)
+            if self.can_save_output():
+                # the gradient is clipped in ``pre_backward`` with a single operation
+                ctx.saved_analog_tensors.append(x_output)
+            else:
+                ctx.saved_analog_tensors.append(x_output.abs() >= bound)
 
         # Only applies to QuantizedTorchInferenceTile, as it applies the
         # scales differently than the rest of the tiles.
@@ -1062,6 +1080,19 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
             x_output, 0 if self.out_trans else x_output.dim() - 1, is_test, ctx
         )
 
+    def apply_out_bound_mask(self, d_input: Tensor, ctx: Any = None) -> Tensor:
+        """Zero out gradients for outputs that saturated the forward output bound."""
+        if self.handle_output_bound and ctx is not None:
+            saved = None if len(ctx.saved_analog_tensors) < 2 else ctx.saved_analog_tensors[1]
+            if saved is not None and saved.dtype == torch_bool:
+                return where(saved, 0.0, d_input)
+            if saved is not None:
+                # zero if the output is at or beyond the bounds
+                bound = self.get_forward_out_bound()  # pylint: disable=assignment-from-none
+                if bound is not None:
+                    return ops.aten.hardtanh_backward(d_input, saved, -bound, bound)
+        return d_input
+
     def pre_backward(self, d_input: Tensor, dim: int, ctx: Any = None) -> Tensor:
         """Operations before the actual backward step for pre processing.
 
@@ -1081,12 +1112,8 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
             tensor_view = self.get_tensor_view(d_input.dim(), dim)
             d_input = d_input * self.get_mapping_scales().view(tensor_view)
 
-        if self.handle_output_bound and ctx is not None:
-            zero_grad_msk = (
-                None if len(ctx.saved_analog_tensors) < 2 else ctx.saved_analog_tensors[1]
-            )
-            if zero_grad_msk is not None:
-                d_input = where(zero_grad_msk, 0.0, d_input)
+        if not getattr(ctx, "_out_bound_masked", False):
+            d_input = self.apply_out_bound_mask(d_input, ctx)
 
         return d_input
 
@@ -1105,46 +1132,66 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
         """
         # pylint: disable=unused-argument
 
-        if self.input_range is not None and ctx is not None:
-            # compute gradient of the clip
+        if ctx is not None and len(ctx.saved_analog_tensors) > 0:
             x_input = ctx.saved_analog_tensors[0]
-            ir_params = self.rpu_config.pre_post.input_range  # type: ignore
+            if self.input_range is not None:
+                if x_input.device != d_output.device:
+                    x_input = x_input.to(d_output.device)
+                # compute gradient of the clip
+                ir_params = self.rpu_config.pre_post.input_range  # type: ignore
 
-            upper_thres = x_input >= self.input_range
-            lower_thres = x_input <= -self.input_range  # pylint: disable=invalid-unary-operand-type
-
-            grad = zeros_like(self.input_range)
-
-            grad += clamp(upper_thres * d_output, min=None, max=0.0).sum()
-            grad -= clamp(lower_thres * d_output, min=0.0, max=None).sum()
-
-            if ir_params.gradient_relative:
-                grad *= self.input_range
-                grad *= ir_params.gradient_scale
-
-            zero_grad_msk = (
-                None if len(ctx.saved_analog_tensors) < 2 else ctx.saved_analog_tensors[1]
-            )
-            if ir_params.manage_output_clipping and zero_grad_msk is not None:
-                output_percentage = 1.0 - zero_grad_msk.count_nonzero().item() / d_output.numel()
-                grad -= (
-                    (1.0 - output_percentage)
-                    * self.input_range
-                    * (output_percentage < ir_params.output_min_percentage)
+                upper_thres = x_input >= self.input_range
+                lower_thres = (
+                    x_input <= -self.input_range  # pylint: disable=invalid-unary-operand-type
                 )
 
-            if ir_params.decay > 0:
-                percentage = (x_input.abs() < self.input_range).float().mean()
-                grad += (
-                    ir_params.decay
-                    * self.input_range
-                    * (percentage > ir_params.input_min_percentage)
-                )
+                grad = zeros_like(self.input_range)
 
-            if self.input_range.grad is None:
-                self.input_range.grad = grad
+                grad += clamp(upper_thres * d_output, min=None, max=0.0).sum()
+                grad -= clamp(lower_thres * d_output, min=0.0, max=None).sum()
+
+                if ir_params.gradient_relative:
+                    grad *= self.input_range
+                    grad *= ir_params.gradient_scale
+
+                zero_grad_msk = (
+                    None if len(ctx.saved_analog_tensors) < 2 else ctx.saved_analog_tensors[1]
+                )
+                if ir_params.manage_output_clipping and zero_grad_msk is not None:
+                    output_percentage = (
+                        1.0 - zero_grad_msk.count_nonzero().item() / zero_grad_msk.numel()
+                    )
+                    grad -= (
+                        (1.0 - output_percentage)
+                        * self.input_range
+                        * (output_percentage < ir_params.output_min_percentage)
+                    )
+
+                if ir_params.decay > 0:
+                    percentage = (x_input.abs() < self.input_range).float().mean()
+                    grad += (
+                        ir_params.decay
+                        * self.input_range
+                        * (percentage > ir_params.input_min_percentage)
+                    )
+
+                if self.input_range.grad is None:
+                    self.input_range.grad = grad
+                else:
+                    self.input_range.grad += grad
+
+                # Zero grad_input for inputs strictly beyond the effective input clip bound
+                eff_inp_bound = self.input_range.abs().to(x_input.dtype)
+                inp_bound = self.get_forward_inp_bound()  # pylint: disable=assignment-from-none
+                if inp_bound is not None and inp_bound < 1.0:
+                    eff_inp_bound = eff_inp_bound * inp_bound
+                d_output = where(x_input.abs() > eff_inp_bound, 0.0, d_output)
             else:
-                self.input_range.grad += grad
+                inp_bound = self.get_forward_inp_bound()  # pylint: disable=assignment-from-none
+                if inp_bound is not None:
+                    if x_input.device != d_output.device:
+                        x_input = x_input.to(d_output.device)
+                    d_output = where(x_input.abs() > inp_bound, 0.0, d_output)
 
         return d_output
 
@@ -1192,7 +1239,8 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
         """
         # pylint: disable=unused-argument
         if self.input_range is not None:
-            x_input = self.apply_input_range(x_input, False) / self.input_range
+            x_input = self.apply_input_range(x_input, False) / self.input_range.to(x_input.dtype)
+            d_input = d_input * self.input_range.to(d_input.dtype)
 
         if self.mapping_scales is not None:
             tensor_view = self.get_tensor_view(d_input.dim(), d_dim)
@@ -1401,7 +1449,11 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
             learning_rate: the desired learning rate.
         """
         if learning_rate is not None:
-            self.tile.set_learning_rate(learning_rate * self.mapping_lr_scale)
+            scaled_lr = learning_rate * self.mapping_lr_scale
+            cached = getattr(self, "_cached_lr_state", None)
+            if cached is None or cached[0] is not self.tile or cached[1] != scaled_lr:
+                self.tile.set_learning_rate(scaled_lr)
+                self._cached_lr_state = (self.tile, scaled_lr)
 
     def get_learning_rate(self) -> float:
         """Return the tile learning rate.

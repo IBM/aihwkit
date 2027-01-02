@@ -37,6 +37,24 @@ if TYPE_CHECKING:
 # return uninitialized placeholder memory in PLACEHOLDER mode.
 _VALUE_VIEW_PROPERTIES = ("T", "mT", "H", "mH", "real", "imag")
 
+# All names that ``AnalogContext.__getattribute__`` handles itself.
+_INTERCEPTED_ATTRIBUTES = frozenset(
+    (
+        "grad_fn",
+        "device",
+        "dtype",
+        "is_cuda",
+        "is_leaf",
+        "layout",
+        "requires_grad",
+        "grad",
+        "data",
+        "shape",
+        "ndim",
+        *_VALUE_VIEW_PROPERTIES,
+    )
+)
+
 
 class AnalogContext(Parameter):
     """Context for analog optimizer.
@@ -338,6 +356,8 @@ class AnalogContext(Parameter):
 
     def __getattribute__(self, name: str) -> Any:
         """Intercept public tensor reads according to ``data_view_mode``."""
+        if name not in _INTERCEPTED_ATTRIBUTES:
+            return super().__getattribute__(name)
         if name == "grad_fn":
             return None
         if name in ("device", "dtype", "is_cuda", "is_leaf", "layout"):
@@ -358,9 +378,7 @@ class AnalogContext(Parameter):
             return self._logical_shape()
         if name == "ndim":
             return len(self._logical_shape())
-        if name in _VALUE_VIEW_PROPERTIES:
-            return self._value_view_property(name)
-        return super().__getattribute__(name)
+        return self._value_view_property(name)
 
     def _value_view_property(self, name: str) -> Any:
         """Return a value-bearing view property honoring the data-view mode.

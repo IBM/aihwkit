@@ -13,27 +13,52 @@ namespace RPU {
 
 namespace {
 
-template <typename T>
-__device__ __forceinline__ T get_interpolated_scale(
-    const T &w,
-    const T *piecewise_vec,
-    const T &scale,
-    const int &n_sections,
-    const T &w_range,
-    const T &wmin) {
+// expects global_params_count to be factor of two: 16 32 64 etc
+// -- first half is piecewise up, second piecewise down
+// -- last value of halves is reserved for n_points and write_std
+template <typename T, int global_params_count_, bool has_write_noise = false>
+struct UpdateFunctorPiecewiseStep {
 
-  if (n_sections <= 0 || (w_range <= (T)0.0)) {
-    return n_sections == 0 ? piecewise_vec[0] * scale : scale;
-  } else {
-    T w_scaled = MAX((w - wmin) / w_range * (T)n_sections, (T)0.0);
-    int w_index = MIN((int)floor(w_scaled), n_sections - 1);
-    T t = MIN(w_scaled - (T)w_index, (T)1.0); // convex fraction
-    T t1 = (T)1.0 - t;
-    return scale * (t1 * piecewise_vec[w_index] + t * piecewise_vec[w_index + 1]);
+  using CanApplyOne = std::integral_constant<bool, !has_write_noise>;
+
+  // only done once per weight
+  T sections_per_weight = (T)0.0;
+  int last_section = 0;
+
+  __device__ __forceinline__ void prepare(const param4_t &par_4, const T *global_pars) {
+    // number of sections is the number of nodes minus one, and might be zero
+    T n_sections = global_pars[global_params_count_ / 2 - 1] - (T)1.0;
+    T w_range = (T)par_4.z - (T)par_4.x;
+    sections_per_weight = (w_range > (T)0.0) ? n_sections / w_range : (T)0.0;
+    last_section = MAX((int)((float)n_sections + 0.5f) - 1, 0);
   }
-}
 
-template <typename T> struct UpdateFunctorPiecewiseStep {
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &,
+      const T *global_pars,
+      T noise_std_dw,
+      T stoch_z) const {
+    const T *piecewise_vec =
+        (negative > 0) ? global_pars : global_pars + (size_t)global_params_count_ / 2;
+    const T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
+    const T wmin = (T)par_4.x;
+    const T wmax = (T)par_4.z;
+    // interpolate between the two closest nodes
+    T w_scaled = MAX((w - wmin) * sections_per_weight, (T)0.0);
+    int w_index = MIN((int)w_scaled, last_section);
+    T t = MIN(w_scaled - (T)w_index, (T)1.0); // convex fraction
+    T dw = scale * (((T)1.0 - t) * piecewise_vec[w_index] + t * piecewise_vec[w_index + 1]);
+    if (has_noise) {
+      w += dw * ((T)1.0 + noise_std_dw * stoch_z);
+    } else {
+      w += dw;
+    }
+    w = clampBound(w, wmin, wmax);
+  }
 
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
@@ -45,89 +70,48 @@ template <typename T> struct UpdateFunctorPiecewiseStep {
       const T *global_pars,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
-    UNUSED(par_2);
-
-    // expects global_params_count to be factor of two: 16 32 64 etc
-    // -- first half is piecewise up, second piecewise down
-    // -- last value of halves is reserved for n_points and write_std
-    const T *piecewise_vec =
-        (negative > 0) ? global_pars : global_pars + (size_t)global_params_count / 2;
-    const int n_points = (int)round(global_pars[global_params_count / 2 - 1]);
-    const int n_sections = n_points - 1;
     const T uw_std = global_pars[global_params_count - 1]; // always last
 
-    const T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y); // [3], [1]
-    const T wmax = par_4.z;                                        // [2]
-    const T wmin = par_4.x;                                        // [0]
-    const T w_range = wmax - wmin;
+    const bool use_persistent = uw_std > (T)0.0;
+    // needs to be a copy. With a reference, the weight could not be kept in a register
+    T w = use_persistent ? persistent_weight : apparent_weight;
 
-    T &w = uw_std > (T)0.0 ? persistent_weight : apparent_weight;
-
-    // n is larger 0 in any case
-    if (n == 1) {
-      T interpolated_scale =
-          get_interpolated_scale(w, piecewise_vec, scale, n_sections, w_range, wmin);
-      if (noise_std_dw > (T)0.0) {
-        T stoch_value = curand_normal(&local_state);
-        stoch_value *= noise_std_dw;
-        w += interpolated_scale * ((T)1.0 + stoch_value);
-      } else {
-        w += interpolated_scale;
-      }
-      w = (w > wmax) ? wmax : w;
-      w = (w < wmin) ? wmin : w;
-    } else {
-      if (noise_std_dw > (T)0.0) {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          T stoch_value = curand_normal(&local_state);
-          stoch_value *= noise_std_dw;
-          T interpolated_scale =
-              get_interpolated_scale(w, piecewise_vec, scale, n_sections, w_range, wmin);
-          w += interpolated_scale * ((T)1.0 + stoch_value);
-
-          // better always check both bounds
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      } else {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          T interpolated_scale =
-              get_interpolated_scale(w, piecewise_vec, scale, n_sections, w_range, wmin);
-          w += interpolated_scale;
-
-          // better always check both bounds
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      }
-    }
+    applySamePulses(*this, w, n, negative, par_4, par_2, global_pars, noise_std_dw, local_state);
 
     // add update write noise onto apparent weight
-    if (uw_std > (T)0.0) {
-      T stoch_value = curand_normal(&local_state);
-      apparent_weight = persistent_weight + uw_std * stoch_value;
+    if (use_persistent) {
+      persistent_weight = w;
+      T stoch_value = fastNormal(&local_state);
+      apparent_weight = w + uw_std * stoch_value;
+    } else {
+      apparent_weight = w;
     }
   }
 };
 
 } // namespace
 
-#define ARGS                                                                                       \
-  (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
-   par.getName())
+template <typename T, bool has_write_noise>
+using UpdateFunctorPiecewiseStep32 = UpdateFunctorPiecewiseStep<T, 32, has_write_noise>;
+template <typename T, bool has_write_noise>
+using UpdateFunctorPiecewiseStep64 = UpdateFunctorPiecewiseStep<T, 64, has_write_noise>;
+template <typename T, bool has_write_noise>
+using UpdateFunctorPiecewiseStep128 = UpdateFunctorPiecewiseStep<T, 128, has_write_noise>;
 
 #define ADD_KERNELS(GC)                                                                            \
-  v.push_back(                                                                                     \
-      RPU::make_unique<PWUKernelParameterSingleFunctor<T, UpdateFunctorPiecewiseStep<T>, GC>>      \
-          ARGS);                                                                                   \
-  v.push_back(                                                                                     \
-      RPU::make_unique<PWUKernelParameterBatchFunctor<T, UpdateFunctorPiecewiseStep<T>, GC>>       \
-          ARGS);                                                                                   \
-  v.push_back(                                                                                     \
-      RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorPiecewiseStep<T>, GC>> \
-          ARGS);
+  if (this->isProceduralParams()) {                                                                \
+    procedural::NoExtraParamGen gen{};                                                             \
+    addWriteNoiseProceduralFunctorKernels<                                                         \
+        T, UpdateFunctorPiecewiseStep##GC, GC, procedural::NoExtraParamGen>(                       \
+        v, has_wn, gen, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64,     \
+        out_trans, up, par.getName());                                                             \
+  } else {                                                                                         \
+    addWriteNoiseFunctorKernels<T, UpdateFunctorPiecewiseStep##GC, GC>(                            \
+        v, has_wn, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64,          \
+        out_trans, up, par.getName());                                                             \
+  }
 
 template <typename T>
 pwukpvec_t<T> PiecewiseStepRPUDeviceCuda<T>::getUpdateKernels(
@@ -135,6 +119,7 @@ pwukpvec_t<T> PiecewiseStepRPUDeviceCuda<T>::getUpdateKernels(
 
   pwukpvec_t<T> v;
   const auto &par = getPar();
+  const bool has_wn = par.usesPersistentWeight();
 
   switch (gp_count_) {
   case 32:
@@ -152,7 +137,6 @@ pwukpvec_t<T> PiecewiseStepRPUDeviceCuda<T>::getUpdateKernels(
   return v;
 }
 
-#undef ARGS
 #undef ADD_KERNELS
 
 template class PiecewiseStepRPUDeviceCuda<float>;

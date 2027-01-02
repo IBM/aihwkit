@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "procedural_param_gen.h"
 #include "rng.h"
 #include <memory>
 
@@ -113,6 +114,7 @@ public:
   void apply(T *weights, T time_since_last_call, RNG<T> &rng);
 
   void saturate(T *weights, const T *min_bounds, const T *max_bounds);
+  void saturateProcedural(T *weights, const ProceduralBaseParams &bp);
 
   inline bool isActive() const { return active_; };
   inline const T *getNu() const { return nu_.size() != (size_t)size_ ? nullptr : nu_.data(); };

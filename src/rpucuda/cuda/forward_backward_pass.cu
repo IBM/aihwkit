@@ -735,7 +735,7 @@ bool ForwardBackwardPassIOManagedCuda<T>::computeAnalogMV(
         RPU_BUFFER_POS_NEG_OUT, MAX(total_in_size, total_out_size));
 
     T *neg_weights = dev_weights;
-    const T *in_temp = iom.getInBuffer();
+    T *in_temp = iom.getInBuffer();
     T *out_temp = iom.getOutBuffer();
     iom.setInBuffer(pos_neg_buffer_in);
 
@@ -764,6 +764,7 @@ bool ForwardBackwardPassIOManagedCuda<T>::computeAnalogMV(
     RPU::math::elemweightedsum(
         context_, out_temp, total_out_size, pos_neg_buffer_out, (T)1.0, out_temp, (T)1.0);
     bound_success = finalizeOutput(out_values, iom, mv_pars, out_trans, transposed);
+    iom.setInBuffer(in_temp); // might be used again in the next round of the bound management
 
     context_->template releaseSharedBuffer<T>(RPU_BUFFER_POS_NEG_IN);
     context_->template releaseSharedBuffer<T>(RPU_BUFFER_POS_NEG_OUT);
@@ -788,7 +789,7 @@ bool ForwardBackwardPassIOManagedCuda<T>::computeAnalogMV(
         context_->template getSharedBuffer<T>(RPU_BUFFER_POS_NEG_OUT, total_out_size);
 
     T *neg_weights = dev_weights;
-    const T *in_temp = iom.getInBuffer();
+    T *in_temp = iom.getInBuffer();
     T *out_temp = iom.getOutBuffer();
 
     iom.setInBuffer(pos_neg_buffer_in);
@@ -818,6 +819,7 @@ bool ForwardBackwardPassIOManagedCuda<T>::computeAnalogMV(
     //   // add output buffers after IOM
     RPU::math::addWithIterator(
         context_, out_values, pos_neg_buffer_out, pos_neg_buffer_in, total_out_size);
+    iom.setInBuffer(in_temp); // might be used again in the next round of the bound management
 
     context_->template releaseSharedBuffer<T>(RPU_BUFFER_POS_NEG_IN);
     context_->template releaseSharedBuffer<T>(RPU_BUFFER_POS_NEG_OUT);

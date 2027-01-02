@@ -11,7 +11,49 @@
 
 namespace RPU {
 
-template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
+template <typename T, bool has_write_noise = false> struct UpdateFunctorSoftBoundsReferenceMult {
+
+  using CanApplyOne = std::integral_constant<bool, !has_write_noise>;
+
+  // the divisions are costly and thus only done once per weight
+  T slope_down = (T)0.0;
+  T slope_up = (T)0.0;
+
+  __device__ __forceinline__ void prepare(const param4_t &par_4, const T *) {
+    T wmin = par_4.x; // [0]
+    T wmax = par_4.z; // [2]
+    slope_down = (wmin < (T)0.0) ? (T)par_4.y / wmin : (T)0.0;
+    slope_up = (wmax > (T)0.0) ? -(T)par_4.w / wmax : (T)0.0;
+  }
+
+  __device__ __forceinline__ void
+  enterWeight(T &w, const param4_t &, const param2_t &reference_2, const T &) const {
+    w += (T)reference_2.x;
+  }
+
+  __device__ __forceinline__ T
+  getApparentWeight(T w, const param2_t &reference_2, const T &) const {
+    return w - (T)reference_2.x;
+  }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &,
+      const T *,
+      T noise_std_dw,
+      T stoch_z) const {
+    T lin_dw = (negative == 0) ? -(T)par_4.y : (T)par_4.w;
+    T lin_a = (negative == 0) ? slope_down : slope_up;
+    if (has_noise) {
+      w += (lin_a * w + lin_dw) * ((T)1.0 + noise_std_dw * stoch_z);
+    } else {
+      w += lin_a * w + lin_dw;
+    }
+    w = clampBound(w, (T)par_4.x, (T)par_4.z);
+  }
 
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
@@ -23,74 +65,76 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceMult {
       const T *write_noise_std,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     UNUSED(global_params_count); // fixed
 
     T uw_std = *write_noise_std;
-    T wmax = par_4.z; // [2]
-    T wmin = par_4.x; // [0]
-
-    T &w = uw_std > (T)0.0 ? persistent_weight : apparent_weight;
+    const bool use_persistent = uw_std > (T)0.0;
+    // needs to be a copy. With a reference, the weight could not be kept in a register
+    T w = use_persistent ? persistent_weight : apparent_weight;
     T ref = reference_2.x;
-
-    // negative > 0 means going up here ...
-
-    T lin_a = (T)0.0, lin_dw = (T)0.0;
-    if (negative == 0) {
-      lin_dw = -(T)par_4.y; // [1]
-      if (wmin < (T)0.0) {
-        lin_a = -lin_dw / wmin;
-      }
-    } else {
-      lin_dw = (T)par_4.w; // [3]
-      if (wmax > (T)0.0) {
-        lin_a = -lin_dw / wmax;
-      }
-    }
 
     w += ref;
 
-    // n is larger 0 in any case
-    if (n == 1) {
-      if (noise_std_dw > (T)0.0) {
-        T stoch_value = curand_normal(&local_state);
-        stoch_value *= noise_std_dw;
-        w += (lin_a * w + lin_dw) * ((T)1.0 + stoch_value);
-      } else {
-        w += lin_a * w + lin_dw;
-      }
-      w = (w > wmax) ? wmax : w;
-      w = (w < wmin) ? wmin : w;
-    } else {
-      if (noise_std_dw > (T)0.0) {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          T stoch_value = curand_normal(&local_state);
-          stoch_value *= noise_std_dw;
-          w += (lin_a * w + lin_dw) * ((T)1.0 + stoch_value);
-          // better always check both bounds
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      } else {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          w += lin_a * w + lin_dw;
-          // better always check both bounds
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      }
-    }
+    applySamePulses(
+        *this, w, n, negative, par_4, reference_2, write_noise_std, noise_std_dw, local_state);
+
     w -= ref;
 
-    if (uw_std > (T)0.0) {
-      T stoch_value = curand_normal(&local_state);
+    if (use_persistent) {
+      persistent_weight = w;
+      T stoch_value = fastNormal(&local_state);
       apparent_weight = w + uw_std * stoch_value;
+    } else {
+      apparent_weight = w;
     }
   }
 };
 
-template <typename T> struct UpdateFunctorSoftBoundsReferenceAdd {
+template <typename T, bool has_write_noise = false> struct UpdateFunctorSoftBoundsReferenceAdd {
+
+  using CanApplyOne = std::integral_constant<bool, !has_write_noise>;
+
+  // the divisions are costly and thus only done once per weight
+  T slope_down = (T)0.0;
+  T slope_up = (T)0.0;
+
+  __device__ __forceinline__ void prepare(const param4_t &par_4, const T *) {
+    T wmin = par_4.x; // [0]
+    T wmax = par_4.z; // [2]
+    slope_down = (wmin < (T)0.0) ? (T)par_4.y / wmin : (T)0.0;
+    slope_up = (wmax > (T)0.0) ? -(T)par_4.w / wmax : (T)0.0;
+  }
+
+  __device__ __forceinline__ void
+  enterWeight(T &w, const param4_t &, const param2_t &reference_2, const T &) const {
+    w += (T)reference_2.x;
+  }
+
+  __device__ __forceinline__ T
+  getApparentWeight(T w, const param2_t &reference_2, const T &) const {
+    return w - (T)reference_2.x;
+  }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &,
+      const T *,
+      T noise_std_dw,
+      T stoch_z) const {
+    T lin_dw = (negative == 0) ? -(T)par_4.y : (T)par_4.w;
+    T lin_a = (negative == 0) ? slope_down : slope_up;
+    if (has_noise) {
+      w += lin_a * w + lin_dw * ((T)1.0 + noise_std_dw * stoch_z);
+    } else {
+      w += lin_a * w + lin_dw;
+    }
+    w = clampBound(w, (T)par_4.x, (T)par_4.z);
+  }
 
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
@@ -102,72 +146,32 @@ template <typename T> struct UpdateFunctorSoftBoundsReferenceAdd {
       const T *write_noise_std,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     UNUSED(global_params_count); // fixed
 
     T uw_std = *write_noise_std;
-    T &w = uw_std > (T)0.0 ? persistent_weight : apparent_weight;
-    T wmax = par_4.z; // [2]
-    T wmin = par_4.x; // [0]
+    const bool use_persistent = uw_std > (T)0.0;
+    // needs to be a copy. With a reference, the weight could not be kept in a register
+    T w = use_persistent ? persistent_weight : apparent_weight;
     T ref = reference_2.x;
-
-    T lin_a = (T)0.0, lin_dw = (T)0.0;
-    if (negative == 0) {
-      lin_dw = -(T)par_4.y; // [1]
-      if (wmin < (T)0.0) {
-        lin_a = -lin_dw / wmin;
-      }
-    } else {
-      lin_dw = (T)par_4.w; // [3]
-      if (wmax > (T)0.0) {
-        lin_a = -lin_dw / wmax;
-      }
-    }
 
     w += ref;
 
-    // n is larger 0 in any case
-    if (n == 1) {
-      if (noise_std_dw > (T)0.0) {
-        T stoch_value = curand_normal(&local_state);
-        stoch_value *= noise_std_dw;
-        w += lin_a * w + lin_dw * ((T)1.0 + stoch_value);
-      } else {
-        w += lin_a * w + lin_dw;
-      }
-      w = (w > wmax) ? wmax : w;
-      w = (w < wmin) ? wmin : w;
-    } else {
-      if (noise_std_dw > (T)0.0) {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          T stoch_value = curand_normal(&local_state);
-          stoch_value *= noise_std_dw;
-          w += lin_a * w + lin_dw * ((T)1.0 + stoch_value);
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      } else {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          w += lin_a * w + lin_dw;
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      }
-    }
+    applySamePulses(
+        *this, w, n, negative, par_4, reference_2, write_noise_std, noise_std_dw, local_state);
 
     w -= ref;
 
-    if (uw_std > (T)0.0) {
-      T stoch_value = curand_normal(&local_state);
+    if (use_persistent) {
+      persistent_weight = w;
+      T stoch_value = fastNormal(&local_state);
       apparent_weight = w + uw_std * stoch_value;
+    } else {
+      apparent_weight = w;
     }
   }
 };
-
-#define ARGS                                                                                       \
-  (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
-   par.getName())
 
 template <typename T>
 pwukpvec_t<T> SoftBoundsReferenceRPUDeviceCuda<T>::getUpdateKernels(
@@ -175,41 +179,33 @@ pwukpvec_t<T> SoftBoundsReferenceRPUDeviceCuda<T>::getUpdateKernels(
 
   pwukpvec_t<T> v;
   const auto &par = getPar();
+  const bool has_wn = par.usesPersistentWeight();
+  if (this->isProceduralParams()) {
+    procedural::SoftBoundsRefParamGen gen{(float)par.reference_mean, (float)par.reference_std};
+    if (par.mult_noise) {
+      addWriteNoiseProceduralFunctorKernels<
+          T, UpdateFunctorSoftBoundsReferenceMult, 1, procedural::SoftBoundsRefParamGen>(
+          v, has_wn, gen, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64,
+          out_trans, up, par.getName());
+    } else {
+      addWriteNoiseProceduralFunctorKernels<
+          T, UpdateFunctorSoftBoundsReferenceAdd, 1, procedural::SoftBoundsRefParamGen>(
+          v, has_wn, gen, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64,
+          out_trans, up, par.getName());
+    }
+    return v;
+  }
   if (par.mult_noise) {
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterSingleFunctor<T, UpdateFunctorSoftBoundsReferenceMult<T>, 1>> ARGS);
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterBatchFunctor<T, UpdateFunctorSoftBoundsReferenceMult<T>, 1>> ARGS);
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorSoftBoundsReferenceMult<T>, 1>>
-            ARGS);
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<
-            T, UpdateFunctorSoftBoundsReferenceMult<T>, 1>> ARGS);
-
+    addWriteNoiseFunctorKernels<T, UpdateFunctorSoftBoundsReferenceMult, 1>(
+        v, has_wn, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans,
+        up, par.getName());
   } else {
-
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterSingleFunctor<T, UpdateFunctorSoftBoundsReferenceAdd<T>, 1>> ARGS);
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterBatchFunctor<T, UpdateFunctorSoftBoundsReferenceAdd<T>, 1>> ARGS);
-    v.push_back(
-        RPU::make_unique<
-            PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorSoftBoundsReferenceAdd<T>, 1>>
-            ARGS);
-    v.push_back(
-        RPU::make_unique<PWUKernelParameterBatchSharedWeightOutputFunctor<
-            T, UpdateFunctorSoftBoundsReferenceAdd<T>, 1>> ARGS);
+    addWriteNoiseFunctorKernels<T, UpdateFunctorSoftBoundsReferenceAdd, 1>(
+        v, has_wn, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans,
+        up, par.getName());
   }
   return v;
 }
-
-#undef ARGS
 
 template class SoftBoundsReferenceRPUDeviceCuda<float>;
 #ifdef RPU_USE_DOUBLE

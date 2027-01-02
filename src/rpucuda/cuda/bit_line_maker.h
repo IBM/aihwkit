@@ -44,7 +44,10 @@ public:
       const bool d_trans = false,
       const bool out_trans = false,
       const int use_bo64 = 0,
-      const bool implicit_pulses = false);
+      const bool implicit_pulses = false,
+      const bool one_hot_kernel = false,
+      const int wo_batch_start = 0,
+      const int wo_every = 0);
 
   inline int usesBo64() const {
     return (format_ == BLMOutputFormat::BO64 || format_ == BLMOutputFormat::UI32BO64);
@@ -87,9 +90,15 @@ public:
   inline int getCurrentUM() const { return current_um_; };
   inline int getCurrentDNOZ() const { return current_d_sparsity_; };
 
+  /* Position of the one in the first x (or d) vector if all vectors are one-hot, where the position
+     increases by one for each vector. Otherwise -1. */
+  inline int getXOneHotStart() const { return current_x_one_hot_start_; };
+  inline int getDOneHotStart() const { return current_d_one_hot_start_; };
+
   void getFPCounts(T *x_counts, T *d_counts);
   inline T getCurrentLR() const { return current_lr_; };
-  void initializeBLBuffers(int m_batch, int BL, int use_bo64, bool implicit_pulses);
+  void initializeBLBuffers(
+      int m_batch, int BL, int use_bo64, bool implicit_pulses, int bo64_nB = 0);
 
   // helper for debug
   void getCountsDebug(uint32_t *x_counts, uint32_t *d_counts);
@@ -104,7 +113,16 @@ public:
       bool verbose);
 
   UpdateManagementHelper<T> *getUmh() const { return &*umh_; };
+  UpdateManagementHelper<T> *getOrCreateUmh() {
+    if (umh_ == nullptr) {
+      umh_ = RPU::make_unique<UpdateManagementHelper<T>>(context_, x_size_, d_size_);
+    }
+    return &*umh_;
+  };
   void getAverageAbsMax(T &m_x, T &m_d) const;
+  /* The same values without waiting (sum over the batch, number of non-zeros) */
+  void copySumAbsMaxToHost(CudaHostValues<T> &host_values) const;
+  void copyDNozToHost(CudaHostValues<uint32_t> &host_values) const;
   void getAverageLogAbsMax(T &m_x, T &m_d) const;
   void getAbsMax(T &m_x, T &m_d) const;
   void dumpExtra(RPU::state_t &extra, const std::string prefix);
@@ -112,6 +130,18 @@ public:
   T getAverageDSparsity() const;
 
 private:
+  template <typename count_t>
+  inline int getDCountsOffset(const CudaArray<count_t> &dev_counts) const {
+    return dev_counts.getSize() / (x_size_ + d_size_) * x_size_;
+  };
+  template <typename count_t>
+  void splitCountsToHost(
+      std::vector<count_t> &x_counts,
+      std::vector<count_t> &d_counts,
+      const CudaArray<count_t> &dev_counts) const;
+  template <typename count_t>
+  void copyCountsToHost(count_t *dest, const CudaArray<count_t> &dev_counts, bool use_x) const;
+
   CudaContextPtr context_ = nullptr;
   int x_size_ = 0;
   int d_size_ = 0;
@@ -121,11 +151,14 @@ private:
   int current_BL_ = 0;
   T current_lr_ = 0;
   int buffer_m_batch_ = 0;
+  int buffer_nB_ = 0;
   int current_m_batch_ = 0;
   bool current_out_trans_ = false;
   bool current_ublm_ = false;
   bool current_um_ = false;
   bool current_d_sparsity_ = false;
+  int current_x_one_hot_start_ = -1;
+  int current_d_one_hot_start_ = -1;
 
   BLMOutputFormat format_ = BLMOutputFormat::NotSet;
 
@@ -137,10 +170,9 @@ private:
 
   std::unique_ptr<CudaArray<uint32_t>> dev_d_noz_ = nullptr;
 
-  std::unique_ptr<CudaArray<uint32_t>> dev_x_counts_ = nullptr;
-  std::unique_ptr<CudaArray<uint32_t>> dev_d_counts_ = nullptr;
-  std::unique_ptr<CudaArray<uint64_t>> dev_x_counts_bo64_ = nullptr;
-  std::unique_ptr<CudaArray<uint64_t>> dev_d_counts_bo64_ = nullptr;
+  // first all counts of x, then all counts of d, so that both can be set to zero with one call
+  std::unique_ptr<CudaArray<uint32_t>> dev_counts_ = nullptr;
+  std::unique_ptr<CudaArray<uint64_t>> dev_counts_bo64_ = nullptr;
 
   std::unique_ptr<UpdateManagementHelper<T>> umh_ = nullptr;
 };

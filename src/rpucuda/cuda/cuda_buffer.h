@@ -5,15 +5,19 @@
  */
 
 #pragma once
+#include <cuda_runtime.h>
 #include <memory>
 #include <mutex>
 
 #if defined RPU_TORCH_CUDA_BUFFERS
-#include <ATen/ATen.h>
 #define RPU_CUB_NS_QUALIFIER ::cub::
 #endif
 
 namespace RPU {
+
+#if defined RPU_TORCH_CUDA_BUFFERS
+struct TorchBuffer; // holds the at::Tensor, defined in cuda_buffer.cu
+#endif
 
 class CudaContext;
 typedef CudaContext *CudaContextPtr;
@@ -35,6 +39,7 @@ public:
     swap(a.buffer_, b.buffer_);
 #if defined RPU_TORCH_CUDA_BUFFERS
     swap(a.tmp_context_, b.tmp_context_);
+    swap(a.torch_stream_, b.torch_stream_);
 #endif
   }
 
@@ -45,8 +50,9 @@ public:
 
 private:
 #if defined RPU_TORCH_CUDA_BUFFERS
-  at::Tensor buffer_;
+  std::shared_ptr<TorchBuffer> buffer_ = nullptr;
   CudaContextPtr tmp_context_ = nullptr;
+  cudaStream_t torch_stream_ = nullptr; // stream that torch uses for the memory of the buffer
 #else
   std::unique_ptr<CudaArray<T>> buffer_ = nullptr;
 #endif

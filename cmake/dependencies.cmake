@@ -77,12 +77,48 @@ elseif(RPU_BLAS STREQUAL "MKL")
   endif()
   add_compile_definitions(RPU_USE_MKL)
   message(STATUS "MKL include for RPU is ${RPU_DEPENDENCY_LIBS}")
+elseif(RPU_BLAS STREQUAL "Accelerate")
+  if(NOT APPLE)
+    message(FATAL_ERROR "RPU_BLAS=Accelerate is only available on macOS")
+  endif()
+  find_library(ACCELERATE_FRAMEWORK Accelerate)
+  if(NOT ACCELERATE_FRAMEWORK)
+    message(FATAL_ERROR "Could not find the Accelerate framework")
+  endif()
+  message(STATUS "Found Accelerate: ${ACCELERATE_FRAMEWORK}")
+  list(APPEND RPU_DEPENDENCY_LIBS ${ACCELERATE_FRAMEWORK})
+  # ACCELERATE_NEW_LAPACK selects the current CBLAS interface (macOS 13.3+), as
+  # the older one is deprecated.
+  add_compile_definitions(RPU_USE_ACCELERATE ACCELERATE_NEW_LAPACK)
 else()
   message(FATAL_ERROR "Invalid BLAS backend: ${RPU_BLAS}")
 endif()
 
 # Python and pybind11
-find_package(Python3 COMPONENTS Interpreter Development.Module)
+# If only PYTHON_EXECUTABLE is given, FindPython would ignore it and might pick
+# another installed version. Ask it for its real path, as it might be a wrapper
+# script (e.g. of pyenv).
+if(PYTHON_EXECUTABLE AND NOT Python3_EXECUTABLE)
+  execute_process(COMMAND "${PYTHON_EXECUTABLE}" -c "import sys; print(sys.executable)"
+      RESULT_VARIABLE RPU_PYTHON_RESULT
+      OUTPUT_VARIABLE RPU_PYTHON_PATH
+      OUTPUT_STRIP_TRAILING_WHITESPACE)
+  execute_process(COMMAND "${PYTHON_EXECUTABLE}" -c "import sysconfig; print(sysconfig.get_path('include'))"
+      OUTPUT_VARIABLE RPU_PYTHON_INCLUDE_DIR
+      OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(NOT RPU_PYTHON_RESULT EQUAL 0)
+    message(FATAL_ERROR "Could not run the given PYTHON_EXECUTABLE: ${PYTHON_EXECUTABLE}")
+  endif()
+  set(Python3_EXECUTABLE "${RPU_PYTHON_PATH}")
+  # Otherwise, the headers of another version might be left from an earlier run.
+  if(NOT Python3_INCLUDE_DIR AND EXISTS "${RPU_PYTHON_INCLUDE_DIR}/Python.h")
+    set(Python3_INCLUDE_DIR "${RPU_PYTHON_INCLUDE_DIR}")
+  endif()
+  if(NOT Python_EXECUTABLE)
+    set(Python_EXECUTABLE "${RPU_PYTHON_PATH}")
+  endif()
+endif()
+find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
 include_directories(${Python3_INCLUDE_DIRS})  # order matters (before pybind)
 
 set(ignoreMe "${Python3_EXECUTABLE}${Python3_FIND_REGISTRY}${Python3_INCLUDE_DIR}${Python3_NumPy_INCLUDE_DIRS}${Python3_ROOT_DIR}${Python_INCLUDE_DIR}${Python_NumPy_INCLUDE_DIRS}")

@@ -27,14 +27,23 @@ void LinearStepRPUDevice<T>::populate(
   if ((par.ls_reverse_up || par.ls_reverse_down) && !par.ls_mult_noise) {
     RPU_FATAL("Only mulitplicative noise supported with reverse up/down!");
   }
+  if (this->isProceduralParams()) {
+    return;
+  }
+
+  const bool has_up_dtod = par.ls_decrease_up_dtod != (T)0.0;
+  const bool has_down_dtod = par.ls_decrease_down_dtod != (T)0.0;
 
   for (int i = 0; i < this->d_size_; ++i) {
 
     for (int j = 0; j < this->x_size_; ++j) {
 
-      T diff_slope_at_bound_up = par.ls_decrease_up + par.ls_decrease_up_dtod * rng->sampleGauss();
+      T diff_slope_at_bound_up =
+          has_up_dtod ? (par.ls_decrease_up + par.ls_decrease_up_dtod * rng->sampleGauss())
+                      : par.ls_decrease_up;
       T diff_slope_at_bound_down =
-          par.ls_decrease_down + par.ls_decrease_down_dtod * rng->sampleGauss();
+          has_down_dtod ? (par.ls_decrease_down + par.ls_decrease_down_dtod * rng->sampleGauss())
+                        : par.ls_decrease_down;
 
       if (!par.ls_allow_increasing_slope) {
         /* we force the number to be positive when requested [RRAM]*/
@@ -84,6 +93,32 @@ template <typename T> void LinearStepRPUDevice<T>::printDP(int x_count, int d_co
   }
   bool persist_if = getPar().usesPersistentWeight();
 
+  if (this->isProceduralParams()) {
+    const ProceduralBaseParams bp = this->buildProceduralBaseParams();
+    const procedural::LinearStepParamGen gen = this->buildLinearStepParamGen();
+    for (int i = 0; i < d_count; ++i) {
+      for (int j = 0; j < x_count; ++j) {
+        float w_min, sd, w_max, su, slope_down, slope_up, ds, df, rb;
+        gen.generate(bp, i, j, w_min, sd, w_max, su, slope_down, slope_up);
+        procedural::generateBaseAux(bp, i, j, ds, df, rb);
+        std::cout.precision(5);
+        std::cout << i << "," << j << ": ";
+        std::cout << "[<" << w_max << "," << w_min << ">,<" << su << "," << sd << ">,<" << slope_up
+                  << "," << slope_down << ">]";
+        std::cout.precision(10);
+        std::cout << ds << ", ";
+        std::cout.precision(6);
+        std::cout << df << ", " << rb;
+        if (persist_if) {
+          std::cout << ", " << (this->w_persistent_ ? this->w_persistent_[i][j] : (T)0.0);
+        }
+        std::cout << "]";
+      }
+      std::cout << std::endl;
+    }
+    return;
+  }
+
   for (int i = 0; i < d_count; ++i) {
     for (int j = 0; j < x_count; ++j) {
       std::cout.precision(5);
@@ -95,12 +130,12 @@ template <typename T> void LinearStepRPUDevice<T>::printDP(int x_count, int d_co
       std::cout << w_slope_up_[i][j] << ",";
       std::cout << w_slope_down_[i][j] << ">]";
       std::cout.precision(10);
-      std::cout << this->w_decay_scale_[i][j] << ", ";
+      std::cout << (this->w_decay_scale_ ? this->w_decay_scale_[i][j] : (T)1.0) << ", ";
       std::cout.precision(6);
-      std::cout << this->w_diffusion_rate_[i][j] << ", ";
-      std::cout << this->w_reset_bias_[i][j];
+      std::cout << (this->w_diffusion_rate_ ? this->w_diffusion_rate_[i][j] : (T)0.0) << ", ";
+      std::cout << (this->w_reset_bias_ ? this->w_reset_bias_[i][j] : (T)0.0);
       if (persist_if) {
-        std::cout << ", " << this->w_persistent_[i][j];
+        std::cout << ", " << (this->w_persistent_ ? this->w_persistent_[i][j] : (T)0.0);
       }
       std::cout << "]";
     }
@@ -169,17 +204,60 @@ void LinearStepRPUDevice<T>::doSparseUpdate(
     T **weights, int i, const int *x_signed_indices, int x_count, int d_sign, RNG<T> *rng) {
 
   const auto &par = getPar();
+  T *w = par.usesPersistentWeight() ? this->w_persistent_[i] : weights[i];
+  T *w_apparent = weights[i];
+  T write_noise_std = par.getScaledWriteNoise();
+
+  if (this->isProceduralParams()) {
+    const ProceduralBaseParams bp = this->buildProceduralBaseParams();
+    const procedural::LinearStepParamGen gen = this->buildLinearStepParamGen();
+    if (par.ls_mult_noise) {
+      PULSED_UPDATE_W_LOOP(
+          float mn_f;
+          float sd_f;
+          float mx_f;
+          float su_f;
+          float sld_f;
+          float slu_f;
+          gen.generate(bp, i, j, mn_f, sd_f, mx_f, su_f, sld_f, slu_f);
+          T sd = (T)sd_f;
+          T su = (T)su_f;
+          T sld = (T)sld_f;
+          T slu = (T)slu_f;
+          T mn = (T)mn_f;
+          T mx = (T)mx_f;
+          update_once_mult(
+              w[j], w_apparent[j], sign, sd, su, sld, slu, mn, mx, par.dw_min_std, write_noise_std,
+              rng););
+    } else {
+      PULSED_UPDATE_W_LOOP(
+          float mn_f;
+          float sd_f;
+          float mx_f;
+          float su_f;
+          float sld_f;
+          float slu_f;
+          gen.generate(bp, i, j, mn_f, sd_f, mx_f, su_f, sld_f, slu_f);
+          T sd = (T)sd_f;
+          T su = (T)su_f;
+          T sld = (T)sld_f;
+          T slu = (T)slu_f;
+          T mn = (T)mn_f;
+          T mx = (T)mx_f;
+          update_once_add(
+              w[j], w_apparent[j], sign, sd, su, sld, slu, mn, mx, par.dw_min_std, write_noise_std,
+              rng););
+    }
+    return;
+  }
 
   T *scale_down = this->w_scale_down_[i];
   T *scale_up = this->w_scale_up_[i];
   T *slope_down = w_slope_down_[i];
   T *slope_up = w_slope_up_[i];
-  T *w = par.usesPersistentWeight() ? this->w_persistent_[i] : weights[i];
-  T *w_apparent = weights[i];
   T *min_bound = this->w_min_bound_[i];
   T *max_bound = this->w_max_bound_[i];
 
-  T write_noise_std = par.getScaledWriteNoise();
   if (par.ls_mult_noise) {
     PULSED_UPDATE_W_LOOP(update_once_mult(
                              w[j], w_apparent[j], sign, scale_down[j], scale_up[j], slope_down[j],
@@ -197,16 +275,61 @@ template <typename T>
 void LinearStepRPUDevice<T>::doDenseUpdate(T **weights, int *coincidences, RNG<T> *rng) {
 
   const auto &par = getPar();
+  T *w = par.usesPersistentWeight() ? this->w_persistent_[0] : weights[0];
+  T *w_apparent = weights[0];
+  T write_noise_std = par.getScaledWriteNoise();
+
+  if (this->isProceduralParams()) {
+    const ProceduralBaseParams bp = this->buildProceduralBaseParams();
+    const procedural::LinearStepParamGen gen = this->buildLinearStepParamGen();
+    if (par.ls_mult_noise) {
+      PULSED_UPDATE_W_LOOP_DENSE(
+          float mn_f;
+          float sd_f;
+          float mx_f;
+          float su_f;
+          float sld_f;
+          float slu_f;
+          gen.generate(
+              bp, j / this->x_size_, j % this->x_size_, mn_f, sd_f, mx_f, su_f, sld_f, slu_f);
+          T sd = (T)sd_f;
+          T su = (T)su_f;
+          T sld = (T)sld_f;
+          T slu = (T)slu_f;
+          T mn = (T)mn_f;
+          T mx = (T)mx_f;
+          update_once_mult(
+              w[j], w_apparent[j], sign, sd, su, sld, slu, mn, mx, par.dw_min_std, write_noise_std,
+              rng););
+    } else {
+      PULSED_UPDATE_W_LOOP_DENSE(
+          float mn_f;
+          float sd_f;
+          float mx_f;
+          float su_f;
+          float sld_f;
+          float slu_f;
+          gen.generate(
+              bp, j / this->x_size_, j % this->x_size_, mn_f, sd_f, mx_f, su_f, sld_f, slu_f);
+          T sd = (T)sd_f;
+          T su = (T)su_f;
+          T sld = (T)sld_f;
+          T slu = (T)slu_f;
+          T mn = (T)mn_f;
+          T mx = (T)mx_f;
+          update_once_add(
+              w[j], w_apparent[j], sign, sd, su, sld, slu, mn, mx, par.dw_min_std, write_noise_std,
+              rng););
+    }
+    return;
+  }
 
   T *scale_down = this->w_scale_down_[0];
   T *scale_up = this->w_scale_up_[0];
   T *slope_down = w_slope_down_[0];
   T *slope_up = w_slope_up_[0];
-  T *w = par.usesPersistentWeight() ? this->w_persistent_[0] : weights[0];
-  T *w_apparent = weights[0];
   T *min_bound = this->w_min_bound_[0];
   T *max_bound = this->w_max_bound_[0];
-  T write_noise_std = par.getScaledWriteNoise();
 
   if (par.ls_mult_noise) {
     PULSED_UPDATE_W_LOOP_DENSE(update_once_mult(

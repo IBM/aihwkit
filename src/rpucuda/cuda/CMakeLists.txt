@@ -4,6 +4,7 @@
 
 # Simulator main files.
 file(GLOB RPU_GPU_SRCS *.cu)
+list(FILTER RPU_GPU_SRCS EXCLUDE REGEX ".*_test_kernel.cu$")
 set(RPU_GPU_SRCS ${RPU_GPU_SRCS} PARENT_SCOPE)
 
 # Simulator test files.

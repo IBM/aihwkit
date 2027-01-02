@@ -24,7 +24,7 @@ from aihwkit.exceptions import TileError
 from aihwkit.simulator.parameters.mapping import MappingParameter
 from aihwkit.simulator.parameters.base import RPUConfigGeneric
 from aihwkit.simulator.parameters.runtime import RuntimeParameter
-from aihwkit.simulator.parameters.enums import RPUDataType
+from aihwkit.simulator.parameters.enums import ProceduralParamsMode, RPUDataType
 from aihwkit.optim.context import AnalogContext
 
 
@@ -45,6 +45,7 @@ class AnalogTileStateNames:
     WEIGHTS = "analog_tile_weights"
     HIDDEN_PARAMETERS = "analog_tile_hidden_parameters"
     HIDDEN_PARAMETER_NAMES = "analog_tile_hidden_parameter_names"
+    HIDDEN_WEIGHTS = "analog_tile_hidden_weights"
     CLASS = "analog_tile_class"
     LR = "analog_lr"
     SHARED_WEIGHTS = "shared_weights"
@@ -600,6 +601,12 @@ class SimulatorTileWrapper:
         """
         return None
 
+    def get_forward_inp_bound(self) -> Optional[float]:
+        """Helper for getting the input bound to correct the
+        gradients using the AnalogFunction.
+        """
+        return None
+
     def set_verbosity_level(self, verbose: int) -> None:
         """Set the verbosity level.
 
@@ -649,13 +656,24 @@ class SimulatorTileWrapper:
         """
         # Caution: all attributes of the tile will be saved.
         current_dict = self.__dict__.copy()
+        current_dict.pop("_cached_lr_state", None)
+        current_dict.pop("_post_update_rpu_config", None)
+        current_dict.pop("_requires_diffusion", None)
+        current_dict.pop("_requires_decay", None)
 
         if getattr(self, "ignore_analog_state", False):
             return current_dict
 
         SN = AnalogTileStateNames
         current_dict[SN.WEIGHTS] = self.tile.get_weights()
-        current_dict[SN.HIDDEN_PARAMETERS] = self.tile.get_hidden_parameters().data
+        has_procedural = (
+            hasattr(self.tile, "has_procedural_params") and self.tile.has_procedural_params()
+        )
+        if has_procedural:
+            current_dict[SN.HIDDEN_PARAMETERS] = None
+            current_dict[SN.HIDDEN_WEIGHTS] = self.tile.get_hidden_weights()
+        else:
+            current_dict[SN.HIDDEN_PARAMETERS] = self.tile.get_hidden_parameters().data
         current_dict[SN.HIDDEN_PARAMETER_NAMES] = self.tile.get_hidden_parameter_names()
         current_dict[SN.CLASS] = type(self).__name__
         current_dict[SN.LR] = self.tile.get_learning_rate()
@@ -700,6 +718,7 @@ class SimulatorTileWrapper:
 
         # pylint: disable=too-many-locals, too-many-statements, too-many-branches
 
+        extra = None
         if getattr(self, "ignore_analog_state", False) or state.get("ignore_analog_state", False):
             self.__dict__.update(state)
             analog_ctx = self.analog_ctx
@@ -714,12 +733,13 @@ class SimulatorTileWrapper:
 
             hidden_parameters = current_dict.pop(SN.HIDDEN_PARAMETERS)
             hidden_parameters_names = current_dict.pop(SN.HIDDEN_PARAMETER_NAMES, [])
+            hidden_weights = current_dict.pop(SN.HIDDEN_WEIGHTS, None)
             current_dict.pop("analog_alpha_scale", None)  # legacy
             current_dict.pop("image_sizes", None)  # should not be saved
 
             # legacy
             if "non_blocking" not in current_dict:
-                current_dict["non_blocking"] = False
+                current_dict["non_blocking"] = True
 
             # Check for tile mismatch
             rpu_config = current_dict.pop("rpu_config")
@@ -736,6 +756,21 @@ class SimulatorTileWrapper:
 
             self.rpu_config = rpu_config
             self.__dict__.update(current_dict)
+
+            if hidden_parameters is not None and not isinstance(hidden_parameters, Tensor):
+                hidden_parameters = from_numpy(array(hidden_parameters))
+
+            if (
+                hidden_parameters is not None
+                and hidden_parameters.numel() > 0
+                and hasattr(self.rpu_config, "runtime")
+                and hasattr(self.rpu_config.runtime, "procedural_params")
+                and self.rpu_config.runtime.procedural_params != ProceduralParamsMode.OFF
+            ):
+                # Checkpoint carries explicit stored device parameters: switch to OFF mode
+                # before recreating the tile so those exact values are loaded cleanly.
+                self.rpu_config = deepcopy(self.rpu_config)
+                self.rpu_config.runtime.procedural_params = ProceduralParamsMode.OFF
 
             # recreate attributes not saved
             # always first create on CPU
@@ -754,13 +789,36 @@ class SimulatorTileWrapper:
                     "Mismatch with loaded analog state: Hidden parameter structure is unexpected."
                 )
 
-            if not isinstance(hidden_parameters, Tensor):
-                hidden_parameters = from_numpy(array(hidden_parameters))
-            self.tile.set_hidden_parameters(hidden_parameters)
             if not isinstance(weights, Tensor):
                 weights = from_numpy(array(weights))
-            self.tile.set_weights(weights)
-            self._copy_weights_to_shared_tensors(weights)
+
+            cpu_extra = extra
+            if extra is not None and not any(k.startswith("rpu.") for k in extra):
+                # Map CUDA dump_extra device keys ("rpucuda.rpu_device.*") to CPU prefix
+                # ("rpu.rpu_device.*") so procedural seeds and device counters restore cleanly
+                # during tile.cpu() and cross-device checkpoint loading.
+                aliased = {}
+                for key, val in extra.items():
+                    if key.startswith("rpucuda."):
+                        aliased["rpu." + key[len("rpucuda."):]] = val
+                if aliased:
+                    cpu_extra = aliased
+
+            if hidden_parameters is None:
+                # Procedural state: restore seeds before set_weights (for exact procedural bounds),
+                # then restore mutable hidden weights and runtime extra state.
+                if cpu_extra is not None:
+                    self.tile.load_extra(cpu_extra, False)
+                self.tile.set_weights(weights)
+                self._copy_weights_to_shared_tensors(weights)
+                if hidden_weights is not None and hasattr(self.tile, "set_hidden_weights"):
+                    if not isinstance(hidden_weights, Tensor):
+                        hidden_weights = from_numpy(array(hidden_weights))
+                    self.tile.set_hidden_weights(hidden_weights)
+            else:
+                self.tile.set_hidden_parameters(hidden_parameters)
+                self.tile.set_weights(weights)
+                self._copy_weights_to_shared_tensors(weights)
 
             # set_weights() fills the fresh CPU C++ tile from the serialized raw
             # weights. _copy_weights_to_shared_tensors() then makes the Python
@@ -789,8 +847,8 @@ class SimulatorTileWrapper:
             # found. Note that these extra states are only needed for some
             # tiles (compounds) if training needs to be continued without
             # resetting counters etc.)
-            if extra is not None:
-                self.tile.load_extra(extra, False)
+            if cpu_extra is not None:
+                self.tile.load_extra(cpu_extra, False)
 
         # map location should be applied to tensors in state_dict
         self.analog_ctx = AnalogContext(self)
@@ -804,6 +862,12 @@ class SimulatorTileWrapper:
                 #   v.s. FloatingPointTile(RPUCudaSimple<float>(4, 3))
                 # Here we need to manually convert the tile to the corresponding version
                 self.to(to_device)
+                if (
+                    extra is not None
+                    and to_device.type == "cuda"
+                    and any(k.startswith("rpucuda.") for k in extra)
+                ):
+                    self.tile.load_extra(extra, False)
                 # Note: `self.to(to_device)` will rebind the private raw
                 #        analog context backing, so no additional context copy
                 #        is needed.

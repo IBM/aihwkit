@@ -11,6 +11,43 @@
 
 namespace RPU {
 
+// Precomputed unsigned 32-bit strength-reduced division (Granlund-Montgomery, Hacker's Delight
+// Ch. 10). Exact for all 0 <= n < 2^32 and 1 <= divisor < 2^31 without device branches.
+struct FastDiv {
+  uint32_t d = 1u;
+  uint32_t m = 0u;
+  uint32_t sh1 = 0u;
+  uint32_t sh2 = 0u;
+
+  __host__ __device__ __forceinline__ FastDiv() = default;
+  __host__ __device__ __forceinline__ explicit FastDiv(int divisor) {
+    d = (divisor > 0) ? (uint32_t)divisor : 1u;
+    uint32_t l = 0u;
+    while (l < 32u && (1ULL << l) < (uint64_t)d) {
+      l++;
+    }
+    m = (uint32_t)((((1ULL << l) - (uint64_t)d) << 32) / (uint64_t)d) + 1u;
+    sh1 = (l < 1u) ? l : 1u;
+    sh2 = (l > 1u) ? (l - 1u) : 0u;
+  }
+
+  __host__ __device__ __forceinline__ int div(int n) const {
+    const uint32_t un = (uint32_t)n;
+    const uint32_t t =
+#ifdef __CUDA_ARCH__
+        __umulhi(m, un);
+#else
+        (uint32_t)(((uint64_t)m * (uint64_t)un) >> 32);
+#endif
+    return (int)((t + ((un - t) >> sh1)) >> sh2);
+  }
+
+  __host__ __device__ __forceinline__ void divmod(int n, int &q, int &r) const {
+    q = div(n);
+    r = n - q * (int)d;
+  }
+};
+
 struct BatchSkipper {
   explicit BatchSkipper(int skip) : skip_(skip) {};
 
@@ -156,6 +193,20 @@ public:
   int offset_;
 };
 
+template <typename T, typename IterT> struct EyeIterHelper {
+  static inline bool isFastEye(const IterT &, int, bool) { return false; }
+  static inline int getStartOffset(const IterT &) { return 0; }
+};
+
+template <typename T> struct EyeIterHelper<T, EyeInputIterator<T>> {
+  static inline bool isFastEye(const EyeInputIterator<T> &iter, int sz, bool trans) {
+    return !trans && iter.n_ == sz && iter.n_ > 0 && (iter.offset_ % iter.n_) == 0;
+  }
+  static inline int getStartOffset(const EyeInputIterator<T> &iter) {
+    return ((iter.offset_ / iter.n_) % iter.n_ + iter.n_) % iter.n_;
+  }
+};
+
 // Iterators
 template <typename T> class IndexReaderInputIterator {
 
@@ -168,27 +219,27 @@ public:
   typedef std::input_iterator_tag iterator_category;
 
   __host__ __device__ __forceinline__ IndexReaderInputIterator(
-      const T *data, const int *indices, int input_matrix_size, int M, int offset = 0) {
-    data_ = data;
-    M_ = M;                                 // xsize*m_batch [output_matrix_size]
-    input_matrix_size_ = input_matrix_size; // dimension to repmat
-    indices_ = indices;
-    offset_ = offset;
-  }
+      const T *data, const int *indices, int input_matrix_size, int M, int offset = 0)
+      : data_(data), indices_(indices), M_(M), input_matrix_size_(input_matrix_size),
+        offset_(offset), M_div_(M) {}
   __host__ __device__ __forceinline__ T operator[](int idx_in) const {
     int idx = idx_in + offset_;
-    int j = indices_[idx % M_];
-    return (j <= 1) ? (T)j : data_[(j - 2) + idx / M_ * input_matrix_size_];
+    int q, r;
+    M_div_.divmod(idx, q, r);
+    int j = indices_[r];
+    return (j <= 1) ? (T)j : data_[(j - 2) + q * input_matrix_size_];
   }
 
   __host__ __device__ __forceinline__ self_type operator+(int n) const {
-    self_type retval(data_, indices_, input_matrix_size_, M_, offset_ + n);
+    self_type retval(*this);
+    retval.offset_ += n;
     return retval;
   }
 
   const T *data_;
   const int *indices_;
   int M_, input_matrix_size_, offset_;
+  FastDiv M_div_;
 };
 
 template <typename T> class IndexReaderTransInputIterator {
@@ -208,32 +259,44 @@ public:
       int m,
       int M,
       int L,
-      int offset = 0) {
-    data_ = data;
-    M_ = M; // m_batch*[x_]size
-    input_matrix_size_ = input_matrix_size;
-    indices_ = indices;
-    m_ = m; // m_batch
-    L_ = L; // m_batch*dim3
-    offset_ = offset;
-  }
+      int offset = 0)
+      : data_(data), indices_(indices), M_(M), L_(L), m_(m), input_matrix_size_(input_matrix_size),
+        offset_(offset), L_div_(L), m_div_(m), M_div_(M), m_divides_L_(m > 0 && (L % m) == 0) {}
 
   __host__ __device__ __forceinline__ T operator[](int idx_in) const {
-    // here we additioanlly permute 132
+    // here we additionally permute 132
     int idx = idx_in + offset_;
-    int i = (idx % L_) / m_ * M_ + (idx % m_) + idx / L_ * m_;
-    int j = indices_[i % M_];
-    return (j <= 1) ? (T)j : data_[(j - 2) + i / M_ * input_matrix_size_];
+    int idx_div_L, idx_mod_L;
+    L_div_.divmod(idx, idx_div_L, idx_mod_L);
+    int q_m, r_m;
+    m_div_.divmod(idx_mod_L, q_m, r_m);
+    if (!m_divides_L_) {
+      int dummy_q;
+      m_div_.divmod(idx, dummy_q, r_m);
+    }
+    int rem = r_m + idx_div_L * m_;
+    int i_div_M, i_mod_M;
+    if (rem < M_) {
+      i_div_M = q_m;
+      i_mod_M = rem;
+    } else {
+      M_div_.divmod(q_m * M_ + rem, i_div_M, i_mod_M);
+    }
+    int j = indices_[i_mod_M];
+    return (j <= 1) ? (T)j : data_[(j - 2) + i_div_M * input_matrix_size_];
   }
 
   __host__ __device__ __forceinline__ self_type operator+(int n) const {
-    self_type retval(data_, indices_, input_matrix_size_, m_, M_, L_, offset_ + n);
+    self_type retval(*this);
+    retval.offset_ += n;
     return retval;
   }
 
   const T *data_;
   const int *indices_; // need to be T as well...
   int M_, L_, m_, input_matrix_size_, offset_;
+  FastDiv L_div_, m_div_, M_div_;
+  bool m_divides_L_;
 };
 
 template <typename T> class PermuterTransInputIterator {
@@ -247,27 +310,34 @@ public:
   typedef std::input_iterator_tag iterator_category;
 
   __host__ __device__ __forceinline__
-  PermuterTransInputIterator(const T *data, int m, int M, int L, int offset = 0) {
-    data_ = data;
-    M_ = M; // m_batch*[xd_]size // is already for reverse because of output
-    m_ = m; // m_batch
-    L_ = L; // m_batch*dim3
-    offset_ = offset;
-  }
+  PermuterTransInputIterator(const T *data, int m, int M, int L, int offset = 0)
+      : data_(data), M_(M), L_(L), m_(m), offset_(offset), L_div_(L), m_div_(m),
+        m_divides_L_(m > 0 && (L % m) == 0) {}
 
   __host__ __device__ __forceinline__ T operator[](int idx_in) const {
     int idx = idx_in + offset_;
-    int i = (idx % L_) / m_ * M_ + (idx % m_) + idx / L_ * m_;
+    int idx_div_L, idx_mod_L;
+    L_div_.divmod(idx, idx_div_L, idx_mod_L);
+    int q_m, r_m;
+    m_div_.divmod(idx_mod_L, q_m, r_m);
+    if (!m_divides_L_) {
+      int dummy_q;
+      m_div_.divmod(idx, dummy_q, r_m);
+    }
+    int i = q_m * M_ + r_m + idx_div_L * m_;
     return data_[i];
   }
 
   __host__ __device__ __forceinline__ self_type operator+(int n) const {
-    self_type retval(data_, m_, M_, L_, offset_ + n);
+    self_type retval(*this);
+    retval.offset_ += n;
     return retval;
   }
 
   const T *data_;
   int M_, L_, m_, offset_;
+  FastDiv L_div_, m_div_;
+  bool m_divides_L_;
 };
 
 template <typename T> class PermuterTransOutputIterator {
@@ -286,20 +356,27 @@ private:
   };
 
 public:
-  __host__ __device__ __forceinline__ PermuterTransOutputIterator(T *data, int m, int M, int L) {
-    data_ = data;
-    M_ = M; // m_batch*[xd_]size // is already for reverse because of output
-    m_ = m; // m_batch
-    L_ = L; // m_batch*dim3
-  }
+  __host__ __device__ __forceinline__ PermuterTransOutputIterator(T *data, int m, int M, int L)
+      : data_(data), M_(M), L_(L), m_(m), L_div_(L), m_div_(m),
+        m_divides_L_(m > 0 && (L % m) == 0) {}
 
   __host__ __device__ __forceinline__ Reference operator[](int idx) const {
-    int i = (idx % L_) / m_ * M_ + (idx % m_) + idx / L_ * m_;
+    int idx_div_L, idx_mod_L;
+    L_div_.divmod(idx, idx_div_L, idx_mod_L);
+    int q_m, r_m;
+    m_div_.divmod(idx_mod_L, q_m, r_m);
+    if (!m_divides_L_) {
+      int dummy_q;
+      m_div_.divmod(idx, dummy_q, r_m);
+    }
+    int i = q_m * M_ + r_m + idx_div_L * m_;
     return Reference(data_ + i);
   }
 
   T *data_;
   int M_, L_, m_;
+  FastDiv L_div_, m_div_;
+  bool m_divides_L_;
 };
 
 template <typename T> class IndexReaderOutputIterator {
@@ -320,26 +397,24 @@ private:
 
 public:
   __host__ __device__ __forceinline__
-  IndexReaderOutputIterator(T *data, const int *indices, int output_matrix_size, int M) {
-    data_ = data;
-    M_ = M;
-    output_matrix_size_ = output_matrix_size;
-    indices_ = indices;
-  }
+  IndexReaderOutputIterator(T *data, const int *indices, int output_matrix_size, int M)
+      : data_(data), indices_(indices), M_(M), output_matrix_size_(output_matrix_size), M_div_(M) {}
 
   __host__ __device__ __forceinline__ Reference operator[](int idx_in) const {
 
-    int idx = idx_in;
-    int j = indices_[idx % M_];
+    int q, r;
+    M_div_.divmod(idx_in, q, r);
+    int j = indices_[r];
     if (j <= 1)
       return Reference(nullptr);
     else
-      return Reference(data_ + ((j - 2) + idx / M_ * output_matrix_size_));
+      return Reference(data_ + ((j - 2) + q * output_matrix_size_));
   }
 
   T *data_;
   const int *indices_;
   int M_, output_matrix_size_;
+  FastDiv M_div_;
 };
 
 template <typename T> class IndexReaderTransOutputIterator {
@@ -360,30 +435,43 @@ private:
 
 public:
   __host__ __device__ __forceinline__ IndexReaderTransOutputIterator(
-      T *data, const int *indices, int output_matrix_size, int m, int M, int L) {
-    data_ = data;
-    M_ = M; // m_batch*[x_]size
-    output_matrix_size_ = output_matrix_size;
-    indices_ = indices;
-    m_ = m; // m_batch
-    L_ = L; // m_batch*dim3
-  }
+      T *data, const int *indices, int output_matrix_size, int m, int M, int L)
+      : data_(data), indices_(indices), M_(M), L_(L), m_(m),
+        output_matrix_size_(output_matrix_size), L_div_(L), m_div_(m), M_div_(M),
+        m_divides_L_(m > 0 && (L % m) == 0) {}
 
   __host__ __device__ __forceinline__ Reference operator[](int idx_in) const {
 
     // here we additionally permute 132
     int idx = idx_in;
-    int i = (idx % L_) / m_ * M_ + (idx % m_) + idx / L_ * m_;
-    int j = indices_[i % M_];
+    int idx_div_L, idx_mod_L;
+    L_div_.divmod(idx, idx_div_L, idx_mod_L);
+    int q_m, r_m;
+    m_div_.divmod(idx_mod_L, q_m, r_m);
+    if (!m_divides_L_) {
+      int dummy_q;
+      m_div_.divmod(idx, dummy_q, r_m);
+    }
+    int rem = r_m + idx_div_L * m_;
+    int i_div_M, i_mod_M;
+    if (rem < M_) {
+      i_div_M = q_m;
+      i_mod_M = rem;
+    } else {
+      M_div_.divmod(q_m * M_ + rem, i_div_M, i_mod_M);
+    }
+    int j = indices_[i_mod_M];
     if (j <= 1)
       return Reference(nullptr);
     else
-      return Reference(data_ + ((j - 2) + i / M_ * output_matrix_size_));
+      return Reference(data_ + ((j - 2) + i_div_M * output_matrix_size_));
   }
 
   T *data_;
   const int *indices_;
   int M_, L_, m_, output_matrix_size_;
+  FastDiv L_div_, m_div_, M_div_;
+  bool m_divides_L_;
 };
 
 // *****  batch slice iterator

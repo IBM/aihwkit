@@ -50,11 +50,12 @@ BUILD_PULSED_DEVICE_META_PARAMETER(
     T z = (T)2.0 * w / (this->w_max - this->w_min) * es_a + es_b;
     T dw_down = scale_down * MAX((T)1.0 - (T)es_A_down * (T)expf((es_gamma_down * (-z))), (T)0.0);
     T dw_up = scale_up * MAX((T)1.0 - (T)es_A_up * (T)expf((es_gamma_up * z)), (T)0.0);
-    T weight_granularity = MAX((dw_down + dw_down) / (T)2.0, (T)0.0);
+    T weight_granularity = MAX((dw_up + dw_down) / (T)2.0, (T)0.0);
     return weight_granularity > (T)0.0 ? weight_granularity : this->dw_min;
     ,
     /*add */
     bool implementsWriteNoise() const override { return true; };
+    bool supportsProceduralParams() const override { return true; };
     inline bool hasComplexNoise() const {
       return (
           (this->dw_min_std > (T)0.0) && (dw_min_std_slope != (T)0.0 || dw_min_std_add != (T)0.0));

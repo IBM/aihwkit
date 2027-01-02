@@ -81,7 +81,7 @@ class CustomSimulatorTile(SimulatorTile, Module):
         Raises:
             TileError: in case transposed input / output or bias is requested
         """
-        if bias or in_trans or out_trans or non_blocking:
+        if bias or in_trans or out_trans:
             raise TileError("transposed inputs or analog bias not supported")
 
         return AnalogMVM.matmul(self._analog_weight, x_input, self._fwd_io, False)  # type: ignore
@@ -102,7 +102,7 @@ class CustomSimulatorTile(SimulatorTile, Module):
         Raises:
             TileError: in case transposed input / output or bias is requested
         """
-        if bias or in_trans or out_trans or non_blocking:
+        if bias or in_trans or out_trans:
             raise TileError("transposed inputs or analog bias not supported")
 
         return AnalogMVM.matmul(self._analog_weight, d_input, self._bwd_io, True)  # type: ignore
@@ -124,7 +124,7 @@ class CustomSimulatorTile(SimulatorTile, Module):
         Raises:
             TileError: in case transposed input / output or bias is requested
         """
-        if bias or in_trans or out_trans or non_blocking:
+        if bias or in_trans or out_trans:
             raise TileError("transposed inputs or analog bias not supported")
 
         delta_w = d_input.view(-1, d_input.size(-1)).T @ x_input.view(-1, x_input.size(-1))

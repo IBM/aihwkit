@@ -62,7 +62,6 @@ protected:
       T *dev_weights,
       const T lr,
       int i_row_start,
-      const T *transfer_vec,
       const int n_vec,
       const bool trans) override;
 

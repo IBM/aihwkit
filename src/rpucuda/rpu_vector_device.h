@@ -70,6 +70,13 @@ template <typename T> struct VectorRPUDeviceMetaParameter : PulsedRPUDeviceMetaP
     return new VectorRPUDeviceMetaParameter<T>(*this);
   };
   DeviceUpdateType implements() const override { return DeviceUpdateType::Vector; };
+  void setProceduralParamsMode(ProceduralParamsMode mode) override {
+    for (auto &par : vec_par) {
+      if (par) {
+        par->setProceduralParamsMode(mode);
+      }
+    }
+  }
 
   /* this is for convenient access in case all pars are Pulsed. Will
    return runtime error if this is not the case though */
@@ -159,11 +166,20 @@ public:
   void getDeviceParameter(T **weights, std::vector<T *> &data_ptrs) override;
   void setDeviceParameter(T **out_weights, const std::vector<T *> &data_ptrs) override;
   int getHiddenWeightsCount() const override;
+  std::vector<T> getHiddenWeightsData() const override;
   void setHiddenWeights(const std::vector<T> &data) override;
   int getHiddenUpdateIdx() const override;
   void setHiddenUpdateIdx(int idx) override;
   void dumpExtra(RPU::state_t &extra, const std::string prefix) override;
   void loadExtra(const RPU::state_t &extra, const std::string prefix, bool strict) override;
+  bool hasProceduralParams() const override {
+    for (const auto &dev : rpu_device_vec_) {
+      if (dev && dev->hasProceduralParams()) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   void printDP(int x_count, int d_count) const override;
   void printToStream(std::stringstream &ss) const override { this->getPar().printToStream(ss); };

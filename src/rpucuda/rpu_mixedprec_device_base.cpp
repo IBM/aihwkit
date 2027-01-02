@@ -403,6 +403,15 @@ template <typename T> int MixedPrecRPUDeviceBase<T>::getHiddenWeightsCount() con
   return rpu_device_->getHiddenWeightsCount() + 1;
 }
 
+template <typename T> std::vector<T> MixedPrecRPUDeviceBase<T>::getHiddenWeightsData() const {
+  CHECK_RPU_DEVICE_INIT;
+  std::vector<T> data = rpu_device_->getHiddenWeightsData();
+  std::vector<T> chi(this->size_);
+  getChi(chi.data());
+  data.insert(data.end(), chi.begin(), chi.end());
+  return data;
+}
+
 template <typename T> void MixedPrecRPUDeviceBase<T>::setHiddenWeights(const std::vector<T> &data) {
   /* hidden weights are expected in the usual row-major format (first x_size then d_size)*/
 

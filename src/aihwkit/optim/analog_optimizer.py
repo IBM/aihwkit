@@ -7,13 +7,23 @@
 """Analog-aware inference optimizer."""
 
 from types import new_class
-from typing import Any, Callable, Dict, Optional, Type
+from typing import Any, Callable, Dict, List, Optional, Type
 
-from torch import cat
+from torch import Tensor, cat
 from torch.optim import Optimizer, SGD, Adam
 from torch.autograd import no_grad
 
 from aihwkit.optim.context import AnalogContext
+
+
+def combine_inputs(inputs: List[Tensor], trans: bool) -> Tensor:
+    """Concatenate along the batch dimension, without a copy if there is only one.
+
+    The result is always contiguous.
+    """
+    if len(inputs) == 1:
+        return inputs[0].contiguous()
+    return cat(inputs, dim=-1 if trans else 0)
 
 
 class AnalogOptimizerMixin:
@@ -122,11 +132,9 @@ class AnalogOptimizerMixin:
                                 ),
                             )
                     else:
-                        x_input = cat(
-                            analog_ctx.analog_input, axis=-1 if analog_tile.in_trans else 0
-                        )
-                        d_input = cat(
-                            analog_ctx.analog_grad_output, axis=-1 if analog_tile.out_trans else 0
+                        x_input = combine_inputs(analog_ctx.analog_input, analog_tile.in_trans)
+                        d_input = combine_inputs(
+                            analog_ctx.analog_grad_output, analog_tile.out_trans
                         )
                         analog_tile.update(
                             x_input.to(analog_tile.device) if runtime.offload_input else x_input,

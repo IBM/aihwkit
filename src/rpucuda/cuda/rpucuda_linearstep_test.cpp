@@ -144,7 +144,7 @@ public:
 };
 
 // types
-INSTANTIATE_TEST_CASE_P(MultAddTest, RPUCudaLinearStepTestFixture, ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(MultAddTest, RPUCudaLinearStepTestFixture, ::testing::Bool());
 
 #define RPU_TEST_UPDATE(CUFUN, FUN, NLOOP)                                                         \
   this->context->synchronizeDevice();                                                              \

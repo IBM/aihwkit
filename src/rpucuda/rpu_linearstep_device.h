@@ -61,7 +61,8 @@ BUILD_PULSED_DEVICE_META_PARAMETER(
     return this->dw_min;
     ,
     /*Add*/
-    bool implementsWriteNoise() const override { return true; };);
+    bool implementsWriteNoise() const override { return true; };
+    bool supportsProceduralParams() const override { return true; };);
 
 /*SoftBounds is essentially a specific LinearStep device. It will
   create one. Careful though, one could in principle  set the ls parameters
@@ -162,9 +163,28 @@ template <typename T> class LinearStepRPUDevice : public PulsedRPUDevice<T> {
       int n_prev = (int)names.size();
       int size = this->x_size_ * this->d_size_;
 
-      for (int i = 0; i < size; ++i) {
-        data_ptrs[n_prev][i] = w_slope_up_[0][i];
-        data_ptrs[n_prev + 1][i] = w_slope_down_[0][i];
+      if (this->isProceduralParams()) {
+        const ProceduralBaseParams bp = this->buildProceduralBaseParams();
+        const procedural::LinearStepParamGen gen = this->buildLinearStepParamGen();
+        for (int d_idx = 0; d_idx < this->d_size_; ++d_idx) {
+          const int row_off = d_idx * this->x_size_;
+          for (int x_idx = 0; x_idx < this->x_size_; ++x_idx) {
+            float w_min;
+            float sd;
+            float w_max;
+            float su;
+            float slope_down;
+            float slope_up;
+            gen.generate(bp, d_idx, x_idx, w_min, sd, w_max, su, slope_down, slope_up);
+            data_ptrs[n_prev][row_off + x_idx] = (T)slope_up;
+            data_ptrs[n_prev + 1][row_off + x_idx] = (T)slope_down;
+          }
+        }
+      } else {
+        for (int i = 0; i < size; ++i) {
+          data_ptrs[n_prev][i] = w_slope_up_[0][i];
+          data_ptrs[n_prev + 1][i] = w_slope_down_[0][i];
+        }
       },
       /* vec2dp body*/
       int n_prev = (int)names.size();
@@ -190,6 +210,30 @@ template <typename T> class LinearStepRPUDevice : public PulsedRPUDevice<T> {
 
   inline T **getSlopeUp() const { return w_slope_up_; };
   inline T **getSlopeDown() const { return w_slope_down_; };
+  procedural::LinearStepParamGen buildLinearStepParamGen() const {
+    const auto &par = getPar();
+    procedural::LinearStepParamGen gen;
+    gen.ls_decrease_up = (float)par.ls_decrease_up;
+    gen.ls_decrease_down = (float)par.ls_decrease_down;
+    gen.ls_decrease_up_dtod = (float)par.ls_decrease_up_dtod;
+    gen.ls_decrease_down_dtod = (float)par.ls_decrease_down_dtod;
+    gen.ls_reverse_offset = (float)par.ls_reverse_offset;
+    uint32_t f = 0u;
+    if (par.ls_allow_increasing_slope) {
+      f |= procedural::LinearStepParamGen::kAllowIncSlope;
+    }
+    if (par.ls_mean_bound_reference) {
+      f |= procedural::LinearStepParamGen::kMeanBoundRef;
+    }
+    if (par.ls_reverse_up) {
+      f |= procedural::LinearStepParamGen::kReverseUp;
+    }
+    if (par.ls_reverse_down) {
+      f |= procedural::LinearStepParamGen::kReverseDown;
+    }
+    gen.ls_flags = f;
+    return gen;
+  }
 
   void doSparseUpdate(
       T **weights, int i, const int *x_signed_indices, int x_count, int d_sign, RNG<T> *rng)

@@ -207,6 +207,12 @@ class AnalogTile(TileModule, TileWithPeriphery, RPUCudaSimulatorTileWrapper):
 
         meta_parameter = rpu_config.as_bindings()
         device_parameter = rpu_config.device.as_bindings(self.get_data_type())
+        if hasattr(rpu_config, "runtime") and hasattr(
+            device_parameter, "set_procedural_params_mode"
+        ):
+            device_parameter.set_procedural_params_mode(
+                rpu_config.runtime.get_procedural_params_binding()
+            )
 
         return meta_parameter.create_array(x_size, d_size, device_parameter)
 
@@ -268,6 +274,12 @@ class AnalogTileWithoutPeriphery(TileModule, BaseTile, RPUCudaSimulatorTileWrapp
 
         meta_parameter = rpu_config.as_bindings()
         device_parameter = rpu_config.device.as_bindings(self.get_data_type())
+        if hasattr(rpu_config, "runtime") and hasattr(
+            device_parameter, "set_procedural_params_mode"
+        ):
+            device_parameter.set_procedural_params_mode(
+                rpu_config.runtime.get_procedural_params_binding()
+            )
 
         return meta_parameter.create_array(x_size, d_size, device_parameter)
 
@@ -332,7 +344,10 @@ class AnalogTileWithoutPeriphery(TileModule, BaseTile, RPUCudaSimulatorTileWrapp
             learning_rate: the desired learning rate.
         """
         if learning_rate is not None:
-            self.tile.set_learning_rate(learning_rate)
+            cached = getattr(self, "_cached_lr_state", None)
+            if cached is None or cached[0] is not self.tile or cached[1] != learning_rate:
+                self.tile.set_learning_rate(learning_rate)
+                self._cached_lr_state = (self.tile, learning_rate)
 
     def get_learning_rate(self) -> float:
         """Return the tile learning rate.

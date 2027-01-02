@@ -56,6 +56,11 @@ public:
   std::vector<T> getHiddenWeights() const override;
 
 protected:
+  void readAndUpdateWeightOutputs(
+      const ChoppedWeightOutput<T> &cwo,
+      const T lr,
+      const PulsedUpdateMetaParameter<T> &up) override;
+
   std::vector<std::unique_ptr<CudaArray<T>>> transfer_buffer_vec_;
 };
 

@@ -266,6 +266,7 @@ TransferRPUDevice<T>::TransferRPUDevice(const TransferRPUDevice<T> &other)
 
   current_slice_indices_ = other.current_slice_indices_;
   transfer_vecs_ = other.transfer_vecs_;
+  has_one_hot_transfer_vecs_ = other.has_one_hot_transfer_vecs_;
   transfer_every_ = other.transfer_every_;
   fully_hidden_ = other.fully_hidden_;
   last_weight_ = other.last_weight_;
@@ -293,6 +294,7 @@ TransferRPUDevice<T> &TransferRPUDevice<T>::operator=(TransferRPUDevice<T> &&oth
 
   current_slice_indices_ = std::move(other.current_slice_indices_);
   transfer_vecs_ = std::move(other.transfer_vecs_);
+  has_one_hot_transfer_vecs_ = other.has_one_hot_transfer_vecs_;
   transfer_every_ = std::move(other.transfer_every_);
   transfer_fb_pass_ = std::move(other.transfer_fb_pass_);
   transfer_pwu_ = std::move(other.transfer_pwu_);
@@ -305,19 +307,34 @@ TransferRPUDevice<T> &TransferRPUDevice<T>::operator=(TransferRPUDevice<T> &&oth
 template <typename T> void TransferRPUDevice<T>::setTransferVecs(const T *transfer_vecs) {
   size_t in_size = getPar().getInSize();
 
-  transfer_vecs_.resize(in_size * in_size); //!!  square matrix
-  std::fill(transfer_vecs_.begin(), transfer_vecs_.end(), (T)0.0);
-
   if (transfer_vecs == nullptr) {
-    // initialize transfer vectors with unit vectors. This might be overridden
-    for (size_t i = 0; i < transfer_vecs_.size(); i += in_size + 1) {
-      transfer_vecs_[i] = 1.0;
+    // Implicit one-hot identity transfer vectors: avoid allocating an in_size x in_size matrix.
+    transfer_vecs_.clear();
+    transfer_vecs_.shrink_to_fit();
+    has_one_hot_transfer_vecs_ = true;
+    return;
+  }
+
+  // Caution: No size check!
+  bool is_eye = true;
+  for (size_t i = 0; i < in_size && is_eye; i++) {
+    for (size_t j = 0; j < in_size; j++) {
+      if (transfer_vecs[i * in_size + j] != ((i == j) ? (T)1.0 : (T)0.0)) {
+        is_eye = false;
+        break;
+      }
     }
+  }
+  if (is_eye) {
+    transfer_vecs_.clear();
+    transfer_vecs_.shrink_to_fit();
+    has_one_hot_transfer_vecs_ = true;
   } else {
-    // Caution: No size check!
+    transfer_vecs_.resize(in_size * in_size); //!!  square matrix
     for (size_t i = 0; i < transfer_vecs_.size(); i++) {
       transfer_vecs_[i] = transfer_vecs[i];
     }
+    has_one_hot_transfer_vecs_ = false;
   }
 }
 
@@ -487,29 +504,50 @@ void TransferRPUDevice<T>::transfer(
     i_slice = MAX(MIN((int)floorf((float)this->rw_rng_.sampleUniform() * in_size), in_size - 1), 0);
   }
 
-  // transfer_vecs_ is always in_size-major (that is trans==false)
-  T *tvec = &transfer_vecs_[0] + (size_t)(i_slice * in_size);
   int n_rest = in_size - i_slice;
 
   T lr = par.getTransferLR(to_device_idx, from_device_idx, current_lr);
 
   int n_transfer = MIN(par.n_reads_per_transfer, in_size);
 
-  if (n_rest < n_transfer) {
-    // rest
-
-    readAndUpdate(
-        to_device_idx, from_device_idx, lr, tvec, n_rest, par.with_reset_prob, i_slice,
-        m_batch_info);
-    // from beginning
-    readAndUpdate(
-        to_device_idx, from_device_idx, lr, &transfer_vecs_[0], n_transfer - n_rest,
-        par.with_reset_prob, 0, m_batch_info);
-
+  if (has_one_hot_transfer_vecs_) {
+    auto run_one_hot_slice = [&](int slice_start, int n_vec) {
+      if (n_vec <= 0) {
+        return;
+      }
+      one_hot_transfer_vec_.assign((size_t)n_vec * in_size, (T)0.0);
+      for (int i = 0; i < n_vec; i++) {
+        one_hot_transfer_vec_[(size_t)i * in_size + (slice_start + i)] = (T)1.0;
+      }
+      readAndUpdate(
+          to_device_idx, from_device_idx, lr, one_hot_transfer_vec_.data(), n_vec,
+          par.with_reset_prob, slice_start, m_batch_info);
+    };
+    if (n_rest < n_transfer) {
+      run_one_hot_slice(i_slice, n_rest);
+      run_one_hot_slice(0, n_transfer - n_rest);
+    } else {
+      run_one_hot_slice(i_slice, n_transfer);
+    }
   } else {
-    readAndUpdate(
-        to_device_idx, from_device_idx, lr, tvec, n_transfer, par.with_reset_prob, i_slice,
-        m_batch_info);
+    // transfer_vecs_ is always in_size-major (that is trans==false)
+    T *tvec = &transfer_vecs_[0] + (size_t)i_slice * in_size;
+
+    if (n_rest < n_transfer) {
+      // rest
+      readAndUpdate(
+          to_device_idx, from_device_idx, lr, tvec, n_rest, par.with_reset_prob, i_slice,
+          m_batch_info);
+      // from beginning
+      readAndUpdate(
+          to_device_idx, from_device_idx, lr, &transfer_vecs_[0], n_transfer - n_rest,
+          par.with_reset_prob, 0, m_batch_info);
+
+    } else {
+      readAndUpdate(
+          to_device_idx, from_device_idx, lr, tvec, n_transfer, par.with_reset_prob, i_slice,
+          m_batch_info);
+    }
   }
 
   current_slice_indices_[from_device_idx] = (i_slice + n_transfer) % in_size;
@@ -698,6 +736,17 @@ void TransferRPUDevice<T>::loadExtra(
   RPU::load(state, "current_slice_indices", current_slice_indices_, strict);
   if (state.count("transfer_vecs")) {
     RPU::load(state, "transfer_vecs", transfer_vecs_, strict);
+    if (!transfer_vecs_.empty()) {
+      const size_t in_size = getPar().getInSize();
+      if (transfer_vecs_.size() == in_size * in_size) {
+        std::vector<T> loaded = std::move(transfer_vecs_);
+        setTransferVecs(loaded.data());
+      } else {
+        has_one_hot_transfer_vecs_ = false;
+      }
+    } else {
+      has_one_hot_transfer_vecs_ = true;
+    }
   }
   if (state.count("transfer_every")) {
     RPU::load(state, "transfer_every", transfer_every_, strict);

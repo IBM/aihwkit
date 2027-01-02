@@ -156,10 +156,10 @@ void BufferedTransferRPUDevice<T>::readAndUpdate(
     return;
   }
 
-  this->transfer_tmp_.resize(this->d_size_);
   const auto &par = getPar();
   int in_size = par.getInSize();
   int out_size = par.getOutSize();
+  this->transfer_tmp_.resize(out_size);
 
   T weight_granularity = this->rpu_device_vec_[to_device_idx]->getWeightGranularity();
   T buffer_granularity = par.thres_scale * weight_granularity;
@@ -256,6 +256,20 @@ template <typename T> int BufferedTransferRPUDevice<T>::getHiddenWeightsCount() 
   }
   int m = TransferRPUDevice<T>::getHiddenWeightsCount();
   return m + this->n_devices_ - 1;
+}
+
+template <typename T> std::vector<T> BufferedTransferRPUDevice<T>::getHiddenWeightsData() const {
+  if (!this->n_devices_) {
+    return std::vector<T>();
+  }
+  std::vector<T> data = TransferRPUDevice<T>::getHiddenWeightsData();
+  const size_t size = (size_t)this->size_;
+  const size_t add_n = (size_t)this->n_devices_ - 1;
+  data.reserve(data.size() + add_n * size);
+  for (size_t k = 0; k < add_n; ++k) {
+    data.insert(data.end(), transfer_buffer_vec_[k].begin(), transfer_buffer_vec_[k].end());
+  }
+  return data;
 }
 
 template <typename T>

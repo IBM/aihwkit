@@ -63,6 +63,7 @@ public:
       const bool d_trans,
       const T beta = (T)1.0);
   void setVerbosityLevel(int level) { verbose_ = level; };
+  inline BitLineMaker<T> *getBlm() const { return blm_.get(); };
   void dumpExtra(RPU::state_t &extra, const std::string prefix);
   void loadExtra(const RPU::state_t &extra, const std::string prefix, bool strict);
 
@@ -71,7 +72,8 @@ private:
   pwukpvec_t<T> getValidUpdateKernels(
       PulsedRPUDeviceCudaBase<T> *rpucuda_device,
       int m_batch,
-      const PulsedUpdateMetaParameter<T> &up);
+      const PulsedUpdateMetaParameter<T> &up,
+      int one_hot_size); // size of the one-hot vectors (x or d), zero if there are none
 
   template <typename InputIteratorT>
   const T *copyIterator2Buffer(InputIteratorT vec, T *buffer, int size);
@@ -113,6 +115,9 @@ private:
   // that are only valid for small batches (e.g. SingleFunctor, which has no
   // inner batch loop) from being silently reused for larger batches.
   int tuned_m_batch_ = 0;
+  // whether the current kernels are for one-hot vectors
+  int one_hot_size_ = 0;
+  bool is_procedural_ = false;
   bool is_async_update_ = false;
   int verbose_ = 0;
   DeviceUpdateType update_type_ = DeviceUpdateType::Undefined;

@@ -24,25 +24,46 @@ namespace {
 template <typename T> __forceinline__ __device__ T atomicMaxFP(T *addr, T value);
 
 template <> __forceinline__ __device__ float atomicMaxFP(float *addr, float value) {
+  if (*addr >= value) {
+    return *addr;
+  }
   int *address_as_i = (int *)addr;
   int old = *address_as_i, assumed;
-  do {
+  while (__int_as_float(old) < value) {
     assumed = old;
-    old =
-        ::atomicCAS(address_as_i, assumed, __float_as_int(::fmaxf(value, __int_as_float(assumed))));
-  } while (assumed != old);
+    old = ::atomicCAS(address_as_i, assumed, __float_as_int(value));
+    if (assumed == old) {
+      break;
+    }
+  }
   return __int_as_float(old);
+}
+
+template <typename T> __forceinline__ __device__ void atomicMaxNonNegFP(T *addr, T value) {
+  atomicMaxFP(addr, value);
+}
+
+template <> __forceinline__ __device__ void atomicMaxNonNegFP<float>(float *addr, float value) {
+  // For non-negative IEEE-754 floats (>= +0.0f), bit representation matches int ordering.
+  if (value > 0.0f && *addr < value) {
+    ::atomicMax((int *)addr, __float_as_int(value));
+  }
 }
 
 #ifdef RPU_USE_DOUBLE
 template <> __forceinline__ __device__ double atomicMaxFP(double *addr, double value) {
+  if (*addr >= value) {
+    return *addr;
+  }
   unsigned long long int *address_as_i = (unsigned long long int *)addr;
   unsigned long long int old = *address_as_i, assumed;
-  do {
+  while (__longlong_as_double(old) < value) {
     assumed = old;
-    old = ::atomicCAS(
-        address_as_i, assumed, __double_as_longlong(::fmax(value, __longlong_as_double(assumed))));
-  } while (assumed != old);
+    old = ::atomicCAS(address_as_i, assumed, __double_as_longlong(value));
+    if (assumed == old) {
+      break;
+    }
+  }
   return __longlong_as_double(old);
 }
 #endif
@@ -50,29 +71,91 @@ template <> __forceinline__ __device__ double atomicMaxFP(double *addr, double v
 #ifdef RPU_USE_FP16
 #ifdef RPU_BFLOAT_AS_FP16
 template <> __forceinline__ __device__ half_t atomicMaxFP(half_t *addr, half_t value) {
-  short *address_as_i = (short *)addr;
-  short old = *address_as_i, assumed;
-  do {
+  if (*addr >= value) {
+    return *addr;
+  }
+  unsigned short *address_as_i = (unsigned short *)addr;
+  unsigned short old = *address_as_i, assumed;
+  while (__short_as_bfloat16(old) < value) {
     assumed = old;
-    old = ::atomicCAS(
-        address_as_i, assumed, __bfloat16_as_short(::fmaxf(value, __short_as_bfloat16(assumed))));
-  } while (assumed != old);
+    old = ::atomicCAS(address_as_i, assumed, __bfloat16_as_short(value));
+    if (assumed == old) {
+      break;
+    }
+  }
   return __short_as_bfloat16(old);
 }
 #else
 template <> __forceinline__ __device__ half_t atomicMaxFP(half_t *addr, half_t value) {
-  short *address_as_i = (short *)addr;
-  short old = *address_as_i, assumed;
-  do {
+  if (*addr >= value) {
+    return *addr;
+  }
+  unsigned short *address_as_i = (unsigned short *)addr;
+  unsigned short old = *address_as_i, assumed;
+  while (__short_as_half(old) < value) {
     assumed = old;
-    old = ::atomicCAS(
-        address_as_i, assumed, __half_as_short(::fmaxf(value, __short_as_half(assumed))));
-  } while (assumed != old);
+    old = ::atomicCAS(address_as_i, assumed, __half_as_short(value));
+    if (assumed == old) {
+      break;
+    }
+  }
   return __short_as_half(old);
 }
 #endif
 #endif
 } // namespace
+
+// 2D-grid coalesced register reduction along the outer `size` dimension for transposed input
+// (layout: input[midx + j * m_batch], 0 <= midx < m_batch, 0 <= j < size).
+// When gridDim.y == 1: writes directly with zero atomics.
+// When gridDim.y > 1: reduces in registers and performs at most one atomicMax per thread,
+// while resetting max_values0[0..buffer_m_batch-1] for the next call.
+template <typename InputIteratorT, typename T, bool abs_if = true>
+__global__ void kernelMaximizeBatchTrans2D(
+    InputIteratorT input,
+    const int size,
+    const int m_batch,
+    const int buffer_m_batch,
+    T *max_values,
+    T *max_values0,
+    const T min_value) {
+
+  const int midx = blockDim.x * blockIdx.x + threadIdx.x;
+
+  if (gridDim.y > 1 && blockIdx.y == 0) {
+    const int stride_x = blockDim.x * gridDim.x;
+    for (int i = midx; i < buffer_m_batch; i += stride_x) {
+      max_values0[i] = min_value;
+    }
+  }
+
+  if (midx < m_batch) {
+    T local_max = min_value;
+    const int step = gridDim.y * m_batch;
+    int idx = midx + blockIdx.y * m_batch;
+    const int total_size = size * m_batch;
+
+    for (; idx < total_size; idx += step) {
+      T value = (T)input[idx];
+      if (abs_if) {
+        value = (value >= (T)0.0) ? value : -value;
+      }
+      if (value > local_max) {
+        local_max = value;
+      }
+    }
+
+    if (gridDim.y == 1) {
+      max_values[midx] = local_max;
+    } else if (local_max > min_value) {
+      if (abs_if) {
+        atomicMaxNonNegFP(&max_values[midx], local_max);
+      } else {
+        atomicMaxFP(&max_values[midx], local_max);
+      }
+    }
+  }
+}
 
 template <typename InputIteratorT, typename T, bool abs_if = true>
 __global__ void kernelMaximizeBatchTrans(
@@ -364,6 +447,14 @@ template <typename T> void Maximizer<T>::initializeBatchBuffer(int m_batch) {
   }
 }
 
+template <typename T> void Maximizer<T>::copyFirstMaxValueToHost(T *dest) {
+  context_->enforceDeviceId();
+  CUDA_CALL(cudaMemcpyAsync(
+      dest, dev_max_values_->getDataConst(), sizeof(T), cudaMemcpyDeviceToHost,
+      context_->getStream()));
+  context_->synchronizeStream();
+}
+
 template <typename T> void Maximizer<T>::setZeroBelow(T thres) {
   RPU::math::elemsetbelowzero(
       context_, dev_max_values_->getData(), dev_max_values_->getSize(), (T)thres);
@@ -378,6 +469,14 @@ template <typename InputIteratorT>
 void Maximizer<T>::compute(InputIteratorT dev_input, int m_batch, bool trans) {
 
   // does not check for positive m_batch!
+  if (EyeIterHelper<T, InputIteratorT>::isFastEye(dev_input, size_, trans)) {
+    if (m_batch > 1 && buffer_m_batch_ < m_batch) {
+      this->initializeBatchBuffer(m_batch);
+    }
+    dev_max_values_->setConst((T)1.0);
+    return;
+  }
+
   cudaStream_t s = context_->getStream();
 
   if (m_batch == 1) {
@@ -400,24 +499,20 @@ void Maximizer<T>::compute(InputIteratorT dev_input, int m_batch, bool trans) {
 
     if (trans) {
 
-      std::swap(dev_max_values_, dev_max_values0_);
-      int nthreads = context_->getNThreads();
-      int n = size_ * m_batch;
-      int nblocks = context_->getNBlocks(n, nthreads);
-      if (m_batch <= nthreads) {
-        int shared_mem = nthreads * sizeof(float);
-        LAUNCH_MAX_KERNEL(
-            kernelMaximizeBatchTrans, shared_mem,
-            (dev_input, n, m_batch, dev_max_values_->getData(), dev_max_values0_->getData(),
-             min_value));
-
-      } else {
-        // simple atomic global memory version
-        LAUNCH_MAX_KERNEL(
-            kernelMaximizeBatchTrans_LargeBatch, 0,
-            (dev_input, n, m_batch, dev_max_values_->getData(), dev_max_values0_->getData(),
-             min_value));
+      const int nthreads = MIN(256, ((m_batch + 31) / 32) * 32);
+      const int grid_x = (m_batch + nthreads - 1) / nthreads;
+      const int min_items_per_thread = 16;
+      const int max_grid_y = MAX(1, (size_ + min_items_per_thread - 1) / min_items_per_thread);
+      const int target_blocks = context_->getSMCount() * 4;
+      const int grid_y = MIN(max_grid_y, MAX(1, target_blocks / grid_x));
+      if (grid_y > 1) {
+        std::swap(dev_max_values_, dev_max_values0_);
       }
+      dim3 nblocks(grid_x, grid_y);
+      LAUNCH_MAX_KERNEL(
+          kernelMaximizeBatchTrans2D, 0,
+          (dev_input, size_, m_batch, buffer_m_batch_, dev_max_values_->getData(),
+           dev_max_values0_->getData(), min_value));
 
     } else {
 

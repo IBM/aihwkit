@@ -82,6 +82,17 @@ public:
   void getDeviceParameterNames(std::vector<std::string> &names) const override;
   void getDeviceParameter(std::vector<T *> &data_ptrs) override;
   void setDeviceParameter(const std::vector<T *> &data_ptrs) override;
+  bool hasProceduralParams() const override {
+    return rpu_device_ != nullptr && rpu_device_->hasProceduralParams();
+  };
+  std::vector<T> getHiddenWeightsData() const override {
+    return rpu_device_ != nullptr ? rpu_device_->getHiddenWeightsData() : std::vector<T>();
+  };
+  void setHiddenWeightsData(const std::vector<T> &data) override {
+    if (rpu_device_ != nullptr) {
+      rpu_device_->setHiddenWeights(data);
+    }
+  };
   void dumpExtra(RPU::state_t &extra, const std::string prefix) override;
   void loadExtra(const RPU::state_t &extra, const std::string prefix, bool strict) override;
 

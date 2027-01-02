@@ -120,7 +120,23 @@ public:
     RPU_FATAL("Needs implementation");
   };
 
+  virtual bool getWeightOutputSignalParams(
+      int m_batch,
+      const PulsedUpdateMetaParameter<T> &up,
+      int &wo_batch_start,
+      int &wo_every) const {
+    UNUSED(m_batch);
+    UNUSED(up);
+    wo_batch_start = 0;
+    wo_every = 0;
+    return false;
+  };
+
   PulsedRPUDeviceCudaBase<T> *clone() const override { RPU_FATAL("Needs implementation"); };
+
+  /* Called for devices that are part of a vector device, which does not support the update kernels
+     with weight output. */
+  virtual void disableWeightOutput() {};
 
   inline T getWeightGranularity() const { return weight_granularity_; };
   inline T getNumStates() const { return num_states_; };
@@ -167,6 +183,8 @@ public:
     swap(a.dev_persistent_weights_, b.dev_persistent_weights_);
     swap(a.dev_neg_pulse_counter_, b.dev_neg_pulse_counter_);
     swap(a.dev_pos_pulse_counter_, b.dev_pos_pulse_counter_);
+    swap(a.procedural_active_, b.procedural_active_);
+    swap(a.procedural_base_params_, b.procedural_base_params_);
   };
 
   // implement abstract functions
@@ -206,7 +224,13 @@ public:
   virtual T *getGlobalParamsData() { return nullptr; };
   virtual T *get1ParamsData() { return nullptr; };
   virtual param_t *get2ParamsData() { return nullptr; };
-  virtual param_t *get4ParamsData() { return dev_4params_->getData(); }
+  virtual param_t *get4ParamsData() { return dev_4params_ ? dev_4params_->getData() : nullptr; }
+  inline bool isProceduralParams() const { return procedural_active_; };
+  bool hasProceduralParams() const override { return procedural_active_; };
+  inline const ProceduralBaseParams &getProceduralBaseParams() const {
+    return procedural_base_params_;
+  };
+  void syncProceduralParamsFrom(const AbstractRPUDevice<T> &rpu_device) override;
   virtual T getWeightGranularityNoise() const { return getPar().dw_min_std; };
   virtual uint64_t *getPosPulseCountData();
   virtual uint64_t *getNegPulseCountData();
@@ -229,6 +253,9 @@ private:
   std::unique_ptr<CudaArray<T>> dev_diffusion_rate_ = nullptr;
   std::unique_ptr<CudaArray<T>> dev_decay_scale_ = nullptr;
   std::unique_ptr<CudaArray<T>> dev_reset_bias_ = nullptr;
+
+  bool procedural_active_ = false;
+  ProceduralBaseParams procedural_base_params_;
 };
 
 #define BUILD_PULSED_DEVICE_CONSTRUCTORS_CUDA(                                                     \

@@ -10,8 +10,11 @@
 """Runtime parameters for settings at simulation time."""
 
 from dataclasses import dataclass
+from typing import Any
+from aihwkit.exceptions import ConfigError
+from aihwkit.simulator import rpu_base
 from .helpers import _PrintableMixin
-from .enums import RPUDataType
+from .enums import ProceduralParamsMode, RPUDataType
 
 
 @dataclass
@@ -57,3 +60,21 @@ class RuntimeParameter(_PrintableMixin):
     Note:
        Only for in case tiles are simulated with RPUCuda library.
     """
+
+    procedural_params: ProceduralParamsMode = ProceduralParamsMode.OFF
+    """Generate static device-to-device (D2D) parameters on the fly using a
+    counter-based PRNG (Philox4x32-7) instead of storing per-weight arrays in
+    host RAM and GPU VRAM.
+
+    See :class:`ProceduralParamsMode` for supported modes (``OFF``, ``ON``,
+    and ``AUTO``).
+    """
+
+    def get_procedural_params_binding(self) -> Any:
+        """Return the C++ ``rpu_base.devices.ProceduralParamsMode`` enum value."""
+        if not isinstance(self.procedural_params, ProceduralParamsMode):
+            raise ConfigError(
+                f"Invalid runtime.procedural_params value '{self.procedural_params}'. "
+                "Expected a ProceduralParamsMode enum value (OFF, ON, or AUTO)."
+            )
+        return getattr(rpu_base.devices.ProceduralParamsMode, self.procedural_params.value)

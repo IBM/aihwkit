@@ -123,7 +123,7 @@ public:
 };
 
 // types
-INSTANTIATE_TEST_CASE_P(MVType, RPUTestNoiseFreeFixture, ::testing::Range(0, 2));
+INSTANTIATE_TEST_SUITE_P(MVType, RPUTestNoiseFreeFixture, ::testing::Range(0, 2));
 
 TEST_P(RPUTestNoiseFreeFixture, ConstructAndTestFP) {
 
@@ -142,12 +142,12 @@ TEST_P(RPUTestNoiseFreeFixture, ConstructAndTestFP) {
   int m_batch = GetParam() + 1;
   rpu->forward(rx.data(), d.data(), false, m_batch);
   rpu->backward(rd.data(), x.data(), false, m_batch);
-  rpu->update(rd.data(), rx.data(), false, m_batch);
+  rpu->update(rx.data(), rd.data(), false, m_batch);
   rpu->getWeights(w.data());
 
   rpu2.forward(rx.data(), d2.data(), false, m_batch);
   rpu2.backward(rd.data(), x2.data(), false, m_batch);
-  rpu2.update(rd.data(), rx.data(), false, m_batch);
+  rpu2.update(rx.data(), rd.data(), false, m_batch);
   rpu2.getWeights(w2.data());
 
   for (int i = 0; i < m_batch * d_size; i++) {
@@ -173,12 +173,12 @@ TEST_P(RPUTestNoiseFreeFixture, ConstructAndCopy) {
 
   rpu->forward(rx.data(), d.data());
   rpu->backward(rd.data(), x.data());
-  rpu->update(rd.data(), rx.data());
+  rpu->update(rx.data(), rd.data());
   rpu->getWeights(w.data());
 
   rpu2.forward(rx.data(), d2.data());
   rpu2.backward(rd.data(), x2.data());
-  rpu2.update(rd.data(), rx.data());
+  rpu2.update(rx.data(), rd.data());
   rpu2.getWeights(w2.data());
 
   for (int i = 0; i < d_size; i++) {
@@ -216,12 +216,12 @@ TEST_P(RPUTestNoiseFreeFixture, ConstructAndMove) {
   // update
   constructRPU();
   rpu->getWeights(w2.data());
-  rpu->update(rd.data(), rx.data());
+  rpu->update(rx.data(), rd.data());
   rpu->getWeights(w.data());
 
   rpu2 = std::move(*rpu);
   rpu2.setWeights(w2.data());
-  rpu2.update(rd.data(), rx.data());
+  rpu2.update(rx.data(), rd.data());
   rpu2.getWeights(w2.data());
 
   for (int i = 0; i < x_size * d_size; i++) {

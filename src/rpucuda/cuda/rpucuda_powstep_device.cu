@@ -11,7 +11,43 @@
 
 namespace RPU {
 
-template <typename T> struct UpdateFunctorPowStep {
+template <typename T, bool has_write_noise = false> struct UpdateFunctorPowStep {
+
+  using CanApplyOne = std::integral_constant<bool, !has_write_noise>;
+
+  // the division is costly and thus only done once per weight
+  T inv_range = (T)0.0;
+
+  __device__ __forceinline__ void prepare(const param4_t &par_4, const T *) {
+    T range = (T)par_4.z - (T)par_4.x;
+    inv_range = (range != (T)0.0) ? (T)1.0 / range : (T)0.0;
+  }
+
+  __device__ __forceinline__ bool isActive() const { return inv_range != (T)0.0; }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &gamma_down_up,
+      const T *,
+      T noise_std_dw,
+      T stoch_z) const {
+    T wmin = (T)par_4.x;
+    T wmax = (T)par_4.z;
+    T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
+    T gamma = (negative > 0) ? ((T)gamma_down_up.y) : ((T)gamma_down_up.x);
+    T bound = (negative > 0) ? wmax : wmin;
+    T inv_signed_range = (negative > 0) ? inv_range : -inv_range;
+    T dw = scale * (T)__powf((bound - w) * inv_signed_range, gamma);
+    if (has_noise) {
+      w += dw * ((T)1.0 + noise_std_dw * stoch_z);
+    } else {
+      w += dw;
+    }
+    w = clampBound(w, wmin, wmax);
+  }
 
   __device__ __forceinline__ void operator()(
       T &apparent_weight,
@@ -23,74 +59,31 @@ template <typename T> struct UpdateFunctorPowStep {
       const T *write_noise_std,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     UNUSED(global_params_count); // fixed
 
-    T wmin = par_4.x; // [0]
-    T wmax = par_4.z; // [2]
-    T range = wmax - wmin;
-    if (range == (T)0.0) {
+    if (inv_range == (T)0.0) {
       return;
     }
     T uw_std = *write_noise_std;
-    T &w = uw_std > (T)0.0 ? persistent_weight : apparent_weight;
-    // negative > 0 means sign < 0 and thus up-direction
-    T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);                //[3] (up), [1] (down)
-    T gamma = (negative > 0) ? ((T)gamma_down_up.y) : ((T)gamma_down_up.x); // [1] (up), [0] (down)
+    const bool use_persistent = uw_std > (T)0.0;
+    // needs to be a copy. With a reference, the weight could not be kept in a register
+    T w = use_persistent ? persistent_weight : apparent_weight;
 
-    // up direction: ((wmax - w) / range) ^ gamma
-    // down direction:  ((w - wmin) / range) ^ gamma  == (1 - (wmax - w)/range) ^ gamma
-
-    // n is larger 0 in any case
-    if (n == 1) {
-      T x = (wmax - w) / range;
-      T dw = scale * ((negative > 0) ? (T)__powf(x, gamma) : (T)__powf((T)1.0 - x, gamma));
-
-      if (noise_std_dw > (T)0.0) {
-        T stoch_value = curand_normal(&local_state);
-        stoch_value *= noise_std_dw;
-        w += dw * ((T)1.0 + stoch_value);
-      } else {
-        w += dw;
-      }
-      w = (w > wmax) ? wmax : w;
-      w = (w < wmin) ? wmin : w;
-
-    } else {
-      if (noise_std_dw > (T)0.0) {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          T stoch_value = curand_normal(&local_state);
-          stoch_value *= noise_std_dw;
-          T x = (wmax - w) / range;
-          T dw = scale * ((negative > 0) ? (T)__powf(x, gamma) : (T)__powf((T)1.0 - x, gamma));
-          w += dw * ((T)1.0 + stoch_value);
-          // better always check both bounds
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      } else {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          T x = (wmax - w) / range;
-          w += scale * ((negative > 0) ? (T)__powf(x, gamma) : (T)__powf((T)1.0 - x, gamma));
-          // better always check both bounds
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      }
-    }
+    applySamePulses(
+        *this, w, n, negative, par_4, gamma_down_up, write_noise_std, noise_std_dw, local_state);
 
     // add update write noise onto apparent weight
-    if (uw_std > (T)0.0) {
-      T stoch_value = curand_normal(&local_state);
-      apparent_weight = persistent_weight + uw_std * stoch_value;
+    if (use_persistent) {
+      persistent_weight = w;
+      T stoch_value = fastNormal(&local_state);
+      apparent_weight = w + uw_std * stoch_value;
+    } else {
+      apparent_weight = w;
     }
   }
 };
-
-#define ARGS                                                                                       \
-  (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
-   par.getName())
 
 template <typename T>
 pwukpvec_t<T> PowStepRPUDeviceCuda<T>::getUpdateKernels(
@@ -98,18 +91,11 @@ pwukpvec_t<T> PowStepRPUDeviceCuda<T>::getUpdateKernels(
 
   pwukpvec_t<T> v;
   const auto &par = getPar();
-  v.push_back(
-      RPU::make_unique<PWUKernelParameterSingleFunctor<T, UpdateFunctorPowStep<T>, 1>> ARGS);
-  v.push_back(RPU::make_unique<PWUKernelParameterBatchFunctor<T, UpdateFunctorPowStep<T>, 1>> ARGS);
-  v.push_back(
-      RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorPowStep<T>, 1>> ARGS);
-  v.push_back(
-      RPU::make_unique<
-          PWUKernelParameterBatchSharedWeightOutputFunctor<T, UpdateFunctorPowStep<T>, 1>> ARGS);
+  addWriteNoiseFunctorKernels<T, UpdateFunctorPowStep, 1>(
+      v, par.usesPersistentWeight(), this->context_, this->x_size_, this->d_size_, m_batch, nK32,
+      use_bo64, out_trans, up, par.getName());
   return v;
 }
-
-#undef ARGS
 
 template class PowStepRPUDeviceCuda<float>;
 #ifdef RPU_USE_DOUBLE

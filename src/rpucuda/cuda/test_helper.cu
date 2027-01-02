@@ -264,9 +264,8 @@ int debugKernelUpdateWBatchShared(
     std::cout << "Batch order 64 only implemented for nK32==1 .\n";
     return 1;
   }
-  int nthreads = 512;
-  int blocks_per_sm = 2;
-  // many registers so try 2 blocks per sm if half memory
+  int nthreads = RPU_THREADS_PER_BLOCK_UPDATE;
+  int blocks_per_sm = RPU_UPDATE_RESIDENT_BLOCKS;
   int nblocks =
       MIN((blocks_per_sm * c->getSMCount()), ((x_size * d_size + nthreads - 1) / nthreads));
   int item_size;
@@ -276,9 +275,8 @@ int debugKernelUpdateWBatchShared(
     item_size = sizeof(uint32_t);
   }
 
-  int shared_mem = (nthreads / 32 + 32) * nK32 * item_size;
-  int batch_load_stride_max =
-      (c->getSharedMemPerBlock() / blocks_per_sm + shared_mem - 1) / shared_mem;
+  int shared_mem = ((nthreads / 32) + 1 + RPU_UPDATE_D_BLOCK_SIZE + 1) * nK32 * item_size;
+  int batch_load_stride_max = MAX(c->getSharedMemPerBlock(blocks_per_sm) / shared_mem, 1);
   int batch_load_stride = MIN(batch_load_stride_max, m_batch);
   shared_mem *= batch_load_stride;
 

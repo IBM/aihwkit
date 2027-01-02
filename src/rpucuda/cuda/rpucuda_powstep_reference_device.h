@@ -61,7 +61,8 @@ public:
       dev_reference_->assign(tmp_reference);
 
       this->context_->synchronize();
-      delete[] tmp_gamma;);
+      delete[] tmp_gamma;
+      delete[] tmp_reference;);
 
   pwukpvec_t<T> getUpdateKernels(
       int m_batch,

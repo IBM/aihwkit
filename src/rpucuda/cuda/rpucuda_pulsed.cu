@@ -108,8 +108,8 @@ RPUCudaPulsed<T>::RPUCudaPulsed(const RPUCudaPulsed<T> &other) : RPUCudaSimple<T
   // pwu etc. They get reconstructed. We only copy construct the
   // RPU_PULSED_, since all relevant parameters are set there, and
   // copy it to GPU
-  if (up_pwu_ != nullptr) { // check whether it is initialized
-    initialize();           // private
+  if (other.up_pwu_ != nullptr) { // check whether it is initialized
+    initialize();                 // private
   }
   par_ = other.par_;
 
@@ -512,6 +512,7 @@ void RPUCudaPulsed<T>::loadExtra(const RPU::state_t &extra, const std::string pr
 
   rpu_device_->loadExtra(state, "rpu_device", strict);
   rpucuda_device_->loadExtra(state, "rpucuda_device", strict);
+  rpucuda_device_->syncProceduralParamsFrom(*rpu_device_);
 
   f_iom_->loadExtra(state, "f_iom", strict);
   b_iom_->loadExtra(state, "b_iom", strict);

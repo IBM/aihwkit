@@ -536,7 +536,11 @@ template <typename T> void declare_rpu_devices(py::module &m, std::string type_n
   py::class_<AbstractParam, PyAbstractParam, RPU::SimpleMetaParameter<T>>(
       m, NAME("AbstractResistiveDeviceParameter"))
       .def(py::init<>())
-      .def_readwrite("construction_seed", &AbstractParam::construction_seed);
+      .def_readwrite("construction_seed", &AbstractParam::construction_seed)
+      .def(
+          "set_procedural_params_mode",
+          &AbstractParam::setProceduralParamsMode,
+          py::arg("mode"));
 
   py::class_<PulsedBaseParam, PyPulsedBaseParam, AbstractParam>(
       m, NAME("PulsedBaseResistiveDeviceParameter"))
@@ -574,6 +578,7 @@ template <typename T> void declare_rpu_devices(py::module &m, std::string type_n
       .def_readwrite("w_min", &PulsedParam::w_min)
       .def_readwrite("w_min_dtod", &PulsedParam::w_min_dtod)
       .def_readwrite("count_pulses", &PulsedParam::count_pulses)
+      .def_readwrite("procedural_params", &PulsedParam::procedural_params)
       .def("__str__", [](PulsedParam &self) {
         std::stringstream ss;
         self.printToStream(ss);

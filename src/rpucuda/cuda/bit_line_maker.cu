@@ -4,6 +4,14 @@
  * Licensed under the MIT license. See LICENSE file in the project root for details.
  */
 
+// The explicit instantiations of BitLineMaker<T>::makeCounts at the end of this
+// file generate many kernels. To compile them in parallel, they are distributed
+// over several compilation units: bit_line_maker_part<N>.cu defines RPU_BLM_PART
+// as N and includes this file. Everything else is only compiled in part 0.
+#ifndef RPU_BLM_PART
+#define RPU_BLM_PART 0
+#endif
+
 #include "bit_line_maker.h"
 
 #include <bitset>
@@ -64,7 +72,7 @@ namespace RPU {
         X_TRANS, D_TRANS, OUT_TRANS, KERNEL, ARGS, COMMA false COMMA false);                       \
   } else {                                                                                         \
     RPU_BLM_SWITCH_TRANS_TEMPLATE(                                                                 \
-        X_TRANS, D_TRANS, OUT_TRANS, KERNEL, ARGS, COMMA true COMMA false);                        \
+        X_TRANS, D_TRANS, OUT_TRANS, KERNEL, ARGS, COMMA false COMMA true);                        \
   }
 
 #define RPU_BLM_DEBUG_DEFINE_K_NO_STOROUND                                                         \
@@ -171,14 +179,8 @@ getCountsIdx(int idx, int sz, int m_batch, int count_offset, int K = 0, kagg_t K
 template <bool trans> __device__ __forceinline__ int getBatchIdx(int idx, int sz, int m_batch);
 template <bool trans> __device__ __forceinline__ int getValueIdx(int idx, int sz, int m_batch);
 
-template <typename T, bool um>
-__device__ __forceinline__ T getScale(const T *scale_values, int batch_idx);
-
 template <bool ublm>
 __device__ __forceinline__ int getK(const int *K_values, int batch_idx, int Kplus1);
-
-template <typename T, bool ublm>
-__device__ __forceinline__ T getScaleProb(const T scaleprob, const int K, const T lr_div_dwmin);
 
 template <bool ublm, typename count_t>
 __device__ __forceinline__ int getnB(const kagg_t *Kn, int m_batch, int Kplus1);
@@ -220,6 +222,22 @@ __device__ __forceinline__ void getCountsSimpleLoop(
     value = res * RPU_ROUNDFUN(value);                                                             \
   }
 
+#define DISCRETIZE_VALUE_STOCH_LAZY                                                                \
+  if (sr) {                                                                                        \
+    if (!has_state) {                                                                              \
+      local_state = random_states[tid];                                                            \
+      has_state = true;                                                                            \
+    }                                                                                              \
+    stoch_value = curand_uniform(&local_state);                                                    \
+  }                                                                                                \
+                                                                                                   \
+  if (res > (T)0.0) {                                                                              \
+    value /= res;                                                                                  \
+    if (sr)                                                                                        \
+      value += stoch_value - (T)0.5;                                                               \
+    value = res * RPU_ROUNDFUN(value);                                                             \
+  }
+
 #define NUMBER_OF_ZEROS_INIT(NOZ_PTR)                                                              \
   __shared__ uint32_t shared_noz[1];                                                               \
   const bool noz_if = NOZ_PTR != nullptr;                                                          \
@@ -247,6 +265,7 @@ __device__ __forceinline__ void getCountsSimpleLoop(
     atomicAdd(&PTR[0], (uint32_t)1);                                                               \
   }
 
+#if RPU_BLM_PART == 0
 namespace test_helper {
 // helper function for debugging
 
@@ -321,6 +340,7 @@ void checkCounts(
   delete[] host_d_input;
 }
 } // namespace test_helper
+#endif
 
 /******************************************************************************
  * COUNT KERNELS *
@@ -404,6 +424,7 @@ __global__ void kernelUpdateGetCounts_Linear(
   }
 }
 
+#if RPU_BLM_PART == 0
 namespace test_helper {
 
 template <typename T, int ITEMS_PER_THREAD>
@@ -484,6 +505,7 @@ template int debugKernelUpdateGetCounts_Linear<half_t, 32>(
 #endif
 
 } // namespace test_helper
+#endif
 
 // *********************************************************************************
 // kernelUpdateGetCountsBatch_Loop2
@@ -622,6 +644,7 @@ __global__ void kernelUpdateGetCountsBatch_Loop2(
   NUMBER_OF_ZEROS_FINALIZE(d_noz, threadIdx.x == 0);
 }
 
+#if RPU_BLM_PART == 0
 namespace test_helper {
 template <typename T>
 int debugKernelUpdateGetCountsBatch_Loop2(
@@ -668,6 +691,7 @@ template int debugKernelUpdateGetCountsBatch_Loop2<half_t>(
 #endif
 
 } // namespace test_helper
+#endif
 
 // *********************************************************************************
 // kernelUpdateGetCountsBatch_SimpleLoop2
@@ -746,47 +770,6 @@ template <> __device__ __forceinline__ int getValueIdx<false>(int idx, int sz, i
   return idx % sz;
 }
 
-template <>
-__device__ __forceinline__ float getScale<float, true>(const float *scale_values, int batch_idx) {
-  // UM + inverse (for B (that is x))
-  return scale_values[batch_idx];
-}
-
-template <>
-__device__ __forceinline__ float getScale<float, false>(const float *scale_values, int batch_idx) {
-  return 1.0;
-}
-
-#ifdef RPU_USE_DOUBLE
-template <>
-__device__ __forceinline__ double
-getScale<double, true>(const double *scale_values, int batch_idx) {
-  // UM + inverse (for B (that is x))
-  return scale_values[batch_idx];
-}
-
-template <>
-__device__ __forceinline__ double
-getScale<double, false>(const double *scale_values, int batch_idx) {
-  return 1.0;
-}
-#endif
-
-#ifdef RPU_USE_FP16
-template <>
-__device__ __forceinline__ half_t
-getScale<half_t, true>(const half_t *scale_values, int batch_idx) {
-  // UM + inverse (for B (that is x))
-  return scale_values[batch_idx];
-}
-
-template <>
-__device__ __forceinline__ half_t
-getScale<half_t, false>(const half_t *scale_values, int batch_idx) {
-  return 1.0;
-}
-#endif
-
 template <> // UBLM
 __device__ __forceinline__ int getK<true>(const int *K_values, int batch_idx, int Kplus1) {
   return K_values[batch_idx];
@@ -840,48 +823,17 @@ __device__ __forceinline__ int getnB<true, uint32_t>(const kagg_t *Kn, int m_bat
   return 1; // dummy
 }
 
-template <>
-__device__ __forceinline__ float
-getScaleProb<float, true>(const float scaleprob, const int K, const float lr_div_dwmin) {
-  return sqrt(lr_div_dwmin / K);
+template <bool use_precomputed, typename T> struct SprobGetter {
+  static __device__ __forceinline__ T get(const T *sprob_values, int batch_idx, const T fallback) {
+    return fallback;
+  }
 };
 
-// UBLM
-template <>
-__device__ __forceinline__ float
-getScaleProb<float, false>(const float scaleprob, const int K, const float lr_div_dwmin) {
-  return scaleprob;
+template <typename T> struct SprobGetter<true, T> {
+  static __device__ __forceinline__ T get(const T *sprob_values, int batch_idx, const T fallback) {
+    return sprob_values[batch_idx];
+  }
 };
-
-#ifdef RPU_USE_DOUBLE
-template <>
-__device__ __forceinline__ double
-getScaleProb<double, true>(const double scaleprob, const int K, const double lr_div_dwmin) {
-  return sqrt(lr_div_dwmin / K);
-};
-
-template <>
-__device__ __forceinline__ double
-getScaleProb<double, false>(const double scaleprob, const int K, const double lr_div_dwmin) {
-  return scaleprob;
-};
-
-#endif
-
-#ifdef RPU_USE_FP16
-template <>
-__device__ __forceinline__ half_t
-getScaleProb<half_t, true>(const half_t scaleprob, const int K, const half_t lr_div_dwmin) {
-  return sqrt(lr_div_dwmin / (half_t)K);
-};
-
-template <>
-__device__ __forceinline__ half_t
-getScaleProb<half_t, false>(const half_t scaleprob, const int K, const half_t lr_div_dwmin) {
-  return scaleprob;
-};
-
-#endif
 
 template <>
 __device__ __forceinline__ void getCountsSimpleLoop<uint32_t>(
@@ -895,9 +847,30 @@ __device__ __forceinline__ void getCountsSimpleLoop<uint32_t>(
     int sz,
     kagg_t Kc) {
 
-  uint32_t ballot = (negative) ? 1 : 0;
+  uint32_t ballot = (negative) ? 1u : 0u;
   int nK32m1_local = MIN(K >> 5, nK32m1);
   int nn = (nK32m1_local > 0) ? 31 : K;
+  if (value >= 1.0f) {
+    // All K pulses fire deterministically; avoid K RNG draws.
+    // Set bits 1..nn without touching bit 0 (the negative sign bit).
+    ballot |= ((0xffffffffu >> (32 - nn)) << 1);
+    *c = ballot;
+    if (nK32 > 1) {
+      int offset = 0;
+      PRAGMA(unroll)
+      for (int i = 1; i < nK32; i++) {
+        offset += sz;
+        if (i > nK32m1_local) {
+          *(c + offset) = 0;
+        } else {
+          nn = (i == nK32m1_local) ? (K & 0x1f) : 31;
+          *(c + offset) = (0xffffffffu >> (31 - nn));
+        }
+      }
+    }
+    return;
+  }
+
   PRAGMA(unroll)
   for (int j = 1; j <= nn; j++) {
     float stoch_value = curand_uniform(&local_state);
@@ -943,62 +916,139 @@ __device__ __forceinline__ void getCountsSimpleLoop<uint64_t>(
   // needs OUTTRANS!!
   int bit_pos_start = Kc & 0x1f;
 
+  uint32_t full_mask = 0xffffffffu >> (32 - K);
+  uint32_t neg_word = (negative) ? full_mask : 0u;
   uint32_t ballot = 0;
-  uint32_t neg_word = (negative) ? (0xffffffff >> (32 - K)) : 0;
 
-  PRAGMA(unroll)
-  for (int j = 0; j < K; j++) { // start from zero (no negative bit)
-    float stoch_value = curand_uniform(&local_state);
-    ballot |= (stoch_value < value) ? (((uint32_t)1) << j) : (uint32_t)0;
+  if (value >= 1.0f) {
+    ballot = full_mask;
+  } else {
+    PRAGMA(unroll)
+    for (int j = 0; j < K; j++) { // start from zero (no negative bit)
+      float stoch_value = curand_uniform(&local_state);
+      ballot |= (stoch_value < value) ? (((uint32_t)1) << j) : (uint32_t)0;
+    }
   }
 
   uint64_t ballot64 = (uint64_t)(ballot << bit_pos_start); // may overflow upper bits
   ballot64 |= (((uint64_t)(neg_word << bit_pos_start)) << 32);
-  atomicOr((unsigned long long int *)c, (unsigned long long int)ballot64); // save
+  if (ballot64 != 0) {
+    atomicOr((unsigned long long int *)c, (unsigned long long int)ballot64); // save
+  }
 
   if (bit_pos_start + K > 32) {
     // in case of overflow
-    ballot64 = (ballot >> (32 - bit_pos_start));
+    ballot64 = (uint64_t)(ballot >> (32 - bit_pos_start));
     ballot64 |= (((uint64_t)(neg_word >> (32 - bit_pos_start))) << 32);
+    if (ballot64 != 0) {
+      atomicOr((unsigned long long int *)(c + 1), (unsigned long long int)ballot64); // save
+    }
+  }
+}
 
-    atomicOr((unsigned long long int *)(c + 1), (unsigned long long int)ballot64); // save
+template <typename count_t>
+__device__ __forceinline__ void zeroCountsSimpleLoop(count_t *, int, int) {}
+
+template <>
+__device__ __forceinline__ void zeroCountsSimpleLoop<uint32_t>(uint32_t *c, int nK32, int sz) {
+  *c = 0u;
+  if (nK32 > 1) {
+    int offset = 0;
+    PRAGMA(unroll)
+    for (int i = 1; i < nK32; i++) {
+      offset += sz;
+      *(c + offset) = 0u;
+    }
   }
 }
 
 #define GET_COUNTS_SIMPLE_LOOP_BATCH(                                                              \
-    PROB, SIZE, COUNTS, SCALEPROB, TRANS, OUTTRANS, SPROPOP, TIDSTART, TIDEND, TIDN)               \
+    PROB, SIZE, COUNTS, SCALEPROB, SPROB_VALUES, EYE_START, TRANS, OUTTRANS, TIDSTART, TIDEND,     \
+    TIDN)                                                                                          \
   {                                                                                                \
     if ((tid >= TIDSTART) && (tid < TIDEND)) {                                                     \
       int sz = SIZE;                                                                               \
       int counts_offset = nK32 * sz;                                                               \
-      int n = m_batch * sz;                                                                        \
-                                                                                                   \
-      for (int i_stride = 0; i_stride < n; i_stride += TIDN) {                                     \
-                                                                                                   \
-        int idx = (tid - TIDSTART + i_stride);                                                     \
-        if (idx < n) {                                                                             \
-          T value = PROB[idx];                                                                     \
-          int batch_idx = getBatchIdx<TRANS>(idx, sz, m_batch);                                    \
-          int K = getK<update_bl_management>(K_values, batch_idx, Kplus1);                         \
-          if ((K == 0) || (value == (T)0.0)) {                                                     \
+      if (EYE_START >= 0) {                                                                        \
+        for (int i_stride = 0; i_stride < m_batch; i_stride += TIDN) {                             \
+          int batch_idx = (tid - TIDSTART + i_stride);                                             \
+          if (batch_idx < m_batch) {                                                               \
+            int K = getK<update_bl_management>(K_values, batch_idx, Kplus1);                       \
+            int i_xd = (batch_idx + EYE_START) % sz;                                               \
+            int idx = batch_idx * sz + i_xd;                                                       \
+            if (K == 0) {                                                                          \
+              if constexpr (std::is_same<count_t, uint32_t>::value) {                              \
+                count_t *c = &COUNTS[getCountsIdx<false, OUTTRANS, count_t>(                       \
+                    idx, sz, m_batch, counts_offset, 0, 0, nB)];                                   \
+                zeroCountsSimpleLoop(c, nK32, sz);                                                 \
+              }                                                                                    \
+              continue;                                                                            \
+            }                                                                                      \
+            T sprob = SprobGetter<update_management || update_bl_management, T>::get(              \
+                SPROB_VALUES, batch_idx, SCALEPROB);                                               \
+            T value = sprob;                                                                       \
+            DISCRETIZE_VALUE_STOCH_LAZY;                                                           \
+            if (value == (T)0.0) {                                                                 \
+              if constexpr (std::is_same<count_t, uint32_t>::value) {                              \
+                count_t *c = &COUNTS[getCountsIdx<false, OUTTRANS, count_t>(                       \
+                    idx, sz, m_batch, counts_offset, K, 0, nB)];                                   \
+                zeroCountsSimpleLoop(c, nK32, sz);                                                 \
+              }                                                                                    \
+              continue;                                                                            \
+            }                                                                                      \
+            kagg_t Kc = getKc<update_bl_management, count_t>(Kc_values, batch_idx, Kplus1);        \
+            count_t *c = &COUNTS[getCountsIdx<false, OUTTRANS, count_t>(                           \
+                idx, sz, m_batch, counts_offset, K, Kc, nB)];                                      \
+            float fval = (float)value;                                                             \
+            if (fval < 1.0f && !has_state) {                                                       \
+              local_state = random_states[tid];                                                    \
+              has_state = true;                                                                    \
+            }                                                                                      \
+            getCountsSimpleLoop<count_t>(fval, false, c, nK32m1, K, local_state, nK32, sz, Kc);    \
+          }                                                                                        \
+        }                                                                                          \
+      } else {                                                                                     \
+        int n = m_batch * sz;                                                                      \
+        for (int i_stride = 0; i_stride < n; i_stride += TIDN) {                                   \
+          int idx = (tid - TIDSTART + i_stride);                                                   \
+          if (idx < n) {                                                                           \
+            T value = PROB[idx];                                                                   \
+            int batch_idx = getBatchIdx<TRANS>(idx, sz, m_batch);                                  \
+            int K = getK<update_bl_management>(K_values, batch_idx, Kplus1);                       \
+            if ((K == 0) || (value == (T)0.0)) {                                                   \
+              NUMBER_OF_ZEROS_COMPUTE;                                                             \
+              if constexpr (std::is_same<count_t, uint32_t>::value) {                              \
+                count_t *c = &COUNTS[getCountsIdx<TRANS, OUTTRANS, count_t>(                       \
+                    idx, sz, m_batch, counts_offset, K, 0, nB)];                                   \
+                zeroCountsSimpleLoop(c, nK32, sz);                                                 \
+              }                                                                                    \
+              continue;                                                                            \
+            }                                                                                      \
+            T sprob = SprobGetter<update_management || update_bl_management, T>::get(              \
+                SPROB_VALUES, batch_idx, SCALEPROB);                                               \
+            bool negative = value < (T)0.0;                                                        \
+            value = (negative) ? -value : value;                                                   \
+            value *= sprob;                                                                        \
+            DISCRETIZE_VALUE_STOCH_LAZY;                                                           \
             NUMBER_OF_ZEROS_COMPUTE;                                                               \
-            continue;                                                                              \
+            if (value == (T)0.0) {                                                                 \
+              if constexpr (std::is_same<count_t, uint32_t>::value) {                              \
+                count_t *c = &COUNTS[getCountsIdx<TRANS, OUTTRANS, count_t>(                       \
+                    idx, sz, m_batch, counts_offset, K, 0, nB)];                                   \
+                zeroCountsSimpleLoop(c, nK32, sz);                                                 \
+              }                                                                                    \
+              continue;                                                                            \
+            }                                                                                      \
+            kagg_t Kc = getKc<update_bl_management, count_t>(Kc_values, batch_idx, Kplus1);        \
+            count_t *c = &COUNTS[getCountsIdx<TRANS, OUTTRANS, count_t>(                           \
+                idx, sz, m_batch, counts_offset, K, Kc, nB)];                                      \
+            float fval = (float)value;                                                             \
+            if (fval < 1.0f && !has_state) {                                                       \
+              local_state = random_states[tid];                                                    \
+              has_state = true;                                                                    \
+            }                                                                                      \
+            getCountsSimpleLoop<count_t>(fval, negative, c, nK32m1, K, local_state, nK32, sz, Kc); \
           }                                                                                        \
-          T scaleprob = getScaleProb<T, update_bl_management>(SCALEPROB, K, lr_div_dwmin);         \
-          T scale = getScale<T, update_management>(scale_values, batch_idx);                       \
-          T sprob = scaleprob SPROPOP scale;                                                       \
-          bool negative = value < (T)0.0;                                                          \
-          value = (negative) ? -value : value;                                                     \
-          value *= sprob;                                                                          \
-          DISCRETIZE_VALUE_STOCH(local_state);                                                     \
-          NUMBER_OF_ZEROS_COMPUTE;                                                                 \
-          if (value == (T)0.0) {                                                                   \
-            continue;                                                                              \
-          }                                                                                        \
-          kagg_t Kc = getKc<update_bl_management, count_t>(Kc_values, batch_idx, Kplus1);          \
-          count_t *c = &COUNTS[getCountsIdx<TRANS, OUTTRANS, count_t>(                             \
-              idx, sz, m_batch, counts_offset, K, Kc, nB)];                                        \
-          getCountsSimpleLoop<count_t>(value, negative, c, nK32m1, K, local_state, nK32, sz, Kc);  \
         }                                                                                          \
       }                                                                                            \
     }                                                                                              \
@@ -1029,18 +1079,19 @@ __global__ void kernelUpdateGetCountsBatch_SimpleLoop2(
     curandState *random_states,
     T resolution,
     bool sto_round,
-    const T *scale_values = nullptr,
+    const T *x_sprob_values = nullptr,
+    const T *d_sprob_values = nullptr,
     const int *K_values = nullptr,
-    const T lr_div_dwmin_in = 1.0,
     const kagg_t *Kc_values = nullptr,
-    const kagg_t *Kn = nullptr)
+    const kagg_t *Kn = nullptr,
+    const int x_eye_start = -1,
+    const int d_eye_start = -1)
 
 {
   // -- each thread computes all the  K values
   // -- no limit for number of threads. However, occupy all stream processors once should reduce
   // overhead
-  // -- for UM: scale values should be sqrt(amax_x/amax_d) for D
-  // -- for UM: scale values has to be strictly POSITIVE (NON-zero)!!
+  // -- for UM/UBLM: x_sprob_values / d_sprob_values hold precomputed per-batch scale probabilities
   // -- ASSUMES: NGRID>1 !! (nblocks>1)
   // -- RANDOMSTATES need to have 1 for each tid.
   // -- CAUTION: counts should be set to zero!!!
@@ -1063,44 +1114,54 @@ __global__ void kernelUpdateGetCountsBatch_SimpleLoop2(
   const T x_scaleprob = x_scaleprob_in;
   const T d_scaleprob = d_scaleprob_in;
 
-  int nx_blocks = (int)ceilf(gridDim.x * ((float)x_size / (float)(x_size + d_size)));
+  const int x_work = (x_eye_start >= 0) ? m_batch : (x_size * m_batch);
+  const int d_work = (d_eye_start >= 0) ? m_batch : (d_size * m_batch);
+  const int total_work = x_work + d_work;
+  int nx_blocks =
+      (total_work > 0) ? (int)ceilf(gridDim.x * ((float)x_work / (float)total_work)) : 1;
   int nd_blocks = gridDim.x - nx_blocks;
   if ((nd_blocks <= 0) && (d_size > 0)) {
     nx_blocks = gridDim.x - 1; // ASSUMES gridDim.x>1 !~
     nd_blocks = 1;
+  }
+  if ((nx_blocks <= 0) && (x_size > 0)) {
+    nx_blocks = 1;
+    nd_blocks = gridDim.x - 1;
   }
   const int tid_nx = nx_blocks * blockDim.x;
   const int tid_nd = nd_blocks * blockDim.x;
 
   NUMBER_OF_ZEROS_INIT(d_noz);
 
-  if (((tid < tid_nx) && (tid < x_size * m_batch)) ||
-      ((tid >= tid_nx) && (tid - tid_nx < d_size * m_batch))) {
+  if (((tid < tid_nx) && (tid < x_work)) || ((tid >= tid_nx) && (tid - tid_nx < d_work))) {
 
-    const T lr_div_dwmin = lr_div_dwmin_in;
-
-    curandState local_state = random_states[tid];
+    curandState local_state;
+    bool has_state = false;
     RPU_BLM_DEFINE_NK32;
 
     DISCRETIZE_VALUE_STOCH_DEFINITIONS;
 
     // d input
     GET_COUNTS_SIMPLE_LOOP_BATCH(
-        d_prob, d_size, d_counts, d_scaleprob, d_trans, out_trans, *, tid_nx, tid_nx + tid_nd,
-        tid_nd);
+        d_prob, d_size, d_counts, d_scaleprob, d_sprob_values, d_eye_start, d_trans, out_trans,
+        tid_nx, tid_nx + tid_nd, tid_nd);
 
     // x input
     compute_noz_if = false;
     GET_COUNTS_SIMPLE_LOOP_BATCH(
-        x_prob, x_size, x_counts, x_scaleprob, x_trans, out_trans, /, 0, tid_nx, tid_nx);
+        x_prob, x_size, x_counts, x_scaleprob, x_sprob_values, x_eye_start, x_trans, out_trans, 0,
+        tid_nx, tid_nx);
 
-    // save new random states
-    random_states[tid] = local_state;
+    // save new random states only if RNG was used
+    if (has_state) {
+      random_states[tid] = local_state;
+    }
   }
 
   NUMBER_OF_ZEROS_FINALIZE(d_noz, threadIdx.x == 0 && tid >= tid_nx);
 }
 
+#if RPU_BLM_PART == 0
 namespace test_helper {
 template <typename T>
 int debugKernelUpdateGetCountsBatch_SimpleLoop2(
@@ -1145,6 +1206,7 @@ template int debugKernelUpdateGetCountsBatch_SimpleLoop2<half_t>(
 #endif
 
 } // namespace test_helper
+#endif
 
 // *********************************************************************************
 // kernelUpdateGetCounts_Loop2
@@ -1210,6 +1272,7 @@ __global__ void kernelUpdateGetCounts_Loop2(
   NUMBER_OF_ZEROS_FINALIZE(d_noz, threadIdx.x == 0);
 }
 
+#if RPU_BLM_PART == 0
 namespace test_helper {
 template <typename T>
 int debugKernelUpdateGetCounts_Loop2(
@@ -1253,11 +1316,13 @@ template int debugKernelUpdateGetCounts_Loop2<half_t>(
 #endif
 
 } // namespace test_helper
+#endif
 
 // *********************************************************************************
 // kernelUpdateGetImplicitPulses
 #define GET_COUNTS_SIMPLE_LOOP_BATCH_IMPLICIT(                                                     \
-    PROB, SIZE, COUNTS, SCALEPROB, RES, TRANS, OUTTRANS, SPROPOP, TIMESK, TIDSTART, TIDEND, TIDN)  \
+    PROB, SIZE, COUNTS, SCALEPROB, SPROB_VALUES, RES, TRANS, OUTTRANS, TIMESK, TIDSTART, TIDEND,   \
+    TIDN)                                                                                          \
   {                                                                                                \
     if ((tid >= TIDSTART) && (tid < TIDEND)) {                                                     \
       int sz = SIZE;                                                                               \
@@ -1270,10 +1335,9 @@ template int debugKernelUpdateGetCounts_Loop2<half_t>(
           T value = PROB[idx];                                                                     \
           int batch_idx = getBatchIdx<TRANS>(idx, sz, m_batch);                                    \
           int K = getK<update_bl_management>(K_values, batch_idx, Kplus1);                         \
-          T scaleprob = getScaleProb<T, update_bl_management>(SCALEPROB, K, lr_div_dwmin);         \
-          T scale = getScale<T, update_management>(scale_values, batch_idx);                       \
           T *c = &COUNTS[getCountsIdx<TRANS, OUTTRANS, uint32_t>(idx, sz, m_batch, sz, K, 0, 1)];  \
-          T sprob = scaleprob SPROPOP scale;                                                       \
+          T sprob = SprobGetter<update_management || update_bl_management, T>::get(                \
+              SPROB_VALUES, batch_idx, SCALEPROB);                                                 \
           value *= sprob;                                                                          \
           value = MIN(MAX(value, -(T)1.0), (T)1.0);                                                \
           DISCRETIZE_VALUE(RES);                                                                   \
@@ -1307,9 +1371,9 @@ __global__ void kernelUpdateGetCountsBatchImplicit(
     uint32_t *d_noz,
     int Kplus1_in,
     int m_batch_in,
-    const T *scale_values = nullptr,
-    const int *K_values = nullptr,
-    const T lr_div_dwmin_in = 1.0)
+    const T *x_sprob_values = nullptr,
+    const T *d_sprob_values = nullptr,
+    const int *K_values = nullptr)
 
 {
   // same as SimpleLoop2 but implicit pulses (that is no pulses, just discretization)
@@ -1338,23 +1402,22 @@ __global__ void kernelUpdateGetCountsBatchImplicit(
   if (((tid < tid_nx) && (tid < x_size * m_batch)) ||
       ((tid >= tid_nx) && (tid - tid_nx < d_size * m_batch))) {
 
-    const T lr_div_dwmin = lr_div_dwmin_in;
-
     // d input
     GET_COUNTS_SIMPLE_LOOP_BATCH_IMPLICIT(
-        d_prob, d_size, d_counts, d_scaleprob, d_res, d_trans, out_trans, *, , tid_nx,
+        d_prob, d_size, d_counts, d_scaleprob, d_sprob_values, d_res, d_trans, out_trans, , tid_nx,
         tid_nx + tid_nd, tid_nd);
 
     // x input // gets the K mult
     compute_noz_if = false;
     GET_COUNTS_SIMPLE_LOOP_BATCH_IMPLICIT(
-        x_prob, x_size, x_counts, x_scaleprob, x_res, x_trans, out_trans, /, *(T)K, 0, tid_nx,
-        tid_nx);
+        x_prob, x_size, x_counts, x_scaleprob, x_sprob_values, x_res, x_trans, out_trans, *(T)K, 0,
+        tid_nx, tid_nx);
   }
 
   NUMBER_OF_ZEROS_FINALIZE(d_noz, tid >= tid_nx && threadIdx.x == 0);
 }
 
+#if RPU_BLM_PART == 0
 namespace test_helper {
 template <typename T>
 int debugKernelUpdateGetCountsBatchImplicit(
@@ -1400,13 +1463,11 @@ template int debugKernelUpdateGetCountsBatchImplicit<half_t>(
 #endif
 
 } // namespace test_helper
+#endif
 
 /****************************************************************************************************************/
 /* BITLINEMAKER */
 /******************************************************************************************************************/
-
-#define RPU_BLM_ITEMS_PER_THREAD 4
-#define RPU_BLM_BL_TO_SELECT_SIMPLE_LOOP 0
 
 template <typename T>
 BitLineMaker<T>::BitLineMaker(CudaContextPtr c, int x_size, int d_size)
@@ -1444,25 +1505,25 @@ template <typename T> T *BitLineMaker<T>::getDData() const {
 
 template <typename T> uint32_t *BitLineMaker<T>::getXCountsData() const {
   return (format_ == BLMOutputFormat::UI32 || format_ == BLMOutputFormat::UI32BO64)
-             ? dev_x_counts_->getData()
+             ? dev_counts_->getData()
              : nullptr;
 };
 
 template <typename T> uint32_t *BitLineMaker<T>::getDCountsData() const {
   return (format_ == BLMOutputFormat::UI32 || format_ == BLMOutputFormat::UI32BO64)
-             ? dev_d_counts_->getData()
+             ? dev_counts_->getData() + getDCountsOffset(*dev_counts_)
              : nullptr;
 };
 
 template <typename T> uint64_t *BitLineMaker<T>::getXCountsBo64Data() const {
   return (format_ == BLMOutputFormat::BO64 || format_ == BLMOutputFormat::UI32BO64)
-             ? dev_x_counts_bo64_->getData()
+             ? dev_counts_bo64_->getData()
              : nullptr;
 };
 
 template <typename T> uint64_t *BitLineMaker<T>::getDCountsBo64Data() const {
   return (format_ == BLMOutputFormat::BO64 || format_ == BLMOutputFormat::UI32BO64)
-             ? dev_d_counts_bo64_->getData()
+             ? dev_counts_bo64_->getData() + getDCountsOffset(*dev_counts_bo64_)
              : nullptr;
 };
 
@@ -1474,36 +1535,59 @@ template <typename T> int BitLineMaker<T>::getBo64Batch(int m_batch) const {
   return umh_->getBo64Batch(m_batch, current_BL_);
 };
 
+template <typename T>
+template <typename count_t>
+void BitLineMaker<T>::splitCountsToHost(
+    std::vector<count_t> &x_counts,
+    std::vector<count_t> &d_counts,
+    const CudaArray<count_t> &dev_counts) const {
+  std::vector<count_t> counts = dev_counts.cpu();
+  auto middle = counts.begin() + getDCountsOffset(dev_counts);
+  x_counts.assign(counts.begin(), middle);
+  d_counts.assign(middle, counts.end());
+}
+
+template <typename T>
+template <typename count_t>
+void BitLineMaker<T>::copyCountsToHost(
+    count_t *dest, const CudaArray<count_t> &dev_counts, bool use_x) const {
+  std::vector<count_t> x_counts, d_counts;
+  splitCountsToHost(x_counts, d_counts, dev_counts);
+  const auto &counts = use_x ? x_counts : d_counts;
+  std::copy(counts.begin(), counts.end(), dest);
+}
+
 template <typename T> void BitLineMaker<T>::copyXCountsToHost(uint32_t *dest) const {
   if (!(format_ == BLMOutputFormat::UI32 || format_ == BLMOutputFormat::UI32BO64)) {
     RPU_FATAL("Wrong format!");
   }
-  dev_x_counts_->copyTo(dest);
+  copyCountsToHost(dest, *dev_counts_, true);
 };
 
 template <typename T> void BitLineMaker<T>::copyDCountsToHost(uint32_t *dest) const {
   if (!(format_ == BLMOutputFormat::UI32 || format_ == BLMOutputFormat::UI32BO64)) {
     RPU_FATAL("Wrong format!");
   }
-  dev_d_counts_->copyTo(dest);
+  copyCountsToHost(dest, *dev_counts_, false);
 };
 
 template <typename T> void BitLineMaker<T>::copyXCountsBo64ToHost(uint64_t *dest) const {
   if (!(format_ == BLMOutputFormat::BO64 || format_ == BLMOutputFormat::UI32BO64)) {
     RPU_FATAL("Wrong format!");
   }
-  dev_x_counts_bo64_->copyTo(dest);
+  copyCountsToHost(dest, *dev_counts_bo64_, true);
 };
 
 template <typename T> void BitLineMaker<T>::copyDCountsBo64ToHost(uint64_t *dest) const {
   if (!(format_ == BLMOutputFormat::BO64 || format_ == BLMOutputFormat::UI32BO64)) {
     RPU_FATAL("Wrong format!");
   }
-  dev_d_counts_bo64_->copyTo(dest);
+  copyCountsToHost(dest, *dev_counts_bo64_, false);
 };
 
 template <typename T>
-void BitLineMaker<T>::initializeBLBuffers(int m_batch, int BL, int use_bo64, bool implicit_pulses) {
+void BitLineMaker<T>::initializeBLBuffers(
+    int m_batch, int BL, int use_bo64, bool implicit_pulses, int bo64_nB) {
 
   buffer_m_batch_ = m_batch;
   buffer_BL_ = BL;
@@ -1512,12 +1596,13 @@ void BitLineMaker<T>::initializeBLBuffers(int m_batch, int BL, int use_bo64, boo
   if (format_ == BLMOutputFormat::FP) {
     dev_d_ = RPU::make_unique<CudaArray<T>>(context_, d_size_ * m_batch);
     dev_x_ = RPU::make_unique<CudaArray<T>>(context_, x_size_ * m_batch);
+    buffer_nB_ = 0;
 
   } else {
     int nK32 = BL / 32 + 1; // equivalent to ((BL+1) + 31)/32
     if (format_ == BLMOutputFormat::UI32 || format_ == BLMOutputFormat::UI32BO64) {
-      dev_d_counts_ = RPU::make_unique<CudaArray<uint32_t>>(context_, d_size_ * (nK32)*m_batch);
-      dev_x_counts_ = RPU::make_unique<CudaArray<uint32_t>>(context_, x_size_ * (nK32)*m_batch);
+      dev_counts_ =
+          RPU::make_unique<CudaArray<uint32_t>>(context_, (x_size_ + d_size_) * nK32 * m_batch);
     }
 
     if (format_ == BLMOutputFormat::BO64 || format_ == BLMOutputFormat::UI32BO64) {
@@ -1525,8 +1610,11 @@ void BitLineMaker<T>::initializeBLBuffers(int m_batch, int BL, int use_bo64, boo
         RPU_INFO("nk32 " << nK32 << ", BL " << BL);
         RPU_FATAL("BL>31 is not supported for BO64");
       }
-      dev_d_counts_bo64_ = RPU::make_unique<CudaArray<uint64_t>>(context_, d_size_ * m_batch);
-      dev_x_counts_bo64_ = RPU::make_unique<CudaArray<uint64_t>>(context_, x_size_ * m_batch);
+      buffer_nB_ = bo64_nB > 0 ? bo64_nB : MAX((m_batch * BL + 31) / 32, 1);
+      dev_counts_bo64_ =
+          RPU::make_unique<CudaArray<uint64_t>>(context_, (x_size_ + d_size_) * buffer_nB_);
+    } else {
+      buffer_nB_ = 0;
     }
   }
 
@@ -1551,9 +1639,16 @@ void BitLineMaker<T>::initializeBLBuffers(int m_batch, int BL, int use_bo64, boo
           wo_idx = i_d + d_size_ * (val_wo + i_wo / x_size_ * x_size_);                            \
         }                                                                                          \
         weights_output[wo_idx] = weights[i_d + d_size_ * i_x];                                     \
-        x_chop = (T)x_probs[i_x + i_wo * x_size_] < cwo_par.in_chop_prob ? -x_chop : x_chop;       \
+        if (cwo_par.in_chop_prob > (T)0.0) {                                                       \
+          if (!cwo_par.in_chop_random) {                                                           \
+            int i_every = (int)ceilf((float)((T)1.0 / cwo_par.in_chop_prob));                      \
+            x_chop = (((nwo_counter_start + i_wo) / x_size_) % i_every == 0) ? -x_chop : x_chop;   \
+          } else {                                                                                 \
+            x_chop = (T)x_probs[i_wo] < cwo_par.in_chop_prob ? -x_chop : x_chop;                   \
+          }                                                                                        \
+        }                                                                                          \
       }                                                                                            \
-      if (wo_val == x_size_ - 1) {                                                                 \
+      if (wo_val == x_size_ - 1 && cwo_par.out_chop_prob > (T)0.0) {                               \
         d_chop = (T)d_probs[i_d + i_wo * d_size_] < cwo_par.out_chop_prob ? -d_chop : d_chop;      \
       }                                                                                            \
     } else {                                                                                       \
@@ -1569,9 +1664,16 @@ void BitLineMaker<T>::initializeBLBuffers(int m_batch, int BL, int use_bo64, boo
           wo_idx = val_wo + d_size_ * i_x + i_wo / d_size_ * d_size_ * x_size_;                    \
         }                                                                                          \
         weights_output[wo_idx] = weights[i_d + d_size_ * i_x];                                     \
-        d_chop = (T)d_probs[i_d + i_wo * d_size_] < cwo_par.in_chop_prob ? -d_chop : d_chop;       \
+        if (cwo_par.in_chop_prob > (T)0.0) {                                                       \
+          if (!cwo_par.in_chop_random) {                                                           \
+            int i_every = (int)ceilf((float)((T)1.0 / cwo_par.in_chop_prob));                      \
+            d_chop = (((nwo_counter_start + i_wo) / d_size_) % i_every == 0) ? -d_chop : d_chop;   \
+          } else {                                                                                 \
+            d_chop = (T)d_probs[i_wo] < cwo_par.in_chop_prob ? -d_chop : d_chop;                   \
+          }                                                                                        \
+        }                                                                                          \
       }                                                                                            \
-      if (wo_val == d_size_ - 1) {                                                                 \
+      if (wo_val == d_size_ - 1 && cwo_par.out_chop_prob > (T)0.0) {                               \
         x_chop = (T)x_probs[i_x + i_wo * x_size_] < cwo_par.out_chop_prob ? -x_chop : x_chop;      \
       }                                                                                            \
     }                                                                                              \
@@ -1601,6 +1703,7 @@ void BitLineMaker<T>::getAccCountsDebug(
   int batch_start = 0;
   int val_start = 0;
   int n_wo = 0;
+  uint64_t nwo_counter_start = 0;
   std::vector<chop_t> x_chopper(x_size_, 1);
   std::vector<chop_t> d_chopper(d_size_, 1);
 
@@ -1612,19 +1715,40 @@ void BitLineMaker<T>::getAccCountsDebug(
     batch_start = cwo->getBatchStart();
     val_start = cwo->getValStart();
     n_wo = cwo->getNumWeightOutputs();
+    nwo_counter_start = cwo->getNWOCounter() - n_wo;
 
     cwo_par = cwo->getPar();
     cwo->setFlexibleInSize(flexible_in_size);
 
-    CudaArray<float> tmp_x(context_, x_size_ * n_wo);
-    tmp_x.assignFromDevice(cwo->getXSwitchingProbData());
-    tmp_x.synchronize();
-    tmp_x.copyTo(x_probs);
-
-    CudaArray<float> tmp_d(context_, d_size_ * n_wo);
-    tmp_d.assignFromDevice(cwo->getDSwitchingProbData());
-    tmp_d.synchronize();
-    tmp_d.copyTo(d_probs);
+    if (n_wo > 0) {
+      if (cwo_par.use_columns) {
+        if (cwo->getXSwitchingProbData() != nullptr) {
+          CudaArray<float> tmp_x(context_, n_wo);
+          tmp_x.assignFromDevice(cwo->getXSwitchingProbData());
+          tmp_x.synchronize();
+          tmp_x.copyTo(x_probs);
+        }
+        if (cwo->getDSwitchingProbData() != nullptr) {
+          CudaArray<float> tmp_d(context_, d_size_ * n_wo);
+          tmp_d.assignFromDevice(cwo->getDSwitchingProbData());
+          tmp_d.synchronize();
+          tmp_d.copyTo(d_probs);
+        }
+      } else {
+        if (cwo->getXSwitchingProbData() != nullptr) {
+          CudaArray<float> tmp_x(context_, x_size_ * n_wo);
+          tmp_x.assignFromDevice(cwo->getXSwitchingProbData());
+          tmp_x.synchronize();
+          tmp_x.copyTo(x_probs);
+        }
+        if (cwo->getDSwitchingProbData() != nullptr) {
+          CudaArray<float> tmp_d(context_, n_wo);
+          tmp_d.assignFromDevice(cwo->getDSwitchingProbData());
+          tmp_d.synchronize();
+          tmp_d.copyTo(d_probs);
+        }
+      }
+    }
 
     CudaArray<chop_t> tmp_c(context_, x_size_);
     tmp_c.assignFromDevice(cwo->getXChopperInData());
@@ -1649,8 +1773,7 @@ void BitLineMaker<T>::getAccCountsDebug(
     std::vector<uint32_t> tmp_x;
     std::vector<uint32_t> tmp_d;
 
-    dev_x_counts_->copyTo(tmp_x);
-    dev_d_counts_->copyTo(tmp_d);
+    splitCountsToHost(tmp_x, tmp_d, *dev_counts_);
 
     int nK32 = getNK32Current();
 
@@ -1739,12 +1862,10 @@ void BitLineMaker<T>::getAccCountsDebug(
     std::vector<uint32_t> d_counts_32;
 
     if (format_ == BLMOutputFormat::UI32BO64) {
-      dev_x_counts_->copyTo(x_counts_32);
-      dev_d_counts_->copyTo(d_counts_32);
+      splitCountsToHost(x_counts_32, d_counts_32, *dev_counts_);
     }
 
-    dev_x_counts_bo64_->copyTo(x_counts);
-    dev_d_counts_bo64_->copyTo(d_counts);
+    splitCountsToHost(x_counts, d_counts, *dev_counts_bo64_);
     std::vector<kagg_t> Kc_values(current_m_batch_ + 1);
 
     if (current_ublm_) {
@@ -1887,8 +2008,29 @@ template <typename T> void BitLineMaker<T>::getCountsDebug(uint32_t *x_counts, u
     RPU_FATAL("Wrong format output requested!");
   }
 
-  dev_x_counts_->copyTo(x_counts);
-  dev_d_counts_->copyTo(d_counts);
+  std::vector<uint32_t> x_counts_32, d_counts_32;
+  splitCountsToHost(x_counts_32, d_counts_32, *dev_counts_);
+
+  const int nK32 = getNK32Current();
+  const int m_batch = current_m_batch_;
+
+  auto copy = [this, nK32, m_batch](uint32_t *dest, const std::vector<uint32_t> &counts, int size) {
+    for (int i_batch = 0; i_batch < m_batch; i_batch++) {
+      for (int k = 0; k < nK32; k++) {
+        for (int i = 0; i < size; i++) {
+          int dest_idx = i + size * (k + i_batch * nK32);
+          int idx = dest_idx;
+          if (current_out_trans_) {
+            int trans_idx = i_batch + i * m_batch;
+            idx = trans_idx % size + size * (k + trans_idx / size * nK32);
+          }
+          dest[dest_idx] = counts[idx];
+        }
+      }
+    }
+  };
+  copy(x_counts, x_counts_32, x_size_);
+  copy(d_counts, d_counts_32, d_size_);
 }
 
 template <typename T> void BitLineMaker<T>::getFPCounts(T *x_counts, T *d_counts) {
@@ -1914,6 +2056,22 @@ template <typename T> void BitLineMaker<T>::getAverageAbsMax(T &m_x, T &m_d) con
   umh_->getAverageAbsMax(m_x, m_d, current_m_batch_);
 }
 
+template <typename T>
+void BitLineMaker<T>::copySumAbsMaxToHost(CudaHostValues<T> &host_values) const {
+  if (!current_um_ || !umh_) {
+    RPU_FATAL("SumAbsMax needs update management to be turned on.");
+  }
+  umh_->copySumAbsMaxToHost(host_values, current_m_batch_);
+}
+
+template <typename T>
+void BitLineMaker<T>::copyDNozToHost(CudaHostValues<uint32_t> &host_values) const {
+  if (!current_d_sparsity_) {
+    RPU_FATAL("The number of non-zeros needs 'd_sparsity' to be turned on.");
+  }
+  host_values.copyFromDevice(dev_d_noz_->getData(), 1);
+}
+
 template <typename T> T BitLineMaker<T>::getAverageDSparsity() const {
   if (!current_d_sparsity_) {
     RPU_FATAL("Average D sparsity needs 'd_sparsity' to be turned on.");
@@ -1930,18 +2088,6 @@ template <typename T> void BitLineMaker<T>::getAverageLogAbsMax(T &m_x, T &m_d) 
   umh_->getAverageLogAbsMax(m_x, m_d, current_m_batch_);
 }
 
-#define RPU_BLM_START_KERNEL_LINEAR(ITEM_PER_THREAD)                                               \
-  int n = (Kplus1 / ITEM_PER_THREAD);                                                              \
-  int nblocks = context_->getNBlocks(x_size_ * n, nthreads_);                                      \
-  kernelUpdateGetCounts_Linear<T, ITEM_PER_THREAD><<<nblocks, nthreads_, 0, s>>>(                  \
-      x_in, x_size_, B, dev_x_counts_->getData(), nullptr, Kplus1,                                 \
-      context_->getRandomStates(nthreads_ * nblocks), res, sr);                                    \
-                                                                                                   \
-  nblocks = context_->getNBlocks(d_size_ * n, nthreads_);                                          \
-  kernelUpdateGetCounts_Linear<T, ITEM_PER_THREAD><<<nblocks, nthreads_, 0, s>>>(                  \
-      d_in, d_size_, A, dev_d_counts_->getData(), dev_d_noz, Kplus1,                               \
-      context_->getRandomStates(nthreads_ * nblocks), res, sr);
-
 template <typename T>
 template <typename XInputIteratorT, typename DInputIteratorT>
 void BitLineMaker<T>::makeCounts(
@@ -1955,7 +2101,10 @@ void BitLineMaker<T>::makeCounts(
     const bool d_trans,
     const bool out_trans,
     const int use_bo64,
-    const bool implicit_pulses) {
+    const bool implicit_pulses,
+    const bool one_hot_kernel,
+    const int wo_batch_start,
+    const int wo_every) {
   // use_bo64==1 : direct bo64
   // use_bo64==2 : translate into bo64
 
@@ -1972,6 +2121,12 @@ void BitLineMaker<T>::makeCounts(
   current_um_ = up.update_management;
   current_lr_ = lr; // save for rpu device if needed
   current_d_sparsity_ = up.d_sparsity;
+  current_x_one_hot_start_ = EyeIterHelper<T, XInputIteratorT>::isFastEye(x_in, x_size_, x_trans)
+                                 ? EyeIterHelper<T, XInputIteratorT>::getStartOffset(x_in)
+                                 : -1;
+  current_d_one_hot_start_ = EyeIterHelper<T, DInputIteratorT>::isFastEye(d_in, d_size_, d_trans)
+                                 ? EyeIterHelper<T, DInputIteratorT>::getStartOffset(d_in)
+                                 : -1;
 
   // Note: this is called even in case of LR=0 otherwise some memory
   // values will not get allocated correctly. Could mamke better
@@ -1987,7 +2142,9 @@ void BitLineMaker<T>::makeCounts(
       dev_d_noz_ = RPU::make_unique<CudaArray<uint32_t>>(context_, 1);
       context_->synchronize();
     }
-    dev_d_noz_->setConst(0); // needs to be initialized to zero..
+    if (!um_if) {
+      dev_d_noz_->setConst(0); // needs to be zero. Otherwise done in computeKandScaleValues
+    }
     dev_d_noz = dev_d_noz_->getData();
   }
 
@@ -2000,15 +2157,21 @@ void BitLineMaker<T>::makeCounts(
 
   cudaStream_t s = this->context_->getStream();
 
-  if (format_ != getFormat(use_bo64, implicit_pulses) || (buffer_BL_ / 32 < current_BL_ / 32) ||
-      (buffer_m_batch_ < m_batch)) {
-    initializeBLBuffers(m_batch, current_BL_, use_bo64, implicit_pulses);
+  const bool format_changed = format_ != getFormat(use_bo64, implicit_pulses);
+  const int req_nB = (use_bo64 > 0) ? MAX((m_batch * current_BL_ + 31) / 32, 1) : 0;
+  if (format_changed || (buffer_BL_ / 32 < current_BL_ / 32) || (buffer_m_batch_ < m_batch) ||
+      ((use_bo64 > 0) && (buffer_nB_ < req_nB))) {
+    const int alloc_m_batch = format_changed ? m_batch : MAX(buffer_m_batch_, m_batch);
+    const int alloc_BL = format_changed ? current_BL_ : MAX(buffer_BL_, current_BL_);
+    const int alloc_nB = format_changed ? req_nB : MAX(buffer_nB_, req_nB);
+    initializeBLBuffers(alloc_m_batch, alloc_BL, use_bo64, implicit_pulses, alloc_nB);
   }
 
   if ((use_bo64 > 0) && !out_trans) {
     RPU_FATAL("out_trans=false not supported for BO64");
   }
-  T *scale_values = nullptr;
+  T *x_sprob_values = nullptr;
+  T *d_sprob_values = nullptr;
   int *K_values = nullptr;
 
   if (use_umh) {
@@ -2016,15 +2179,21 @@ void BitLineMaker<T>::makeCounts(
       umh_ = RPU::make_unique<UpdateManagementHelper<T>>(context_, x_size_, d_size_);
     }
     if (um_if) {
+      const int eff_wo_every = (use_bo64 > 0 && current_ublm_) ? wo_every : 0;
+      const bool need_kc_and_sum = (use_bo64 > 0) || !one_hot_kernel;
       umh_->computeKandScaleValues(
           x_in, d_in, weight_granularity, lr, current_um_, current_ublm_, m_batch, x_trans, d_trans,
-          current_BL_, up.um_reg_scale, up.um_grad_scale);
+          current_BL_, up.um_reg_scale, up.um_grad_scale, B, A, dev_d_noz, wo_batch_start,
+          eff_wo_every, need_kc_and_sum);
 
-      scale_values = umh_->getScaleValueData();
+      x_sprob_values = umh_->getXSprobData();
+      d_sprob_values = umh_->getDSprobData();
       K_values = umh_->getKValueData();
 
-      // always compute in this case (expected by CWO)
-      umh_->computeKc(m_batch);
+      if (use_bo64 > 0) {
+        // needed by BO64 / CWO
+        umh_->computeKc(m_batch);
+      }
     }
   }
 
@@ -2061,8 +2230,8 @@ void BitLineMaker<T>::makeCounts(
     RPU_BLM_SWITCH_TRANS_TEMPLATE_UM(
         x_trans, d_trans, out_trans, current_um_, current_ublm_, kernelUpdateGetCountsBatchImplicit,
         (x_in, x_size_, B, up.x_res_implicit, dev_x_->getData(), d_in, d_size_, A,
-         up.d_res_implicit, dev_d_->getData(), dev_d_noz, current_BL_ + 1, m_batch, scale_values,
-         K_values, lr / weight_granularity));
+         up.d_res_implicit, dev_d_->getData(), dev_d_noz, current_BL_ + 1, m_batch, x_sprob_values,
+         d_sprob_values, K_values));
 
   } break;
 
@@ -2078,93 +2247,72 @@ void BitLineMaker<T>::makeCounts(
       RPU_FATAL("Expects to be NOT in floating point mode!");
     }
 
-    int Kplus1 = current_BL_ + 1;
-    bool possible_linear = (Kplus1 <= 32) && ((32 % Kplus1) == 0);
-    // always do simple_loop: fastest in any case
-    bool simple_loop = (Kplus1 > RPU_BLM_BL_TO_SELECT_SIMPLE_LOOP) || um_if;
-    simple_loop |= use_bo64 == 1; // direct bo64 only supported in simple loop
+    // always use the simple loop: fastest in any case, and the only kernel that
+    // supports update management and direct bo64
+    const int x_eye_start = current_x_one_hot_start_;
+    const int d_eye_start = (dev_d_noz == nullptr) ? current_d_one_hot_start_ : -1;
+    const int x_work = (x_eye_start >= 0) ? m_batch : (x_size_ * m_batch);
+    const int d_work = (d_eye_start >= 0) ? m_batch : (d_size_ * m_batch);
+    int m = x_work + d_work;
+    int nblocks = context_->getNBlocks(m, nthreads_);
+    nblocks = MAX(MIN(max_block_count_, nblocks), 2);
 
-    if ((m_batch == 1) && (possible_linear && (!simple_loop))) {
+    if (use_bo64 == 1) {
 
-      if (!possible_linear) {
-
-        // one block  is a little bit faster than TWOBLOCKS
-        int nblocks = context_->getNBlocks(MAX(d_size_, x_size_) * 32, nthreads_);
-
-        kernelUpdateGetCounts_Loop2<<<nblocks, nthreads_, 0, s>>>(
-            x_in, x_size_, B, dev_x_counts_->getData(), d_in, d_size_, A, dev_d_counts_->getData(),
-            dev_d_noz, Kplus1, context_->getRandomStates(nthreads_ * nblocks), res, sr);
-
+      // Only zero the active BO64 slice (at most req_nB words per x/d element).
+      if (req_nB >= buffer_nB_) {
+        CUDA_CALL(cudaMemsetAsync(
+            dev_counts_bo64_->getData(), 0, (size_t)dev_counts_bo64_->getSize() * sizeof(uint64_t),
+            s));
       } else {
-        // fast path for smaller K values (needs to be K<=32! and (K + 1) % 2 == 0)
-
-        if ((Kplus1 % RPU_BLM_ITEMS_PER_THREAD) != 0) {
-          // just set to 2 (smallest possible)
-          RPU_BLM_START_KERNEL_LINEAR(2);
-        } else {
-          RPU_BLM_START_KERNEL_LINEAR(RPU_BLM_ITEMS_PER_THREAD);
-        }
+        CUDA_CALL(cudaMemsetAsync(
+            getXCountsBo64Data(), 0, (size_t)x_size_ * (size_t)req_nB * sizeof(uint64_t), s));
+        CUDA_CALL(cudaMemsetAsync(
+            getDCountsBo64Data(), 0, (size_t)d_size_ * (size_t)req_nB * sizeof(uint64_t), s));
       }
 
+      kagg_t *Kc_values = nullptr;
+      kagg_t *Kn = nullptr;
+      if (current_ublm_) {
+        Kc_values = umh_->getKcValueData();
+        Kn = umh_->getKnData(current_ublm_, m_batch);
+      }
+      auto *random_states = context_->getRandomStates(nthreads_ * nblocks);
+      RPU_BLM_SWITCH_TRANS_TEMPLATE_UM(
+          x_trans, d_trans, out_trans, current_um_, current_ublm_,
+          kernelUpdateGetCountsBatch_SimpleLoop2,
+          (x_in, x_size_, B, getXCountsBo64Data(), d_in, d_size_, A, getDCountsBo64Data(),
+           dev_d_noz, current_BL_ + 1, m_batch, random_states, res, sr, x_sprob_values,
+           d_sprob_values, K_values, Kc_values, Kn, x_eye_start, d_eye_start));
     } else {
-      // batch or single batch with simple loop
 
-      if (simple_loop) {
-
-        int m = (d_size_ + x_size_) * m_batch;
-        int nblocks = context_->getNBlocks(m, nthreads_);
-        nblocks = MAX(MIN(max_block_count_, nblocks), 2);
-
-        if (use_bo64 == 1) {
-
-          // need to set buffers to zero
-          dev_x_counts_bo64_->setConst(0);
-          dev_d_counts_bo64_->setConst(0);
-
-          kagg_t *Kc_values = nullptr;
-          kagg_t *Kn = nullptr;
-          if (current_ublm_) {
-            Kc_values = umh_->getKcValueData();
-            Kn = umh_->getKnData(current_ublm_, m_batch);
-          }
-          auto *random_states = context_->getRandomStates(nthreads_ * nblocks);
-          RPU_BLM_SWITCH_TRANS_TEMPLATE_UM(
-              x_trans, d_trans, out_trans, current_um_, current_ublm_,
-              kernelUpdateGetCountsBatch_SimpleLoop2,
-              (x_in, x_size_, B, dev_x_counts_bo64_->getData(), d_in, d_size_, A,
-               dev_d_counts_bo64_->getData(), dev_d_noz, current_BL_ + 1, m_batch, random_states,
-               res, sr, scale_values, K_values, lr / weight_granularity, Kc_values, Kn));
-        } else {
-
-          // need to set buffers to zero for zero short-cut
-          dev_x_counts_->setConst(0);
-          dev_d_counts_->setConst(0);
-
-          RPU_BLM_SWITCH_TRANS_TEMPLATE_UM(
-              x_trans, d_trans, out_trans, current_um_, current_ublm_,
-              kernelUpdateGetCountsBatch_SimpleLoop2,
-              (x_in, x_size_, B, dev_x_counts_->getData(), d_in, d_size_, A,
-               dev_d_counts_->getData(), dev_d_noz, current_BL_ + 1, m_batch,
-               context_->getRandomStates(nthreads_ * nblocks), res, sr, scale_values, K_values,
-               lr / weight_granularity));
+      // Dense UI32 writes every output slot (including zeros). Only off-hot entries of one-hot
+      // inputs need pre-zeroing when a non-one-hot consumer may read them.
+      if (!one_hot_kernel && (x_eye_start >= 0 || d_eye_start >= 0)) {
+        const size_t nK32 = (size_t)(current_BL_ / 32 + 1);
+        if (x_eye_start >= 0) {
+          CUDA_CALL(cudaMemsetAsync(
+              getXCountsData(), 0, (size_t)x_size_ * nK32 * (size_t)m_batch * sizeof(uint32_t), s));
         }
-      } else {
-        int m = MAX(d_size_, x_size_) * m_batch * 32;
-        int nblocks = context_->getNBlocks(m, nthreads_);
-        nblocks = MIN(max_block_count_, nblocks);
-
-        RPU_BLM_SWITCH_TRANS_TEMPLATE(
-            x_trans, d_trans, out_trans, kernelUpdateGetCountsBatch_Loop2,
-            (x_in, x_size_, B, dev_x_counts_->getData(), d_in, d_size_, A, dev_d_counts_->getData(),
-             dev_d_noz, current_BL_ + 1, m_batch, context_->getRandomStates(nthreads_ * nblocks),
-             res, sr), );
+        if (d_eye_start >= 0) {
+          CUDA_CALL(cudaMemsetAsync(
+              getDCountsData(), 0, (size_t)d_size_ * nK32 * (size_t)m_batch * sizeof(uint32_t), s));
+        }
       }
+
+      RPU_BLM_SWITCH_TRANS_TEMPLATE_UM(
+          x_trans, d_trans, out_trans, current_um_, current_ublm_,
+          kernelUpdateGetCountsBatch_SimpleLoop2,
+          (x_in, x_size_, B, getXCountsData(), d_in, d_size_, A, getDCountsData(), dev_d_noz,
+           current_BL_ + 1, m_batch, context_->getRandomStates(nthreads_ * nblocks), res, sr,
+           x_sprob_values, d_sprob_values, K_values, nullptr, nullptr, x_eye_start, d_eye_start));
     }
+
     // translate to BO64 if necessary
     if (use_bo64 > 1) {
       umh_->translateTransToBatchOrder64(
-          dev_x_counts_bo64_->getData(), dev_d_counts_bo64_->getData(), dev_x_counts_->getData(),
-          dev_d_counts_->getData(), m_batch, current_BL_, current_ublm_);
+          getXCountsBo64Data(), getDCountsBo64Data(), getXCountsData(), getDCountsData(), m_batch,
+          current_BL_, current_ublm_);
     }
 
     // TODO: check this debug code
@@ -2174,7 +2322,7 @@ void BitLineMaker<T>::makeCounts(
     //            RPU::math::copyWithIterator(context_, dev_d.getData(), d_in, d_size_);
     //            context_->synchronizeDevice(); test_helper::checkCounts(
     //                dev_x.getData(), x_size_, dev_d.getData(), d_size_, current_BL_, A, B,
-    //                &*dev_x_counts_, &*dev_d_counts_);
+    //                getXCountsData(), getDCountsData());
     //            context_->synchronizeDevice(););
   } break;
 
@@ -2192,6 +2340,7 @@ void BitLineMaker<T>::dumpExtra(RPU::state_t &extra, const std::string prefix) {
 template <typename T>
 void BitLineMaker<T>::loadExtra(const RPU::state_t &extra, const std::string prefix, bool strict) {}
 
+#if RPU_BLM_PART == 0
 template class BitLineMaker<float>;
 #ifdef RPU_USE_DOUBLE
 template class BitLineMaker<double>;
@@ -2199,97 +2348,66 @@ template class BitLineMaker<double>;
 #ifdef RPU_USE_FP16
 template class BitLineMaker<half_t>;
 #endif
+#endif
 
 #define RPU_BLM_ITER_TEMPLATE(NUM_T, XITERT, DITERT)                                               \
   template void BitLineMaker<NUM_T>::makeCounts(                                                   \
       XITERT, DITERT, const PulsedUpdateMetaParameter<NUM_T> &, const NUM_T, const NUM_T,          \
-      const int, const bool, const bool, const bool, const int, const bool);
+      const int, const bool, const bool, const bool, const int, const bool, const bool, const int, \
+      const int);
 
-#define TRANSFLOAT(TRANS) TRANS, float
+#define TRANS(TRANS_VALUE, NUM_T) TRANS_VALUE, NUM_T
 
-RPU_BLM_ITER_TEMPLATE(float, const float *, const float *);
-RPU_BLM_ITER_TEMPLATE(float, float *, float *);
-RPU_BLM_ITER_TEMPLATE(float, IndexReaderInputIterator<float>, const float *);
-RPU_BLM_ITER_TEMPLATE(float, IndexReaderTransInputIterator<float>, const float *);
+// Instantiations of each part, for one number type.
+#if RPU_BLM_PART == 0
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, const NUM_T *, const NUM_T *);                                      \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, const NUM_T *, PermuterTransInputIterator<NUM_T>);
+#elif RPU_BLM_PART == 1
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, NUM_T *, NUM_T *);                                                  \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, const NUM_T *, SliceInputIterator<TRANS(true, NUM_T)>);
+#elif RPU_BLM_PART == 2
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, IndexReaderInputIterator<NUM_T>, const NUM_T *);                    \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, const NUM_T *, SliceInputIterator<TRANS(false, NUM_T)>);
+#elif RPU_BLM_PART == 3
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, IndexReaderTransInputIterator<NUM_T>, const NUM_T *);               \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, IndexReaderSliceInputIterator<TRANS(true, NUM_T)>, const NUM_T *);
+#elif RPU_BLM_PART == 4
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(                                                                           \
+      NUM_T, IndexReaderTransInputIterator<NUM_T>, PermuterTransInputIterator<NUM_T>);             \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, IndexReaderSliceInputIterator<TRANS(false, NUM_T)>, const NUM_T *);
+#elif RPU_BLM_PART == 5
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(                                                                           \
+      NUM_T, IndexReaderSliceInputIterator<TRANS(true, NUM_T)>,                                    \
+      SliceInputIterator<TRANS(true, NUM_T)>);                                                     \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, EyeInputIterator<NUM_T>, const NUM_T *);
+#elif RPU_BLM_PART == 6
+#define RPU_BLM_INSTANTIATE_PART(NUM_T)                                                            \
+  RPU_BLM_ITER_TEMPLATE(                                                                           \
+      NUM_T, IndexReaderSliceInputIterator<TRANS(false, NUM_T)>,                                   \
+      SliceInputIterator<TRANS(false, NUM_T)>);                                                    \
+  RPU_BLM_ITER_TEMPLATE(NUM_T, const NUM_T *, EyeInputIterator<NUM_T>);
+#endif
 
-RPU_BLM_ITER_TEMPLATE(
-    float, IndexReaderTransInputIterator<float>, PermuterTransInputIterator<float>);
-RPU_BLM_ITER_TEMPLATE(
-    float, IndexReaderSliceInputIterator<TRANSFLOAT(true)>, SliceInputIterator<TRANSFLOAT(true)>);
-RPU_BLM_ITER_TEMPLATE(
-    float, IndexReaderSliceInputIterator<TRANSFLOAT(false)>, SliceInputIterator<TRANSFLOAT(false)>);
-
-RPU_BLM_ITER_TEMPLATE(float, const float *, PermuterTransInputIterator<float>);
-RPU_BLM_ITER_TEMPLATE(float, const float *, SliceInputIterator<TRANSFLOAT(true)>);
-RPU_BLM_ITER_TEMPLATE(float, const float *, SliceInputIterator<TRANSFLOAT(false)>);
-RPU_BLM_ITER_TEMPLATE(float, IndexReaderSliceInputIterator<TRANSFLOAT(true)>, const float *);
-RPU_BLM_ITER_TEMPLATE(float, IndexReaderSliceInputIterator<TRANSFLOAT(false)>, const float *);
-RPU_BLM_ITER_TEMPLATE(float, EyeInputIterator<float>, const float *);
-RPU_BLM_ITER_TEMPLATE(float, const float *, EyeInputIterator<float>);
-
-#undef TRANSFLOAT
-
+RPU_BLM_INSTANTIATE_PART(float)
 #ifdef RPU_USE_DOUBLE
-#define TRANSDOUBLE(TRANS) TRANS, double
-
-RPU_BLM_ITER_TEMPLATE(double, const double *, const double *);
-RPU_BLM_ITER_TEMPLATE(double, double *, double *);
-RPU_BLM_ITER_TEMPLATE(double, IndexReaderInputIterator<double>, const double *);
-RPU_BLM_ITER_TEMPLATE(double, IndexReaderTransInputIterator<double>, const double *);
-RPU_BLM_ITER_TEMPLATE(
-    double, IndexReaderTransInputIterator<double>, PermuterTransInputIterator<double>);
-RPU_BLM_ITER_TEMPLATE(
-    double,
-    IndexReaderSliceInputIterator<TRANSDOUBLE(true)>,
-    SliceInputIterator<TRANSDOUBLE(true)>);
-RPU_BLM_ITER_TEMPLATE(
-    double,
-    IndexReaderSliceInputIterator<TRANSDOUBLE(false)>,
-    SliceInputIterator<TRANSDOUBLE(false)>);
-
-RPU_BLM_ITER_TEMPLATE(double, const double *, PermuterTransInputIterator<double>);
-RPU_BLM_ITER_TEMPLATE(double, const double *, SliceInputIterator<TRANSDOUBLE(true)>);
-RPU_BLM_ITER_TEMPLATE(double, const double *, SliceInputIterator<TRANSDOUBLE(false)>);
-RPU_BLM_ITER_TEMPLATE(double, IndexReaderSliceInputIterator<TRANSDOUBLE(true)>, const double *);
-RPU_BLM_ITER_TEMPLATE(double, IndexReaderSliceInputIterator<TRANSDOUBLE(false)>, const double *);
-RPU_BLM_ITER_TEMPLATE(double, EyeInputIterator<double>, const double *);
-RPU_BLM_ITER_TEMPLATE(double, const double *, EyeInputIterator<double>);
-
-#undef TRANSDOUBLE
+RPU_BLM_INSTANTIATE_PART(double)
 #endif
-
 #ifdef RPU_USE_FP16
-#define TRANSHALF(TRANS) TRANS, half_t
-
-RPU_BLM_ITER_TEMPLATE(half_t, const half_t *, const half_t *);
-RPU_BLM_ITER_TEMPLATE(half_t, half_t *, half_t *);
-RPU_BLM_ITER_TEMPLATE(half_t, IndexReaderInputIterator<half_t>, const half_t *);
-RPU_BLM_ITER_TEMPLATE(half_t, IndexReaderTransInputIterator<half_t>, const half_t *);
-RPU_BLM_ITER_TEMPLATE(
-    half_t, IndexReaderTransInputIterator<half_t>, PermuterTransInputIterator<half_t>);
-RPU_BLM_ITER_TEMPLATE(
-    half_t, IndexReaderSliceInputIterator<TRANSHALF(true)>, SliceInputIterator<TRANSHALF(true)>);
-RPU_BLM_ITER_TEMPLATE(
-    half_t, IndexReaderSliceInputIterator<TRANSHALF(false)>, SliceInputIterator<TRANSHALF(false)>);
-
-RPU_BLM_ITER_TEMPLATE(half_t, const half_t *, PermuterTransInputIterator<half_t>);
-RPU_BLM_ITER_TEMPLATE(half_t, const half_t *, SliceInputIterator<TRANSHALF(true)>);
-RPU_BLM_ITER_TEMPLATE(half_t, const half_t *, SliceInputIterator<TRANSHALF(false)>);
-RPU_BLM_ITER_TEMPLATE(half_t, IndexReaderSliceInputIterator<TRANSHALF(true)>, const half_t *);
-RPU_BLM_ITER_TEMPLATE(half_t, IndexReaderSliceInputIterator<TRANSHALF(false)>, const half_t *);
-RPU_BLM_ITER_TEMPLATE(half_t, EyeInputIterator<half_t>, const half_t *);
-RPU_BLM_ITER_TEMPLATE(half_t, const half_t *, EyeInputIterator<half_t>);
-
-#undef TRANSHALF
+RPU_BLM_INSTANTIATE_PART(half_t)
 #endif
 
+#undef RPU_BLM_INSTANTIATE_PART
+#undef TRANS
 #undef RPU_BLM_ITER_TEMPLATE
 
 #undef RPU_BLM_SWITCH_TRANS_TEMPLATE
 #undef RPU_BLM_SWITCH_TRANS_TEMPLATE_UM
-#undef RPU_BLM_ITEMS_PER_THREAD
-#undef RPU_BLM_START_KERNEL_LINEAR
-#undef RPU_BLM_BL_TO_SELECT_SIMPLE_LOOP
 #undef LASTK32MASK
 #undef RPU_BLM_DEFINE_NK32
 #undef RPU_BLM_DEFINE_NK32_BATCH
@@ -2300,6 +2418,7 @@ RPU_BLM_ITER_TEMPLATE(half_t, const half_t *, EyeInputIterator<half_t>);
 #undef RPU_BLM_DEBUG_BATCH_FINISH
 #undef DISCRETIZE_VALUE_STOCH_DEFINITIONS
 #undef DISCRETIZE_VALUE_STOCH
+#undef DISCRETIZE_VALUE_STOCH_LAZY
 #undef DISCRETIZE_VALUE
 #undef GET_COUNTS_INNER_LOOP
 #undef GET_COUNTS_LOOP

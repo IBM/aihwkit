@@ -582,8 +582,8 @@ drop implementation.
 
 Example of how to use the linaer algebra module. It uses an flexible
 GMRES algorithm with analog preconditioner. Note that the example
-needs additional python packages which can be installed with `pip
-install -r requirements-examples.txt`.
+needs additional python packages which can be installed with
+`pip install "aihwkit[examples]"`.
 
 ## Example 30: [`30_external_hardware_aware_model.py`]
 Example of how to import and perform inference using a model which

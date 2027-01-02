@@ -202,6 +202,11 @@ ChoppedTransferRPUDevice<T>::ChoppedTransferRPUDevice(const ChoppedTransferRPUDe
   m_d_ = other.m_d_;
   d_sparsity_ = other.d_sparsity_;
   transfer_counter_ = other.transfer_counter_;
+  batch_sample_idx_ = other.batch_sample_idx_;
+  batch_m_batch_ = other.batch_m_batch_;
+  batch_x_max_sum_ = other.batch_x_max_sum_;
+  batch_d_max_sum_ = other.batch_d_max_sum_;
+  batch_d_sparsity_sum_ = other.batch_d_sparsity_sum_;
 }
 
 // copy assignment
@@ -232,6 +237,11 @@ ChoppedTransferRPUDevice<T>::operator=(ChoppedTransferRPUDevice<T> &&other) noex
   m_d_ = other.m_d_;
   d_sparsity_ = other.d_sparsity_;
   transfer_counter_ = other.transfer_counter_;
+  batch_sample_idx_ = other.batch_sample_idx_;
+  batch_m_batch_ = other.batch_m_batch_;
+  batch_x_max_sum_ = other.batch_x_max_sum_;
+  batch_d_max_sum_ = other.batch_d_max_sum_;
+  batch_d_sparsity_sum_ = other.batch_d_sparsity_sum_;
   return *this;
 }
 
@@ -251,6 +261,21 @@ void ChoppedTransferRPUDevice<T>::populate(
   m_d_ = (T)0.0;
   d_sparsity_ = (T)0.0;
   transfer_counter_ = 0;
+  batch_sample_idx_ = 0;
+  batch_m_batch_ = 1;
+  batch_x_max_sum_ = (T)0.0;
+  batch_d_max_sum_ = (T)0.0;
+  batch_d_sparsity_sum_ = (T)0.0;
+}
+
+template <typename T> int ChoppedTransferRPUDevice<T>::resetCounters(bool force) {
+  transfer_counter_ = 0;
+  batch_sample_idx_ = 0;
+  batch_m_batch_ = 1;
+  batch_x_max_sum_ = (T)0.0;
+  batch_d_max_sum_ = (T)0.0;
+  batch_d_sparsity_sum_ = (T)0.0;
+  return BufferedTransferRPUDevice<T>::resetCounters(force);
 }
 
 template <typename T>
@@ -259,7 +284,7 @@ int ChoppedTransferRPUDevice<T>::getTransferEvery(
   const auto &par = getPar();
   if (par.usesAutoTransferEvery()) {
     T t = par.getAutoTransferEvery(this->rpu_device_vec_[didx]->getNumStates(), up);
-    return MAX(1, (int)roundf(t));
+    return MAX(1, (int)floorf(t));
   }
   return BufferedTransferRPUDevice<T>::getTransferEvery(didx, m_batch, up);
 }
@@ -311,22 +336,49 @@ void ChoppedTransferRPUDevice<T>::initUpdateCycle(
     const int x_inc,
     const T *d_input,
     const int d_inc) {
-  // called once per vector update
+  // called once per vector update; accumulate batch stats and flush once at end of mini-batch
+  // to match CUDA's startAutoScale / finishAutoScale semantics.
   const auto &par = getPar();
 
-  if (par.auto_scale) {
-    // a little inefficient since the max might have been already computed in the updater..
+  if (batch_sample_idx_ == 0) {
+    batch_m_batch_ = MAX(m_batch_info, 1);
+    batch_x_max_sum_ = (T)0.0;
+    batch_d_max_sum_ = (T)0.0;
+    batch_d_sparsity_sum_ = (T)0.0;
+  }
+
+  if (par.auto_scale && x_input != nullptr && d_input != nullptr) {
     T x_abs_max = Find_Absolute_Max<T>(x_input, this->x_size_, x_inc);
     T d_abs_max = Find_Absolute_Max<T>(d_input, this->d_size_, d_inc);
-    par.updateAutoScale(m_x_, x_abs_max, m_batch_info);
-    par.updateAutoScale(m_d_, d_abs_max, m_batch_info);
+    batch_x_max_sum_ += x_abs_max;
+    batch_d_max_sum_ += d_abs_max;
   }
   if (up.d_sparsity) {
-    par.updateAutoScale(d_sparsity_, up._d_sparsity, m_batch_info);
+    batch_d_sparsity_sum_ += up._d_sparsity;
   }
 
   BufferedTransferRPUDevice<T>::initUpdateCycle(
       weights, up, current_lr, m_batch_info, x_input, x_inc, d_input, d_inc);
+}
+
+template <typename T>
+void ChoppedTransferRPUDevice<T>::finishUpdateCycle(
+    T **weights, const PulsedUpdateMetaParameter<T> &up, T current_lr, int m_batch_info) {
+  BufferedTransferRPUDevice<T>::finishUpdateCycle(weights, up, current_lr, m_batch_info);
+
+  batch_sample_idx_++;
+  if (batch_sample_idx_ >= batch_m_batch_) {
+    const auto &par = getPar();
+    const T inv_mb = (T)1.0 / (T)batch_m_batch_;
+    if (par.auto_scale) {
+      par.updateAutoScale(m_x_, batch_x_max_sum_ * inv_mb, 1);
+      par.updateAutoScale(m_d_, batch_d_max_sum_ * inv_mb, 1);
+    }
+    if (up.d_sparsity) {
+      par.updateAutoScale(d_sparsity_, batch_d_sparsity_sum_ * inv_mb, 1);
+    }
+    batch_sample_idx_ = 0;
+  }
 }
 
 template <typename T>
@@ -402,25 +454,35 @@ void ChoppedTransferRPUDevice<T>::readAndUpdate(
 
   // forward / update
   const T *v_in = vec;
+  bool in_chop = in_chopper_[(size_t)(i_slice_start)];
 
-  // first read from previous device
-  this->readVector(FROM_DEVICE_IDX, v_in, v_out, (T)1.0);
+  // Apply in_chopper to the read input vector before transfer_io (matching CUDA),
+  // so inp_asymmetry / out_asymmetry see the exact same signed input.
+  if (in_chop) {
+    transfer_in_tmp_.resize(in_size);
+    for (int k = 0; k < in_size; ++k) {
+      transfer_in_tmp_[k] = -v_in[k];
+    }
+    this->readVector(FROM_DEVICE_IDX, transfer_in_tmp_.data(), v_out, (T)1.0);
+  } else {
+    this->readVector(FROM_DEVICE_IDX, v_in, v_out, (T)1.0);
+  }
 
   // add into to FP buffer
   int i_w = use_cols ? i_slice_start : this->x_size_ * i_slice_start;
 
   int non_zero_count = 0;
-  bool in_chop = in_chopper_[(size_t)(i_slice_start)];
 
   // Standard TTv2/TTv3 buffer accumulation:
   //   H += lr_scale * A
   // After taking steps, H is reduced (momentum decay or forget_buffer).
+  // Note: in_chop is already applied in v_out via the input vector above.
   PRAGMA_SIMD
   for (int j = 0; j < out_size; j++) {
 
     T omega = no_buffer ? (T)0.0 : fp_w[i_w];
     T val = v_out[j] * lr_scale;
-    T val_signed = (in_chop != out_chopper_[j]) ? -val : val;
+    T val_signed = out_chopper_[j] ? -val : val;
 
     omega += val_signed;
     T n_steps = 0.0;
@@ -450,8 +512,8 @@ void ChoppedTransferRPUDevice<T>::readAndUpdate(
         in_chopper_[(size_t)(i_slice_start)] = !in_chopper_[(size_t)(i_slice_start)];
       }
     } else {
-      const uint64_t n_samples = MAX((int)ceilf((T)1.0 / par.in_chop_prob), 2);
-      if ((this->transfer_counter_ % n_samples) + 1 == n_samples) {
+      const uint64_t in_chop_every = MAX((int)ceilf((T)1.0 / par.in_chop_prob), 1);
+      if ((this->transfer_counter_ % in_chop_every) == 0) {
         in_chopper_[(size_t)(i_slice_start)] = !in_chopper_[(size_t)(i_slice_start)];
       }
     }
@@ -542,15 +604,18 @@ void ChoppedTransferRPUDevice<T>::reduceToWeights(T **weights) const {
   // the read path (readAndUpdate): +1 when the two choppers agree, -1 when
   // they differ (i.e. c_d[i] * c_x[j] expressed as an XOR of the flags).
 
-  T *A = *this->weights_vec_[0];
-  int size = this->x_size_ * this->d_size_;
+  const auto &d_chopper = (par.transfer_columns) ? out_chopper_ : in_chopper_;
+  const auto &x_chopper = (par.transfer_columns) ? in_chopper_ : out_chopper_;
+  T **A = this->weights_vec_[0];
 
-  // Layout: W[x_idx * d_size + d_idx] (column-major, d as inner dimension)
-  for (int idx = 0; idx < size; idx++) {
-    int d_idx = idx % this->d_size_;
-    int x_idx = idx / this->d_size_;
-    T chop = (in_chopper_[x_idx] != out_chopper_[d_idx]) ? (T)-1.0 : (T)1.0;
-    weights[0][idx] += gamma * (chop - (T)1.0) * A[idx];
+  // CPU weights are row-major: weights[d_idx][x_idx]
+  for (int i = 0; i < this->d_size_; ++i) {
+    const bool dc = d_chopper[i];
+    PRAGMA_SIMD
+    for (int j = 0; j < this->x_size_; ++j) {
+      T chop = (x_chopper[j] != dc) ? (T)-1.0 : (T)1.0;
+      weights[i][j] += gamma * (chop - (T)1.0) * A[i][j];
+    }
   }
 }
 

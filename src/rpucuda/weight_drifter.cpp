@@ -103,6 +103,20 @@ void WeightDrifter<T>::saturate(T *weights, const T *min_bounds, const T *max_bo
 }
 
 template <typename T>
+void WeightDrifter<T>::saturateProcedural(T *weights, const ProceduralBaseParams &bp) {
+  for (int d_idx = 0; d_idx < bp.d_size; ++d_idx) {
+    const int row_off = d_idx * bp.x_size;
+    for (int x_idx = 0; x_idx < bp.x_size; ++x_idx) {
+      float w_min, sd, w_max, su;
+      procedural::generateBaseParam4(bp, d_idx, x_idx, w_min, sd, w_max, su);
+      const int i = row_off + x_idx;
+      weights[i] = MIN(MAX((T)w_min, weights[i]), (T)w_max);
+      previous_weights_[i] = MIN(MAX((T)w_min, previous_weights_[i]), (T)w_max);
+    }
+  }
+}
+
+template <typename T>
 void WeightDrifter<T>::apply(T *weights, T time_since_last_call, RNG<T> &rng) {
 
   if (previous_weights_.size() != (size_t)size_) {

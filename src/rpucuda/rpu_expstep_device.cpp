@@ -106,14 +106,51 @@ void ExpStepRPUDevice<T>::doSparseUpdate(
     T **weights, int i, const int *x_signed_indices, int x_count, int d_sign, RNG<T> *rng) {
 
   const auto &par = getPar();
-  T *scale_down = this->w_scale_down_[i];
-  T *scale_up = this->w_scale_up_[i];
   T *w = par.usesPersistentWeight() ? this->w_persistent_[i] : weights[i];
   T *w_apparent = weights[i];
+  T write_noise_std = par.getScaledWriteNoise();
+
+  if (this->isProceduralParams()) {
+    const ProceduralBaseParams bp = this->buildProceduralBaseParams();
+    if (par.hasComplexNoise()) {
+      PULSED_UPDATE_W_LOOP(
+          float w_min_f;
+          float sd_f;
+          float w_max_f;
+          float su_f;
+          procedural::generateBaseParam4(bp, i, j, w_min_f, sd_f, w_max_f, su_f);
+          T mn = (T)w_min_f;
+          T mx = (T)w_max_f;
+          T sd = (T)sd_f;
+          T su = (T)su_f;
+          update_once_complex_noise(
+              w[j], w_apparent[j], sign, mn, mx, sd, su, par.es_a, par.es_b, par.es_A_down,
+              par.es_A_up, par.es_gamma_down, par.es_gamma_up, par.dw_min_std, par.dw_min_std_add,
+              par.dw_min_std_slope, write_noise_std, rng););
+    } else {
+      PULSED_UPDATE_W_LOOP(
+          float w_min_f;
+          float sd_f;
+          float w_max_f;
+          float su_f;
+          procedural::generateBaseParam4(bp, i, j, w_min_f, sd_f, w_max_f, su_f);
+          T mn = (T)w_min_f;
+          T mx = (T)w_max_f;
+          T sd = (T)sd_f;
+          T su = (T)su_f;
+          update_once(
+              w[j], w_apparent[j], sign, mn, mx, sd, su, par.es_a, par.es_b, par.es_A_down,
+              par.es_A_up, par.es_gamma_down, par.es_gamma_up, par.dw_min_std, write_noise_std,
+              rng););
+    }
+    return;
+  }
+
+  T *scale_down = this->w_scale_down_[i];
+  T *scale_up = this->w_scale_up_[i];
   T *min_bound = this->w_min_bound_[i];
   T *max_bound = this->w_max_bound_[i];
 
-  T write_noise_std = par.getScaledWriteNoise();
   if (par.hasComplexNoise()) {
     PULSED_UPDATE_W_LOOP(update_once_complex_noise(
                              w[j], w_apparent[j], sign, min_bound[j], max_bound[j], scale_down[j],
@@ -134,14 +171,52 @@ template <typename T>
 void ExpStepRPUDevice<T>::doDenseUpdate(T **weights, int *coincidences, RNG<T> *rng) {
 
   const auto &par = getPar();
-  T *scale_down = this->w_scale_down_[0];
-  T *scale_up = this->w_scale_up_[0];
   T *w = par.usesPersistentWeight() ? this->w_persistent_[0] : weights[0];
   T *w_apparent = weights[0];
+  T write_noise_std = par.getScaledWriteNoise();
+
+  if (this->isProceduralParams()) {
+    const ProceduralBaseParams bp = this->buildProceduralBaseParams();
+    if (par.hasComplexNoise()) {
+      PULSED_UPDATE_W_LOOP_DENSE(
+          float w_min_f;
+          float sd_f;
+          float w_max_f;
+          float su_f;
+          procedural::generateBaseParam4(
+              bp, j / this->x_size_, j % this->x_size_, w_min_f, sd_f, w_max_f, su_f);
+          T mn = (T)w_min_f;
+          T mx = (T)w_max_f;
+          T sd = (T)sd_f;
+          T su = (T)su_f;
+          update_once_complex_noise(
+              w[j], w_apparent[j], sign, mn, mx, sd, su, par.es_a, par.es_b, par.es_A_down,
+              par.es_A_up, par.es_gamma_down, par.es_gamma_up, par.dw_min_std, par.dw_min_std_add,
+              par.dw_min_std_slope, write_noise_std, rng););
+    } else {
+      PULSED_UPDATE_W_LOOP_DENSE(
+          float w_min_f;
+          float sd_f;
+          float w_max_f;
+          float su_f;
+          procedural::generateBaseParam4(
+              bp, j / this->x_size_, j % this->x_size_, w_min_f, sd_f, w_max_f, su_f);
+          T mn = (T)w_min_f;
+          T mx = (T)w_max_f;
+          T sd = (T)sd_f;
+          T su = (T)su_f;
+          update_once(
+              w[j], w_apparent[j], sign, mn, mx, sd, su, par.es_a, par.es_b, par.es_A_down,
+              par.es_A_up, par.es_gamma_down, par.es_gamma_up, par.dw_min_std, write_noise_std,
+              rng););
+    }
+    return;
+  }
+
+  T *scale_down = this->w_scale_down_[0];
+  T *scale_up = this->w_scale_up_[0];
   T *min_bound = this->w_min_bound_[0];
   T *max_bound = this->w_max_bound_[0];
-
-  T write_noise_std = par.getScaledWriteNoise();
   if (par.hasComplexNoise()) {
 
     PULSED_UPDATE_W_LOOP_DENSE(

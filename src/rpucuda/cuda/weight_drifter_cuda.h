@@ -29,6 +29,7 @@ public:
   inline bool isActive() { return active_; };
 
   void saturate(T *weights, param_t *dev_4params);
+  void saturateProcedural(T *weights, const ProceduralBaseParams &bp);
   const T *getNu() const { return dev_nu_ == nullptr ? nullptr : dev_nu_->getDataConst(); };
   // copies nu from the host drifter without resetting the drift state
   void setNuFrom(const WeightDrifter<T> &wd, int x_size, int d_size);

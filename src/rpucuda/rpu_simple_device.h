@@ -7,6 +7,7 @@
 #pragma once
 
 #include "math_util.h"
+#include "procedural_param_gen.h"
 #include "rng.h"
 #include "rpu.h"
 #include "rpu_pulsed_meta_parameter.h"
@@ -66,6 +67,7 @@ template <typename T> struct AbstractRPUDeviceMetaParameter : SimpleMetaParamete
     return std::unique_ptr<AbstractRPUDeviceMetaParameter<T>>(clone());
   }
   virtual DeviceUpdateType implements() const = 0;
+  virtual void setProceduralParamsMode(ProceduralParamsMode mode) { UNUSED(mode); }
   virtual void initialize() {
     _par_initialized = true;
     _device_parameter_mode_manual = false;
@@ -128,6 +130,7 @@ public:
   virtual void getDeviceParameter(T **weights, std::vector<T *> &data_ptrs) = 0;
   virtual void setDeviceParameter(T **out_weights, const std::vector<T *> &data_ptrs) = 0;
   virtual int getHiddenWeightsCount() const = 0;
+  virtual std::vector<T> getHiddenWeightsData() const { return std::vector<T>(); };
   virtual void setHiddenWeights(const std::vector<T> &data) = 0;
   virtual int getHiddenUpdateIdx() const { return 0; };
   virtual void setHiddenUpdateIdx(int idx) {};
@@ -160,6 +163,7 @@ public:
   virtual int getXSize() const = 0;
   virtual AbstractRPUDeviceMetaParameter<T> &getPar() const = 0;
   virtual bool isPulsedDevice() const { return false; };
+  virtual bool hasProceduralParams() const { return false; };
 
   virtual void decayWeights(T **weights, bool bias_no_decay) = 0;
   virtual void decayWeights(T **weights, T alpha, bool bias_no_decay) = 0;

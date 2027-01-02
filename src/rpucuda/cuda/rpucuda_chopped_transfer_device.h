@@ -35,6 +35,11 @@ public:
     swap(a.cwo_, b.cwo_);
     swap(a.m_x_, b.m_x_);
     swap(a.m_d_, b.m_d_);
+    swap(a.d_sparsity_, b.d_sparsity_);
+    swap(a.h_sum_abs_max_, b.h_sum_abs_max_);
+    swap(a.h_d_noz_, b.h_d_noz_);
+    swap(a.pending_abs_max_m_batch_, b.pending_abs_max_m_batch_);
+    swap(a.pending_d_noz_m_batch_, b.pending_d_noz_m_batch_);
   };
 
   void runUpdateKernel(
@@ -97,6 +102,25 @@ public:
   void dumpExtra(RPU::state_t &extra, const std::string prefix) override;
   void loadExtra(const RPU::state_t &extra, const std::string prefix, bool strict) override;
 
+  bool getWeightOutputSignalParams(
+      int m_batch,
+      const PulsedUpdateMetaParameter<T> &up,
+      int &wo_batch_start,
+      int &wo_every) const override {
+    UNUSED(up);
+    if (!cwo_ || !cwo_->getPar().isEnabled() || cwo_->getEvery() <= 0) {
+      return false;
+    }
+    const int every = cwo_->getEvery();
+    const int batch_start = cwo_->getNextBatchStart();
+    if (batch_start + m_batch < every) {
+      return false;
+    }
+    wo_every = every;
+    wo_batch_start = batch_start;
+    return true;
+  };
+
 protected:
   void reduceToWeights(CudaContextPtr c, T *dev_weights) override;
   int getTransferEvery(
@@ -104,13 +128,29 @@ protected:
   T getPulseCountLearningRate(
       T lr, int current_m_batch, const PulsedUpdateMetaParameter<T> &up) override;
   std::unique_ptr<ChoppedWeightOutput<T>> cwo_ = nullptr;
-  inline T getCurrentGradStrength() const { return m_x_ * m_d_; };
-  inline T getCurrentDSparsity() const { return d_sparsity_; };
+  inline T getCurrentGradStrength() const {
+    finishAutoScale();
+    return m_x_ * m_d_;
+  };
+  inline T getCurrentDSparsity() const {
+    finishAutoScale();
+    return d_sparsity_;
+  };
 
 private:
-  T m_x_ = (T)0.0;
-  T m_d_ = (T)0.0;
-  T d_sparsity_ = (T)0.0;
+  /* The statistics of an update are copied to the host without waiting for the device. They are
+     only needed in the next update, so that m_x_, m_d_, and d_sparsity_ are updated later. Needs to
+     be called before any of them is used. */
+  void startAutoScale(const BitLineMaker<T> *blm, int m_batch, bool d_sparsity);
+  void finishAutoScale() const;
+
+  mutable T m_x_ = (T)0.0;
+  mutable T m_d_ = (T)0.0;
+  mutable T d_sparsity_ = (T)0.0;
+  std::unique_ptr<CudaHostValues<T>> h_sum_abs_max_ = nullptr;
+  std::unique_ptr<CudaHostValues<uint32_t>> h_d_noz_ = nullptr;
+  mutable int pending_abs_max_m_batch_ = 0; // 0: nothing to read
+  mutable int pending_d_noz_m_batch_ = 0;
 };
 
 } // namespace RPU

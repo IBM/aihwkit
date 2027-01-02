@@ -705,7 +705,9 @@ inline bool finalizeOutputImplStage5(ARGS) {
         bound_test_passed = false;
       } else if (value < -bound) {
         value = -bound;
-        bound_test_passed = !io.bm_test_negative_bound;
+        if (io.bm_test_negative_bound) {
+          bound_test_passed = false;
+        }
       }
     } else {
       value = value > bound ? bound : value;
@@ -766,7 +768,7 @@ bool ForwardBackwardPassIOManaged<T>::finalizeOutput(
     const MVParameter<T> &mv_pars,
     const IOMetaParameter<T> &io) {
 
-  if (io.out_asymmetry > (T)0.0) {
+  if (io.out_asymmetry != (T)0.0) {
     return finalizeOutputImplStage1<T, true>(out_values, out_size, out_inc, mv_pars, io, rng_);
   } else {
     return finalizeOutputImplStage1<T, false>(out_values, out_size, out_inc, mv_pars, io, rng_);

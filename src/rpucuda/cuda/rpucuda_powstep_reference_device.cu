@@ -13,6 +13,51 @@ namespace RPU {
 
 template <typename T> struct UpdateFunctorPowStepReference {
 
+  // the division is costly and thus only done once per weight
+  T inv_range = (T)0.0;
+
+  __device__ __forceinline__ void prepare(const param4_t &par_4, const T *) {
+    T range = (T)par_4.z - (T)par_4.x;
+    inv_range = (range != (T)0.0) ? (T)1.0 / range : (T)0.0;
+  }
+
+  using CanApplyOne = std::true_type;
+
+  __device__ __forceinline__ bool isActive() const { return inv_range != (T)0.0; }
+
+  __device__ __forceinline__ void
+  enterWeight(T &w, const param4_t &par_4, const param2_t &, const T &ref) const {
+    w = clampBound(w + ref, (T)par_4.x, (T)par_4.z);
+  }
+
+  __device__ __forceinline__ T getApparentWeight(T w, const param2_t &, const T &ref) const {
+    return w - ref;
+  }
+
+  template <bool has_noise>
+  __device__ __forceinline__ void applyOne(
+      T &w,
+      uint32_t negative,
+      const param4_t &par_4,
+      const param2_t &gamma_down_up,
+      const T *,
+      T noise_std_dw,
+      T stoch_z) const {
+    T wmin = (T)par_4.x;
+    T wmax = (T)par_4.z;
+    T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);
+    T gamma = (negative > 0) ? ((T)gamma_down_up.y) : ((T)gamma_down_up.x);
+    T bound = (negative > 0) ? wmax : wmin;
+    T inv_signed_range = (negative > 0) ? inv_range : -inv_range;
+    T dw = scale * (T)__powf((bound - w) * inv_signed_range, gamma);
+    if (has_noise) {
+      w += dw * ((T)1.0 + noise_std_dw * stoch_z);
+    } else {
+      w += dw;
+    }
+    w = clampBound(w, wmin, wmax);
+  }
+
   __device__ __forceinline__ void operator()(
       T &weight,
       uint32_t n,
@@ -23,75 +68,28 @@ template <typename T> struct UpdateFunctorPowStepReference {
       const T *global_par,
       const int global_params_count,
       T noise_std_dw,
-      curandState &local_state) {
+      PulseRng &local_state) {
 
     UNUSED(global_params_count); // fixed
-    UNUSED(global_par);          // fixed
 
     T wmin = par_4.x; // [0]
     T wmax = par_4.z; // [2]
-    T range = wmax - wmin;
-    if (range == (T)0.0) {
+    if (inv_range == (T)0.0) {
       return;
     }
-    T &w = weight;
+    // first add reference (needs to be a copy, so that the weight is kept in a register)
+    T w = weight + ref;
+    // the weight might be set beyond the bounds, where the power function would be NaN
+    w = (w > wmax) ? wmax : w;
+    w = (w < wmin) ? wmin : w;
 
-    // first add reference:
-    w += ref;
-
-    // negative > 0 means sign < 0 and thus up-direction
-    T scale = (negative > 0) ? ((T)par_4.w) : (-(T)par_4.y);                //[3] (up), [1] (down)
-    T gamma = (negative > 0) ? ((T)gamma_down_up.y) : ((T)gamma_down_up.x); // [1] (up), [0] (down)
-
-    // up direction: ((wmax - w) / range) ^ gamma
-    // down direction:  ((w - wmin) / range) ^ gamma  == (1 - (wmax - w)/range) ^ gamma
-
-    // n is larger 0 in any case
-    if (n == 1) {
-      T x = (wmax - w) / range;
-      T dw = scale * ((negative > 0) ? (T)__powf(x, gamma) : (T)__powf((T)1.0 - x, gamma));
-
-      if (noise_std_dw > (T)0.0) {
-        T stoch_value = curand_normal(&local_state);
-        stoch_value *= noise_std_dw;
-        w += dw * ((T)1.0 + stoch_value);
-      } else {
-        w += dw;
-      }
-      w = (w > wmax) ? wmax : w;
-      w = (w < wmin) ? wmin : w;
-
-    } else {
-      if (noise_std_dw > (T)0.0) {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          T stoch_value = curand_normal(&local_state);
-          stoch_value *= noise_std_dw;
-          T x = (wmax - w) / range;
-          T dw = scale * ((negative > 0) ? (T)__powf(x, gamma) : (T)__powf((T)1.0 - x, gamma));
-          w += dw * ((T)1.0 + stoch_value);
-          // better always check both bounds
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      } else {
-        for (int i_updates = 0; i_updates < n; i_updates++) {
-          T x = (wmax - w) / range;
-          w += scale * ((negative > 0) ? (T)__powf(x, gamma) : (T)__powf((T)1.0 - x, gamma));
-          // better always check both bounds
-          w = (w > wmax) ? wmax : w;
-          w = (w < wmin) ? wmin : w;
-        }
-      }
-    }
+    applySamePulses(
+        *this, w, n, negative, par_4, gamma_down_up, global_par, noise_std_dw, local_state);
 
     // subtract reference again
-    w -= ref;
+    weight = w - ref;
   }
 };
-
-#define ARGS                                                                                       \
-  (this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,           \
-   par.getName())
 
 template <typename T>
 pwukpvec_t<T> PowStepReferenceRPUDeviceCuda<T>::getUpdateKernels(
@@ -99,24 +97,12 @@ pwukpvec_t<T> PowStepReferenceRPUDeviceCuda<T>::getUpdateKernels(
 
   pwukpvec_t<T> v;
   const auto &par = getPar();
-  v.push_back(
-      RPU::make_unique<PWUKernelParameterSingleFunctor<T, UpdateFunctorPowStepReference<T>, 1>>
-          ARGS);
-  v.push_back(
-      RPU::make_unique<PWUKernelParameterBatchFunctor<T, UpdateFunctorPowStepReference<T>, 1>>
-          ARGS);
-  v.push_back(
-      RPU::make_unique<PWUKernelParameterBatchSharedFunctor<T, UpdateFunctorPowStepReference<T>, 1>>
-          ARGS);
-  v.push_back(
-      RPU::make_unique<
-          PWUKernelParameterBatchSharedWeightOutputFunctor<T, UpdateFunctorPowStepReference<T>, 1>>
-          ARGS);
+  addFunctorKernels<T, UpdateFunctorPowStepReference<T>, 1>(
+      v, this->context_, this->x_size_, this->d_size_, m_batch, nK32, use_bo64, out_trans, up,
+      par.getName());
 
   return v;
 }
-
-#undef ARGS
 
 template class PowStepReferenceRPUDeviceCuda<float>;
 #ifdef RPU_USE_DOUBLE

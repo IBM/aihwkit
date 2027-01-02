@@ -86,14 +86,28 @@ void PiecewiseStepRPUDevice<T>::doSparseUpdate(
     T **weights, int i, const int *x_signed_indices, int x_count, int d_sign, RNG<T> *rng) {
 
   const auto &par = getPar();
+  T *w = par.usesPersistentWeight() ? this->w_persistent_[i] : weights[i];
+  T *w_apparent = weights[i];
+  T write_noise_std = par.getScaledWriteNoise();
+
+  if (this->isProceduralParams()) {
+    const ProceduralBaseParams bp = this->buildProceduralBaseParams();
+    PULSED_UPDATE_W_LOOP(
+        float w_min_f;
+        float sd_f;
+        float w_max_f;
+        float su_f;
+        procedural::generateBaseParam4(bp, i, j, w_min_f, sd_f, w_max_f, su_f);
+        update_once(
+            w[j], w_apparent[j], sign, (T)sd_f, (T)su_f, (T)w_min_f, (T)w_max_f,
+            par.piecewise_up_vec, par.piecewise_down_vec, par.dw_min_std, write_noise_std, rng););
+    return;
+  }
 
   T *scale_down = this->w_scale_down_[i];
   T *scale_up = this->w_scale_up_[i];
-  T *w = par.usesPersistentWeight() ? this->w_persistent_[i] : weights[i];
-  T *w_apparent = weights[i];
   T *min_bound = this->w_min_bound_[i];
   T *max_bound = this->w_max_bound_[i];
-  T write_noise_std = par.getScaledWriteNoise();
 
   PULSED_UPDATE_W_LOOP(update_once(
                            w[j], w_apparent[j], sign, scale_down[j], scale_up[j], min_bound[j],
@@ -105,14 +119,29 @@ template <typename T>
 void PiecewiseStepRPUDevice<T>::doDenseUpdate(T **weights, int *coincidences, RNG<T> *rng) {
 
   const auto &par = getPar();
+  T *w = par.usesPersistentWeight() ? this->w_persistent_[0] : weights[0];
+  T *w_apparent = weights[0];
+  T write_noise_std = par.getScaledWriteNoise();
+
+  if (this->isProceduralParams()) {
+    const ProceduralBaseParams bp = this->buildProceduralBaseParams();
+    PULSED_UPDATE_W_LOOP_DENSE(
+        float w_min_f;
+        float sd_f;
+        float w_max_f;
+        float su_f;
+        procedural::generateBaseParam4(
+            bp, j / this->x_size_, j % this->x_size_, w_min_f, sd_f, w_max_f, su_f);
+        update_once(
+            w[j], w_apparent[j], sign, (T)sd_f, (T)su_f, (T)w_min_f, (T)w_max_f,
+            par.piecewise_up_vec, par.piecewise_down_vec, par.dw_min_std, write_noise_std, rng););
+    return;
+  }
 
   T *scale_down = this->w_scale_down_[0];
   T *scale_up = this->w_scale_up_[0];
-  T *w = par.usesPersistentWeight() ? this->w_persistent_[0] : weights[0];
-  T *w_apparent = weights[0];
   T *min_bound = this->w_min_bound_[0];
   T *max_bound = this->w_max_bound_[0];
-  T write_noise_std = par.getScaledWriteNoise();
 
   PULSED_UPDATE_W_LOOP_DENSE(update_once(
                                  w[j], w_apparent[j], sign, scale_down[j], scale_up[j],

@@ -3,7 +3,7 @@
 
 This project contains a unittest compatible test suite, that can be executed by any Python test runner. The recommended runner is pytest, which can be installed along with a number of other development tools used in aihwkit via:
 ```
-pip install -r requirements-dev.txt 
+pip install -e ".[dev]"
 ```
 
 To run the full test suite simply do (from the command line):

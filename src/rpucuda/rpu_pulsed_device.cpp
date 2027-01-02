@@ -69,6 +69,10 @@ void PulsedRPUDeviceMetaParameter<T>::printToStream(std::stringstream &ss) const
          << std::endl;
       this->flicker.printToStream(ss);
     }
+    if (procedural_params != ProceduralParamsMode::Off) {
+      ss << "\t procedural_params:\t"
+         << (procedural_params == ProceduralParamsMode::On ? "on" : "auto") << std::endl;
+    }
   }
 }
 
@@ -91,7 +95,7 @@ template <typename T> void PulsedRPUDevice<T>::initialize() { allocateContainers
 
 template <typename T> void PulsedRPUDevice<T>::allocateContainers() {
 
-  freeContainers();
+  freeStaticContainers();
   int d_sz = this->d_size_;
   int x_sz = this->x_size_;
 
@@ -99,28 +103,63 @@ template <typename T> void PulsedRPUDevice<T>::allocateContainers() {
   w_min_bound_ = Array_2D_Get<T>(d_sz, x_sz);
   w_scale_up_ = Array_2D_Get<T>(d_sz, x_sz);
   w_scale_down_ = Array_2D_Get<T>(d_sz, x_sz);
-  w_decay_scale_ = Array_2D_Get<T>(d_sz, x_sz);
-  w_diffusion_rate_ = Array_2D_Get<T>(d_sz, x_sz);
-  w_reset_bias_ = Array_2D_Get<T>(d_sz, x_sz);
-  w_persistent_ = Array_2D_Get<T>(d_sz, x_sz);
+  // Optional parameter arrays are allocated lazily only when non-default values are needed
+  w_decay_scale_ = nullptr;
+  w_diffusion_rate_ = nullptr;
+  w_reset_bias_ = nullptr;
 
-  // we better set everything to zero.
-  for (int j = 0; j < x_sz; ++j) {
-    for (int i = 0; i < d_sz; ++i) {
-      w_max_bound_[i][j] = std::numeric_limits<T>::max();
-      w_min_bound_[i][j] = std::numeric_limits<T>::min();
-      w_scale_up_[i][j] = (T)0.0;
-      w_scale_down_[i][j] = (T)0.0;
-      w_decay_scale_[i][j] = (T)1.0; // no decay
-      w_diffusion_rate_[i][j] = (T)0.0;
-      w_reset_bias_[i][j] = (T)0.0;
-      w_persistent_[i][j] = (T)0.0;
-    }
+  // Row-major contiguous initialization of the 4 core arrays
+  const int sz = this->size_;
+  for (int i = 0; i < sz; ++i) {
+    w_max_bound_[0][i] = std::numeric_limits<T>::max();
+    w_min_bound_[0][i] = std::numeric_limits<T>::min();
+    w_scale_up_[0][i] = (T)0.0;
+    w_scale_down_[0][i] = (T)0.0;
   }
   containers_allocated_ = true;
 }
 
-template <typename T> void PulsedRPUDevice<T>::freeContainers() {
+template <typename T> T **PulsedRPUDevice<T>::ensureDecayScale() {
+  if (w_decay_scale_ == nullptr) {
+    w_decay_scale_ = Array_2D_Get<T>(this->d_size_, this->x_size_);
+    for (int i = 0; i < this->size_; ++i) {
+      w_decay_scale_[0][i] = (T)1.0;
+    }
+  }
+  return w_decay_scale_;
+}
+
+template <typename T> T **PulsedRPUDevice<T>::ensureDiffusionRate() {
+  if (w_diffusion_rate_ == nullptr) {
+    w_diffusion_rate_ = Array_2D_Get<T>(this->d_size_, this->x_size_);
+    for (int i = 0; i < this->size_; ++i) {
+      w_diffusion_rate_[0][i] = (T)0.0;
+    }
+  }
+  return w_diffusion_rate_;
+}
+
+template <typename T> T **PulsedRPUDevice<T>::ensureResetBias() {
+  if (w_reset_bias_ == nullptr) {
+    w_reset_bias_ = Array_2D_Get<T>(this->d_size_, this->x_size_);
+    for (int i = 0; i < this->size_; ++i) {
+      w_reset_bias_[0][i] = (T)0.0;
+    }
+  }
+  return w_reset_bias_;
+}
+
+template <typename T> T **PulsedRPUDevice<T>::ensurePersistentWeights() {
+  if (w_persistent_ == nullptr) {
+    w_persistent_ = Array_2D_Get<T>(this->d_size_, this->x_size_);
+    for (int i = 0; i < this->size_; ++i) {
+      w_persistent_[0][i] = (T)0.0;
+    }
+  }
+  return w_persistent_;
+}
+
+template <typename T> void PulsedRPUDevice<T>::freeStaticContainers() {
 
   if (containers_allocated_) {
 
@@ -128,19 +167,42 @@ template <typename T> void PulsedRPUDevice<T>::freeContainers() {
     Array_2D_Free<T>(w_min_bound_);
     Array_2D_Free<T>(w_scale_up_);
     Array_2D_Free<T>(w_scale_down_);
-    Array_2D_Free<T>(w_decay_scale_);
-    Array_2D_Free<T>(w_diffusion_rate_);
-    Array_2D_Free<T>(w_reset_bias_);
-    Array_2D_Free<T>(w_persistent_);
+    w_max_bound_ = nullptr;
+    w_min_bound_ = nullptr;
+    w_scale_up_ = nullptr;
+    w_scale_down_ = nullptr;
+    if (w_decay_scale_ != nullptr) {
+      Array_2D_Free<T>(w_decay_scale_);
+      w_decay_scale_ = nullptr;
+    }
+    if (w_diffusion_rate_ != nullptr) {
+      Array_2D_Free<T>(w_diffusion_rate_);
+      w_diffusion_rate_ = nullptr;
+    }
+    if (w_reset_bias_ != nullptr) {
+      Array_2D_Free<T>(w_reset_bias_);
+      w_reset_bias_ = nullptr;
+    }
 
     containers_allocated_ = false;
   }
 }
 
+template <typename T> void PulsedRPUDevice<T>::freeContainers() {
+  freeStaticContainers();
+  if (w_persistent_ != nullptr) {
+    Array_2D_Free<T>(w_persistent_);
+    w_persistent_ = nullptr;
+  }
+}
+
 // ctor
 template <typename T>
-PulsedRPUDevice<T>::PulsedRPUDevice(int x_sz, int d_sz) : PulsedRPUDeviceBase<T>(x_sz, d_sz) {
-  initialize();
+PulsedRPUDevice<T>::PulsedRPUDevice(int x_sz, int d_sz, bool allocate_containers)
+    : PulsedRPUDeviceBase<T>(x_sz, d_sz) {
+  if (allocate_containers) {
+    initialize();
+  }
 }
 
 // template <typename T>
@@ -160,23 +222,42 @@ template <typename T>
 PulsedRPUDevice<T>::PulsedRPUDevice(const PulsedRPUDevice<T> &other)
     : PulsedRPUDeviceBase<T>(other) {
 
-  initialize();
+  procedural_active_ = other.procedural_active_;
+  procedural_seed_ = other.procedural_seed_;
+  invert_params_ = other.invert_params_;
 
-  for (int j = 0; j < this->x_size_; ++j) {
-    for (int i = 0; i < this->d_size_; ++i) {
-
-      w_scale_up_[i][j] = other.w_scale_up_[i][j];
-      w_scale_down_[i][j] = other.w_scale_down_[i][j];
-
-      w_max_bound_[i][j] = other.w_max_bound_[i][j];
-      w_min_bound_[i][j] = other.w_min_bound_[i][j];
-
-      w_decay_scale_[i][j] = other.w_decay_scale_[i][j];
-      w_diffusion_rate_[i][j] = other.w_diffusion_rate_[i][j];
-
-      w_reset_bias_[i][j] = other.w_reset_bias_[i][j];
-
-      w_persistent_[i][j] = other.w_persistent_[i][j];
+  const int sz = this->size_;
+  if (other.containers_allocated_) {
+    initialize();
+    for (int i = 0; i < sz; ++i) {
+      w_scale_up_[0][i] = other.w_scale_up_[0][i];
+      w_scale_down_[0][i] = other.w_scale_down_[0][i];
+      w_max_bound_[0][i] = other.w_max_bound_[0][i];
+      w_min_bound_[0][i] = other.w_min_bound_[0][i];
+    }
+    if (other.w_decay_scale_ != nullptr) {
+      ensureDecayScale();
+      for (int i = 0; i < sz; ++i) {
+        w_decay_scale_[0][i] = other.w_decay_scale_[0][i];
+      }
+    }
+    if (other.w_diffusion_rate_ != nullptr) {
+      ensureDiffusionRate();
+      for (int i = 0; i < sz; ++i) {
+        w_diffusion_rate_[0][i] = other.w_diffusion_rate_[0][i];
+      }
+    }
+    if (other.w_reset_bias_ != nullptr) {
+      ensureResetBias();
+      for (int i = 0; i < sz; ++i) {
+        w_reset_bias_[0][i] = other.w_reset_bias_[0][i];
+      }
+    }
+  }
+  if (other.w_persistent_ != nullptr) {
+    ensurePersistentWeights();
+    for (int i = 0; i < sz; ++i) {
+      w_persistent_[0][i] = other.w_persistent_[0][i];
     }
   }
 }
@@ -203,6 +284,9 @@ PulsedRPUDevice<T> &PulsedRPUDevice<T>::operator=(PulsedRPUDevice<T> &&other) {
   PulsedRPUDeviceBase<T>::operator=(std::move(other));
 
   containers_allocated_ = other.containers_allocated_;
+  procedural_active_ = other.procedural_active_;
+  procedural_seed_ = other.procedural_seed_;
+  invert_params_ = other.invert_params_;
 
   // pointers
   w_scale_up_ = other.w_scale_up_;
@@ -230,6 +314,105 @@ PulsedRPUDevice<T> &PulsedRPUDevice<T>::operator=(PulsedRPUDevice<T> &&other) {
   other.w_persistent_ = nullptr;
 
   return *this;
+}
+
+template <typename T>
+ProceduralBaseParams PulsedRPUDevice<T>::buildProceduralBaseParams() const {
+  const auto &par = getPar();
+  ProceduralBaseParams bp;
+  bp.seed = procedural_seed_;
+  bp.x_size = this->x_size_;
+  bp.d_size = this->d_size_;
+  bp.w_max = (float)par.w_max;
+  bp.w_max_dtod = (float)par.w_max_dtod;
+  bp.w_min = (float)par.w_min;
+  bp.w_min_dtod = (float)par.w_min_dtod;
+  bp.dw_min = (float)par.dw_min;
+  bp.dw_min_dtod = (float)par.dw_min_dtod;
+  bp.up_down = (float)par.up_down;
+  bp.up_down_dtod = (float)par.up_down_dtod;
+  bp.adjust_bounds_with_up_down_dev = (float)par.adjust_bounds_with_up_down_dev;
+  bp.corrupt_devices_prob = (float)par.corrupt_devices_prob;
+  bp.corrupt_devices_range = (float)par.corrupt_devices_range;
+  bp.lifetime = (float)par.lifetime;
+  bp.lifetime_dtod = (float)par.lifetime_dtod;
+  bp.diffusion = (float)par.diffusion;
+  bp.diffusion_dtod = (float)par.diffusion_dtod;
+  bp.reset = (float)par.reset;
+  bp.reset_dtod = (float)par.reset_dtod;
+  bp.slope_up_dtod = 0.0f;
+  bp.slope_down_dtod = 0.0f;
+
+  uint32_t flags = 0u;
+  if (par.enforce_consistency) {
+    flags |= procedural::kFlagEnforceConsistency;
+  }
+  if (par.dw_min_dtod_log_normal) {
+    flags |= procedural::kFlagDwMinLogNormal;
+  }
+  if (par.adjust_bounds_with_up_down) {
+    flags |= procedural::kFlagAdjustBoundsWithUpDown;
+  }
+  if (par.perfect_bias) {
+    flags |= procedural::kFlagPerfectBias;
+  }
+  if (invert_params_) {
+    flags |= procedural::kFlagInvertParams;
+  }
+  if (par.lifetime > (T)0.0) {
+    flags |= procedural::kFlagHasDecay;
+  }
+  if (par.diffusion > (T)0.0) {
+    flags |= procedural::kFlagHasDiffusion;
+  }
+  if ((par.reset != (T)0.0) || (par.reset_dtod != (T)0.0)) {
+    flags |= procedural::kFlagHasResetBias;
+  }
+  if (par.corrupt_devices_prob > (T)0.0) {
+    flags |= procedural::kFlagHasCorrupt;
+  }
+  bp.flags = flags;
+  return bp;
+}
+
+template <typename T>
+void PulsedRPUDevice<T>::dumpExtra(RPU::state_t &extra, const std::string prefix) {
+  PulsedRPUDeviceBase<T>::dumpExtra(extra, prefix);
+
+  if (procedural_active_ || getPar().procedural_params != ProceduralParamsMode::Off) {
+    RPU::state_t state;
+    RPU::insert(state, "procedural_active", (int)procedural_active_);
+    RPU::insert(state, "procedural_seed_lo", (uint64_t)(procedural_seed_ & 0xFFFFFFFFull));
+    RPU::insert(state, "procedural_seed_hi", (uint64_t)(procedural_seed_ >> 32));
+    RPU::insert(state, "invert_params", (int)invert_params_);
+    RPU::insertWithPrefix(extra, state, prefix);
+  }
+}
+
+template <typename T>
+void PulsedRPUDevice<T>::loadExtra(
+    const RPU::state_t &extra, const std::string prefix, bool strict) {
+  PulsedRPUDeviceBase<T>::loadExtra(extra, prefix, strict);
+
+  auto state = RPU::selectWithPrefix(extra, prefix);
+  if (state.count("procedural_active")) {
+    int pa = 0;
+    uint64_t slo = 0ull;
+    uint64_t shi = 0ull;
+    int inv = 0;
+    RPU::load(state, "procedural_active", pa, false);
+    RPU::load(state, "procedural_seed_lo", slo, false);
+    RPU::load(state, "procedural_seed_hi", shi, false);
+    RPU::load(state, "invert_params", inv, false);
+    procedural_active_ = (pa != 0);
+    procedural_seed_ = ((shi & 0xFFFFFFFFull) << 32) | (slo & 0xFFFFFFFFull);
+    invert_params_ = (inv != 0);
+    if (procedural_active_) {
+      freeStaticContainers();
+    } else if (!containers_allocated_) {
+      allocateContainers();
+    }
+  }
 }
 
 template <typename T> void PulsedRPUDevice<T>::getDPNames(std::vector<std::string> &names) const {
@@ -264,30 +447,74 @@ void PulsedRPUDevice<T>::getDeviceParameter(T **weights, std::vector<T *> &data_
     RPU_FATAL("More data pointers expected");
   }
   int n_drift = 0;
+  const bool legacy = getPar().legacy_params;
+  const bool uses_pw = getPar().usesPersistentWeight();
+  if (procedural_active_) {
+    const ProceduralBaseParams bp = buildProceduralBaseParams();
+    for (int d_idx = 0; d_idx < this->d_size_; ++d_idx) {
+      const int row_off = d_idx * this->x_size_;
+      for (int x_idx = 0; x_idx < this->x_size_; ++x_idx) {
+        float w_min, sd, w_max, su, ds, df, rb;
+        procedural::generateBaseParam4(bp, d_idx, x_idx, w_min, sd, w_max, su);
+        procedural::generateBaseAux(bp, d_idx, x_idx, ds, df, rb);
+        const int i = row_off + x_idx;
+        int n = 0;
+        data_ptrs[n++][i] = (T)w_max;
+        data_ptrs[n++][i] = (T)w_min;
+        data_ptrs[n++][i] = (T)su;
+        data_ptrs[n++][i] = (T)sd;
+        data_ptrs[n++][i] = (T)ds;
+        data_ptrs[n++][i] = (T)df;
+        if (!legacy) {
+          data_ptrs[n++][i] = (T)rb;
+          data_ptrs[n][i] = (T)0.0;
+          n_drift = n++;
+        }
+        if (uses_pw) {
+          data_ptrs[n++][i] = w_persistent_ ? w_persistent_[0][i] : (T)0.0;
+        }
+      }
+    }
+    if (!legacy && this->hasWDrifter()) {
+      this->wdrifter_->getNu(data_ptrs[n_drift]);
+    }
+    return;
+  }
   for (int i = 0; i < this->size_; ++i) {
     int n = 0;
     data_ptrs[n++][i] = w_max_bound_[0][i];
     data_ptrs[n++][i] = w_min_bound_[0][i];
     data_ptrs[n++][i] = w_scale_up_[0][i];
     data_ptrs[n++][i] = w_scale_down_[0][i];
-    data_ptrs[n++][i] = w_decay_scale_[0][i];
-    data_ptrs[n++][i] = w_diffusion_rate_[0][i];
-    if (!getPar().legacy_params) {
-      data_ptrs[n++][i] = w_reset_bias_[0][i];
+    data_ptrs[n++][i] = w_decay_scale_ ? w_decay_scale_[0][i] : (T)1.0;
+    data_ptrs[n++][i] = w_diffusion_rate_ ? w_diffusion_rate_[0][i] : (T)0.0;
+    if (!legacy) {
+      data_ptrs[n++][i] = w_reset_bias_ ? w_reset_bias_[0][i] : (T)0.0;
       data_ptrs[n][i] = (T)0.0;
       n_drift = n++;
     }
-    if (getPar().usesPersistentWeight()) {
-      data_ptrs[n++][i] = w_persistent_[0][i];
+    if (uses_pw) {
+      data_ptrs[n++][i] = w_persistent_ ? w_persistent_[0][i] : (T)0.0;
     }
   }
-  if (!getPar().legacy_params && this->hasWDrifter()) {
+  if (!legacy && this->hasWDrifter()) {
     this->wdrifter_->getNu(data_ptrs[n_drift]);
   }
 };
 
 template <typename T>
 void PulsedRPUDevice<T>::setDeviceParameter(T **out_weights, const std::vector<T *> &data_ptrs) {
+
+  if (procedural_active_) {
+    if (getPar().procedural_params == ProceduralParamsMode::On) {
+      RPU_FATAL(
+          "Cannot set device parameters when procedural_params is 'on'. "
+          "Use procedural_params='auto' or 'off' to set custom per-weight device parameters.");
+    }
+    // Auto mode: materialize stored parameter arrays on first user mutation.
+    allocateContainers();
+    procedural_active_ = false;
+  }
 
   std::vector<std::string> names;
   getDPNames(names);
@@ -297,26 +524,69 @@ void PulsedRPUDevice<T>::setDeviceParameter(T **out_weights, const std::vector<T
   }
 
   T dw_min = (T)0.0;
-  int n_drift = 0;
-  for (int i = 0; i < this->size_; ++i) {
-    int n = 0;
-    w_max_bound_[0][i] = data_ptrs[n++][i];
-    w_min_bound_[0][i] = data_ptrs[n++][i];
-    w_scale_up_[0][i] = data_ptrs[n++][i];   // assumed to be positive
-    w_scale_down_[0][i] = data_ptrs[n++][i]; // assumed to be positive
-    w_decay_scale_[0][i] = data_ptrs[n++][i];
-    w_diffusion_rate_[0][i] = data_ptrs[n++][i];
-    if (!getPar().legacy_params) {
-      w_reset_bias_[0][i] = data_ptrs[n++][i];
-      n_drift = n++;
-    } else {
-      w_reset_bias_[0][i] = (T)0.0;
-    }
-    if (getPar().usesPersistentWeight()) {
-      w_persistent_[0][i] = data_ptrs[n++][i];
-    }
+  const bool legacy = getPar().legacy_params;
+  const bool uses_pw = getPar().usesPersistentWeight();
+  const int idx_decay = 4;
+  const int idx_diff = 5;
+  const int idx_rb = legacy ? -1 : 6;
+  const int n_drift = legacy ? 0 : 7;
+  const int idx_pw = uses_pw ? (legacy ? 6 : 8) : -1;
 
+  bool has_decay = false;
+  bool has_diff = false;
+  bool has_rb = false;
+  for (int i = 0; i < this->size_; ++i) {
+    w_max_bound_[0][i] = data_ptrs[0][i];
+    w_min_bound_[0][i] = data_ptrs[1][i];
+    w_scale_up_[0][i] = data_ptrs[2][i];   // assumed to be positive
+    w_scale_down_[0][i] = data_ptrs[3][i]; // assumed to be positive
+    if (data_ptrs[idx_decay][i] != (T)1.0) {
+      has_decay = true;
+    }
+    if (data_ptrs[idx_diff][i] != (T)0.0) {
+      has_diff = true;
+    }
+    if (!legacy && data_ptrs[idx_rb][i] != (T)0.0) {
+      has_rb = true;
+    }
     dw_min += ((T)fabsf(w_scale_up_[0][i]) + (T)fabsf(w_scale_down_[0][i])) / (T)2.0;
+  }
+
+  if (has_decay) {
+    ensureDecayScale();
+    for (int i = 0; i < this->size_; ++i) {
+      w_decay_scale_[0][i] = data_ptrs[idx_decay][i];
+    }
+  } else if (w_decay_scale_ != nullptr) {
+    Array_2D_Free<T>(w_decay_scale_);
+    w_decay_scale_ = nullptr;
+  }
+
+  if (has_diff) {
+    ensureDiffusionRate();
+    for (int i = 0; i < this->size_; ++i) {
+      w_diffusion_rate_[0][i] = data_ptrs[idx_diff][i];
+    }
+  } else if (w_diffusion_rate_ != nullptr) {
+    Array_2D_Free<T>(w_diffusion_rate_);
+    w_diffusion_rate_ = nullptr;
+  }
+
+  if (has_rb) {
+    ensureResetBias();
+    for (int i = 0; i < this->size_; ++i) {
+      w_reset_bias_[0][i] = data_ptrs[idx_rb][i];
+    }
+  } else if (w_reset_bias_ != nullptr) {
+    Array_2D_Free<T>(w_reset_bias_);
+    w_reset_bias_ = nullptr;
+  }
+
+  if (uses_pw) {
+    ensurePersistentWeights();
+    for (int i = 0; i < this->size_; ++i) {
+      w_persistent_[0][i] = data_ptrs[idx_pw][i];
+    }
   }
 
   if (!getPar().legacy_params && this->hasWDrifter()) {
@@ -341,6 +611,19 @@ template <typename T> int PulsedRPUDevice<T>::getHiddenWeightsCount() const {
   return getPar().usesPersistentWeight() ? 1 : 0;
 }
 
+template <typename T> std::vector<T> PulsedRPUDevice<T>::getHiddenWeightsData() const {
+  if (!getPar().usesPersistentWeight()) {
+    return std::vector<T>();
+  }
+  std::vector<T> data(this->size_, (T)0.0);
+  if (w_persistent_ != nullptr) {
+    for (int i = 0; i < this->size_; ++i) {
+      data[i] = w_persistent_[0][i];
+    }
+  }
+  return data;
+}
+
 template <typename T> void PulsedRPUDevice<T>::setHiddenWeights(const std::vector<T> &data) {
   /* hidden weights are expected in the usual row-major format (first x_size then d_size)*/
   int m = getHiddenWeightsCount();
@@ -351,6 +634,7 @@ template <typename T> void PulsedRPUDevice<T>::setHiddenWeights(const std::vecto
     RPU_FATAL("Size mismatch for hidden weights.");
   }
   // first this device's hidden weights
+  ensurePersistentWeights();
   for (int i = 0; i < this->size_; i++) {
     w_persistent_[0][i] = data[i];
   }
@@ -362,16 +646,51 @@ template <typename T> void PulsedRPUDevice<T>::setHiddenWeights(const std::vecto
 template <typename T> void PulsedRPUDevice<T>::decayWeights(T **weights, bool bias_no_decay) {
 
   // maybe a bit overkill to check the bounds...
-  T *w = getPar().usesPersistentWeight() ? w_persistent_[0] : weights[0];
-  T *wd = w_decay_scale_[0];
+  T *w = getPar().usesPersistentWeight() ? ensurePersistentWeights()[0] : weights[0];
+
+  if (procedural_active_) {
+    const ProceduralBaseParams bp = buildProceduralBaseParams();
+    const bool has_decay = bp.hasDecay();
+    const int last_col = this->x_size_ - 1;
+    for (int d_idx = 0; d_idx < this->d_size_; ++d_idx) {
+      const int row_off = d_idx * this->x_size_;
+      for (int x_idx = 0; x_idx < this->x_size_; ++x_idx) {
+        float w_min, w_max, ds, df, rb;
+        procedural::generateWeightBoundsAndAux(bp, d_idx, x_idx, w_min, w_max, ds, df, rb);
+        const int i = row_off + x_idx;
+        if (has_decay) {
+          const T s = (bias_no_decay && x_idx == last_col) ? (T)1.0 : (T)ds;
+          w[i] = (w[i] - (T)rb) * s + (T)rb;
+        }
+        w[i] = MIN(w[i], (T)w_max);
+        w[i] = MAX(w[i], (T)w_min);
+      }
+    }
+    applyUpdateWriteNoise(weights);
+    return;
+  }
+
   T *max_bound = w_max_bound_[0];
   T *min_bound = w_min_bound_[0];
-  T *b = w_reset_bias_[0];
+
+  if (w_decay_scale_ == nullptr) {
+    PRAGMA_SIMD
+    for (int i = 0; i < this->size_; ++i) {
+      w[i] = MIN(w[i], max_bound[i]);
+      w[i] = MAX(w[i], min_bound[i]);
+    }
+    applyUpdateWriteNoise(weights);
+    return;
+  }
+
+  T *wd = w_decay_scale_[0];
+  T *b = w_reset_bias_ ? w_reset_bias_[0] : nullptr;
 
   if (!bias_no_decay) {
     PRAGMA_SIMD
     for (int i = 0; i < this->size_; ++i) {
-      w[i] = (w[i] - b[i]) * wd[i] + b[i];
+      T bi = b ? b[i] : (T)0.0;
+      w[i] = (w[i] - bi) * wd[i] + bi;
       w[i] = MIN(w[i], max_bound[i]);
       w[i] = MAX(w[i], min_bound[i]);
     }
@@ -379,8 +698,9 @@ template <typename T> void PulsedRPUDevice<T>::decayWeights(T **weights, bool bi
     const int last_col = this->x_size_ - 1; // x-major (ie row major)
     PRAGMA_SIMD
     for (int i = 0; i < this->size_; ++i) {
+      T bi = b ? b[i] : (T)0.0;
       T s = (i % this->x_size_ == last_col) ? (T)1.0 : wd[i];
-      w[i] = (w[i] - b[i]) * s + b[i];
+      w[i] = (w[i] - bi) * s + bi;
       w[i] = MIN(w[i], max_bound[i]);
       w[i] = MAX(w[i], min_bound[i]);
     }
@@ -392,17 +712,54 @@ template <typename T>
 void PulsedRPUDevice<T>::decayWeights(T **weights, T alpha, bool bias_no_decay) {
 
   // maybe a bit overkill to check the bounds...
-  T *w = getPar().usesPersistentWeight() ? w_persistent_[0] : weights[0];
-  T *wd = w_decay_scale_[0];
+  T *w = getPar().usesPersistentWeight() ? ensurePersistentWeights()[0] : weights[0];
+
+  if (procedural_active_) {
+    const ProceduralBaseParams bp = buildProceduralBaseParams();
+    const bool has_decay = bp.hasDecay();
+    const int last_col = this->x_size_ - 1;
+    for (int d_idx = 0; d_idx < this->d_size_; ++d_idx) {
+      const int row_off = d_idx * this->x_size_;
+      for (int x_idx = 0; x_idx < this->x_size_; ++x_idx) {
+        float w_min, w_max, ds, df, rb;
+        procedural::generateWeightBoundsAndAux(bp, d_idx, x_idx, w_min, w_max, ds, df, rb);
+        const int i = row_off + x_idx;
+        if (has_decay) {
+          const T s = (bias_no_decay && x_idx == last_col)
+                          ? (T)1.0
+                          : ((T)1.0 + alpha * ((T)ds - (T)1.0));
+          w[i] = (w[i] - (T)rb) * s + (T)rb;
+        }
+        w[i] = MIN(w[i], (T)w_max);
+        w[i] = MAX(w[i], (T)w_min);
+      }
+    }
+    applyUpdateWriteNoise(weights);
+    return;
+  }
+
   T *max_bound = w_max_bound_[0];
   T *min_bound = w_min_bound_[0];
-  T *b = w_reset_bias_[0];
+
+  if (w_decay_scale_ == nullptr) {
+    PRAGMA_SIMD
+    for (int i = 0; i < this->size_; ++i) {
+      w[i] = MIN(w[i], max_bound[i]);
+      w[i] = MAX(w[i], min_bound[i]);
+    }
+    applyUpdateWriteNoise(weights);
+    return;
+  }
+
+  T *wd = w_decay_scale_[0];
+  T *b = w_reset_bias_ ? w_reset_bias_[0] : nullptr;
 
   if (!bias_no_decay) {
     PRAGMA_SIMD
     for (int i = 0; i < this->size_; ++i) {
+      T bi = b ? b[i] : (T)0.0;
       T s = (T)1.0 + alpha * (wd[i] - (T)1.0);
-      w[i] = (w[i] - b[i]) * s + b[i];
+      w[i] = (w[i] - bi) * s + bi;
       w[i] = MIN(w[i], max_bound[i]);
       w[i] = MAX(w[i], min_bound[i]);
     }
@@ -410,8 +767,9 @@ void PulsedRPUDevice<T>::decayWeights(T **weights, T alpha, bool bias_no_decay) 
     const int last_col = this->x_size_ - 1; // x-major (ie row major)
     PRAGMA_SIMD
     for (int i = 0; i < this->size_; ++i) {
+      T bi = b ? b[i] : (T)0.0;
       T s = (i % this->x_size_ == last_col) ? (T)1.0 : ((T)1.0 + alpha * (wd[i] - (T)1.0));
-      w[i] = (w[i] - b[i]) * s + b[i];
+      w[i] = (w[i] - bi) * s + bi;
       w[i] = MIN(w[i], max_bound[i]);
       w[i] = MAX(w[i], min_bound[i]);
     }
@@ -422,20 +780,55 @@ void PulsedRPUDevice<T>::decayWeights(T **weights, T alpha, bool bias_no_decay) 
 template <typename T>
 void PulsedRPUDevice<T>::driftWeights(T **weights, T time_since_last_call, RNG<T> &rng) {
   if (this->hasWDrifter()) {
-    T **w = getPar().usesPersistentWeight() ? w_persistent_ : weights;
+    T **w = getPar().usesPersistentWeight() ? ensurePersistentWeights() : weights;
     PulsedRPUDeviceBase<T>::driftWeights(w, time_since_last_call, rng);
-    this->wdrifter_->saturate(w[0], w_min_bound_[0], w_max_bound_[0]);
+    if (procedural_active_) {
+      this->wdrifter_->saturateProcedural(w[0], buildProceduralBaseParams());
+    } else {
+      this->wdrifter_->saturate(w[0], w_min_bound_[0], w_max_bound_[0]);
+    }
     applyUpdateWriteNoise(weights);
   }
 }
 
 template <typename T> void PulsedRPUDevice<T>::diffuseWeights(T **weights, RNG<T> &rng) {
 
-  T *w = getPar().usesPersistentWeight() ? w_persistent_[0] : weights[0];
-  T *diffusion_rate = &(w_diffusion_rate_[0][0]);
+  T *w = getPar().usesPersistentWeight() ? ensurePersistentWeights()[0] : weights[0];
+
+  if (procedural_active_) {
+    const ProceduralBaseParams bp = buildProceduralBaseParams();
+    const bool has_diff = bp.hasDiffusion();
+    for (int d_idx = 0; d_idx < this->d_size_; ++d_idx) {
+      const int row_off = d_idx * this->x_size_;
+      for (int x_idx = 0; x_idx < this->x_size_; ++x_idx) {
+        float w_min, w_max, ds, df, rb;
+        procedural::generateWeightBoundsAndAux(bp, d_idx, x_idx, w_min, w_max, ds, df, rb);
+        const int i = row_off + x_idx;
+        if (has_diff) {
+          w[i] += (T)df * rng.sampleGauss();
+        }
+        w[i] = MIN(w[i], (T)w_max);
+        w[i] = MAX(w[i], (T)w_min);
+      }
+    }
+    applyUpdateWriteNoise(weights);
+    return;
+  }
+
   T *max_bound = &(w_max_bound_[0][0]);
   T *min_bound = &(w_min_bound_[0][0]);
 
+  if (w_diffusion_rate_ == nullptr) {
+    PRAGMA_SIMD
+    for (int i = 0; i < this->size_; ++i) {
+      w[i] = MIN(w[i], max_bound[i]);
+      w[i] = MAX(w[i], min_bound[i]);
+    }
+    applyUpdateWriteNoise(weights);
+    return;
+  }
+
+  T *diffusion_rate = &(w_diffusion_rate_[0][0]);
   PRAGMA_SIMD
   for (int i = 0; i < this->size_; ++i) {
     w[i] += diffusion_rate[i] * rng.sampleGauss();
@@ -447,7 +840,28 @@ template <typename T> void PulsedRPUDevice<T>::diffuseWeights(T **weights, RNG<T
 
 template <typename T> void PulsedRPUDevice<T>::clipWeights(T **weights, T clip) {
   // apply hard bounds
-  T *w = getPar().usesPersistentWeight() ? w_persistent_[0] : weights[0];
+  T *w = getPar().usesPersistentWeight() ? ensurePersistentWeights()[0] : weights[0];
+  if (procedural_active_) {
+    const ProceduralBaseParams bp = buildProceduralBaseParams();
+    for (int d_idx = 0; d_idx < this->d_size_; ++d_idx) {
+      const int row_off = d_idx * this->x_size_;
+      for (int x_idx = 0; x_idx < this->x_size_; ++x_idx) {
+        float w_min, sd, w_max, su;
+        procedural::generateBaseParam4(bp, d_idx, x_idx, w_min, sd, w_max, su);
+        const int i = row_off + x_idx;
+        if (clip < (T)0.0) {
+          w[i] = MIN(w[i], (T)w_max);
+          w[i] = MAX(w[i], (T)w_min);
+        } else {
+          w[i] = MIN(w[i], MIN((T)w_max, clip));
+          w[i] = MAX(w[i], MAX((T)w_min, -clip));
+        }
+      }
+    }
+    applyUpdateWriteNoise(weights);
+    return;
+  }
+
   T *max_bound = &(w_max_bound_[0][0]);
   T *min_bound = &(w_min_bound_[0][0]);
   if (clip < (T)0.0) { // only apply bounds
@@ -470,10 +884,31 @@ template <typename T>
 void PulsedRPUDevice<T>::resetCols(
     T **weights, int start_col, int n_col_in, T reset_prob, RealWorldRNG<T> &rng) {
 
-  T *w = getPar().usesPersistentWeight() ? w_persistent_[0] : weights[0];
+  T *w = getPar().usesPersistentWeight() ? ensurePersistentWeights()[0] : weights[0];
   int n_col = (n_col_in >= 0) ? n_col_in : this->x_size_;
 
   T reset_std = getPar().reset_std;
+  if (procedural_active_) {
+    const ProceduralBaseParams bp = buildProceduralBaseParams();
+    for (int j = 0; j < this->x_size_; ++j) {
+      if ((start_col + n_col <= this->x_size_ && j >= start_col && j < start_col + n_col) ||
+          (start_col + n_col > this->x_size_ &&
+           ((j >= start_col) || (j < n_col - (this->x_size_ - start_col))))) {
+        for (int i = 0; i < this->d_size_; ++i) {
+          if (reset_prob == (T)1.0 || rng.sampleUniform() < reset_prob) {
+            float w_min, w_max, ds, df, rb;
+            procedural::generateWeightBoundsAndAux(bp, i, j, w_min, w_max, ds, df, rb);
+            int k = i * this->x_size_ + j;
+            w[k] = (T)rb + (reset_std > (T)0.0 ? reset_std * rng.sampleGauss() : (T)0.0);
+            w[k] = MIN(w[k], (T)w_max);
+            w[k] = MAX(w[k], (T)w_min);
+          }
+        }
+      }
+    }
+    applyUpdateWriteNoise(weights);
+    return;
+  }
   for (int j = 0; j < this->x_size_; ++j) {
     if ((start_col + n_col <= this->x_size_ && j >= start_col && j < start_col + n_col) ||
         (start_col + n_col > this->x_size_ &&
@@ -482,8 +917,8 @@ void PulsedRPUDevice<T>::resetCols(
       for (int i = 0; i < this->d_size_; ++i) {
         if (reset_prob == (T)1.0 || rng.sampleUniform() < reset_prob) {
           int k = i * this->x_size_ + j;
-          w[k] =
-              w_reset_bias_[i][j] + (reset_std > (T)0.0 ? reset_std * rng.sampleGauss() : (T)0.0);
+          T rb = w_reset_bias_ ? w_reset_bias_[i][j] : (T)0.0;
+          w[k] = rb + (reset_std > (T)0.0 ? reset_std * rng.sampleGauss() : (T)0.0);
           w[k] = MIN(w[k], w_max_bound_[i][j]);
           w[k] = MAX(w[k], w_min_bound_[i][j]);
         }
@@ -503,12 +938,26 @@ void PulsedRPUDevice<T>::resetAtIndices(
 
   T reset_std = getPar().reset_std;
 
+  if (procedural_active_) {
+    const ProceduralBaseParams bp = buildProceduralBaseParams();
+    for (const auto &index : x_major_indices) {
+      int i = index / this->x_size_;
+      int j = index % this->x_size_;
+      float w_min, w_max, ds, df, rb;
+      procedural::generateWeightBoundsAndAux(bp, i, j, w_min, w_max, ds, df, rb);
+      weights[i][j] = (T)rb + (reset_std > (T)0.0 ? reset_std * rng.sampleGauss() : (T)0.0);
+      weights[i][j] = MIN(weights[i][j], (T)w_max);
+      weights[i][j] = MAX(weights[i][j], (T)w_min);
+    }
+    return;
+  }
+
   for (const auto &index : x_major_indices) {
     int i = index / this->x_size_;
     int j = index % this->x_size_;
 
-    weights[i][j] =
-        w_reset_bias_[i][j] + (reset_std > (T)0.0 ? reset_std * rng.sampleGauss() : (T)0.0);
+    T rb = w_reset_bias_ ? w_reset_bias_[i][j] : (T)0.0;
+    weights[i][j] = rb + (reset_std > (T)0.0 ? reset_std * rng.sampleGauss() : (T)0.0);
     weights[i][j] = MIN(weights[i][j], w_max_bound_[i][j]);
     weights[i][j] = MAX(weights[i][j], w_min_bound_[i][j]);
   }
@@ -516,10 +965,6 @@ void PulsedRPUDevice<T>::resetAtIndices(
 
 template <typename T>
 void PulsedRPUDevice<T>::copyInvertDeviceParameter(const PulsedRPUDeviceBase<T> *rpu_device) {
-  if (!containers_allocated_) {
-    RPU_FATAL("Containers empty");
-  }
-
   if (rpu_device->getXSize() != this->x_size_ || rpu_device->getDSize() != this->d_size_) {
     RPU_FATAL("Size mismatch");
   }
@@ -528,17 +973,35 @@ void PulsedRPUDevice<T>::copyInvertDeviceParameter(const PulsedRPUDeviceBase<T> 
     RPU_FATAL("Expect RPU Pulsed device");
   }
 
-  for (int j = 0; j < this->x_size_; ++j) {
-    for (int i = 0; i < this->d_size_; ++i) {
-
-      // scaleup/down both have same sign
-      std::swap(w_scale_up_[i][j], w_scale_down_[i][j]);
-
-      // min max have sign. mirror
-      T b = w_max_bound_[i][j];
-      w_max_bound_[i][j] = -w_min_bound_[i][j];
-      w_min_bound_[i][j] = -b;
+  if (procedural_active_) {
+    if (!rpu->isProceduralParams()) {
+      RPU_FATAL("Cannot copyInvertDeviceParameter between procedural and non-procedural devices.");
     }
+    procedural_seed_ = rpu->getProceduralSeed();
+    invert_params_ = !rpu->isInvertParams();
+    return;
+  }
+
+  if (!containers_allocated_) {
+    RPU_FATAL("Containers empty");
+  }
+
+  T **src_su = rpu->getScaleUp();
+  T **src_sd = rpu->getScaleDown();
+  T **src_mx = rpu->getMaxBound();
+  T **src_mn = rpu->getMinBound();
+  for (int i = 0; i < this->size_; ++i) {
+    // scaleup/down both have same sign
+    T su_val = src_sd[0][i];
+    T sd_val = src_su[0][i];
+    w_scale_up_[0][i] = su_val;
+    w_scale_down_[0][i] = sd_val;
+
+    // min max have sign. mirror
+    T max_val = -src_mn[0][i];
+    T min_val = -src_mx[0][i];
+    w_max_bound_[0][i] = max_val;
+    w_min_bound_[0][i] = min_val;
   }
 }
 
@@ -546,16 +1009,79 @@ template <typename T> bool PulsedRPUDevice<T>::onSetWeights(T **weights) {
 
   // apply hard bounds to given weights
   T *w = weights[0];
-  T *max_bound = &(w_max_bound_[0][0]);
-  T *min_bound = &(w_min_bound_[0][0]);
-  PRAGMA_SIMD
-  for (int i = 0; i < this->size_; ++i) {
-    w[i] = MIN(w[i], max_bound[i]);
-    w[i] = MAX(w[i], min_bound[i]);
+  if (procedural_active_) {
+    const ProceduralBaseParams bp = buildProceduralBaseParams();
+    const bool needs_full_param4 =
+        bp.adjustBoundsWithUpDown() ||
+        (bp.isSoftBoundsRef() && (bp.slope_down_dtod != 0.0f || bp.slope_up_dtod != 0.0f));
+    const bool const_bounds = !needs_full_param4 && bp.w_max_dtod == 0.0f &&
+                              bp.w_min_dtod == 0.0f && !bp.hasCorrupt();
+    const bool zero_safe =
+        bp.enforceConsistency() && !bp.hasCorrupt() && !bp.adjustBoundsWithUpDown();
+    const int d_size = this->d_size_;
+    const int x_size = this->x_size_;
+
+    if (const_bounds) {
+      float c_min = bp.w_min;
+      float c_max = bp.w_max;
+      if (bp.invertParams()) {
+        const float tmp = c_max;
+        c_max = -c_min;
+        c_min = -tmp;
+      }
+      const T t_min = (T)c_min;
+      const T t_max = (T)c_max;
+      const T b_min = (T)(100.0f * c_min);
+      const T b_max = (T)(100.0f * c_max);
+      const bool pbias = bp.perfectBias();
+      for (int d_idx = 0; d_idx < d_size; ++d_idx) {
+        T *row = w + (size_t)d_idx * x_size;
+        const int x_lim = pbias ? (x_size - 1) : x_size;
+        PRAGMA_SIMD
+        for (int x_idx = 0; x_idx < x_lim; ++x_idx) {
+          row[x_idx] = MIN(MAX(row[x_idx], t_min), t_max);
+        }
+        if (pbias && x_size > 0) {
+          row[x_size - 1] = MIN(MAX(row[x_size - 1], b_min), b_max);
+        }
+      }
+    } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (this->size_ >= 16384)
+#endif
+      for (int d_idx = 0; d_idx < d_size; ++d_idx) {
+        const size_t row_off = (size_t)d_idx * x_size;
+        for (int x_idx = 0; x_idx < x_size; ++x_idx) {
+          const size_t i = row_off + x_idx;
+          const T wi = w[i];
+          if (zero_safe && wi == (T)0.0) {
+            continue;
+          }
+          float w_min, w_max;
+          if (needs_full_param4) {
+            float sd, su;
+            procedural::generateBaseParam4(bp, d_idx, x_idx, w_min, sd, w_max, su);
+          } else {
+            procedural::generateBaseBoundsOnly(bp, d_idx, x_idx, w_min, w_max);
+          }
+          T clamped = MIN(wi, (T)w_max);
+          clamped = MAX(clamped, (T)w_min);
+          w[i] = clamped;
+        }
+      }
+    }
+  } else {
+    T *max_bound = &(w_max_bound_[0][0]);
+    T *min_bound = &(w_min_bound_[0][0]);
+    PRAGMA_SIMD
+    for (int i = 0; i < this->size_; ++i) {
+      w[i] = MIN(w[i], max_bound[i]);
+      w[i] = MAX(w[i], min_bound[i]);
+    }
   }
 
   if (getPar().usesPersistentWeight()) {
-
+    ensurePersistentWeights();
     PRAGMA_SIMD
     for (int i = 0; i < this->size_; i++) {
       w_persistent_[0][i] = w[i];
@@ -577,6 +1103,7 @@ template <typename T> void PulsedRPUDevice<T>::applyUpdateWriteNoise(T **weights
   if (!par.implementsWriteNoise() || !par.usesPersistentWeight()) {
     return; // nothing to be done, weights assumed to already updated
   }
+  ensurePersistentWeights();
   T uw_std = getPar().getScaledWriteNoise();
   for (int i = 0; i < this->size_; i++) {
     if (uw_std > (T)0.0) {
@@ -605,46 +1132,118 @@ void PulsedRPUDevice<T>::populate(const PulsedRPUDeviceMetaParameter<T> &p, Real
 
   T gain_std = par.dw_min_dtod;
 
-  // par.w_min = -(T)fabsf(par.w_min);
-  // par.w_max = (T)fabsf(par.w_max);
-
   if ((par.w_min > (T)0.0) || (par.w_max < (T)0.0)) {
     RPU_FATAL("The closed interval [w_min,w_max] needs to contain 0.");
   }
 
-  for (int j = 0; j < this->x_size_; ++j) {
-    for (int i = 0; i < this->d_size_; ++i) {
+  if (par.shouldUseProceduralParams()) {
+    procedural_active_ = true;
+    invert_params_ = false;
+    if (par.construction_seed != 0) {
+      procedural_seed_ = procedural::splitMix64((uint64_t)par.construction_seed);
+    } else {
+      const uint32_t s0 = (uint32_t)(rng->sampleUniform() * 4294967296.0);
+      const uint32_t s1 = (uint32_t)(rng->sampleUniform() * 4294967296.0);
+      procedural_seed_ = procedural::splitMix64(((uint64_t)s1 << 32) | (uint64_t)s0);
+    }
+    if (procedural_seed_ == 0ull) {
+      procedural_seed_ = 0x9e3779b97f4a7c15ull;
+    }
+    freeStaticContainers();
+    if (par.usesPersistentWeight()) {
+      ensurePersistentWeights();
+    } else if (w_persistent_ != nullptr) {
+      Array_2D_Free<T>(w_persistent_);
+      w_persistent_ = nullptr;
+    }
+    return;
+  }
 
-      w_max_bound_[i][j] = par.w_max * ((T)1.0 + par.w_max_dtod * rng->sampleGauss());
-      w_min_bound_[i][j] = par.w_min * ((T)1.0 + par.w_min_dtod * rng->sampleGauss());
-      T gain;
-      if (par.dw_min_dtod_log_normal) {
-        gain = expf(gain_std * rng->sampleGauss());
-      } else {
-        gain = ((T)1.0 + gain_std * rng->sampleGauss());
+  procedural_active_ = false;
+  procedural_seed_ = 0;
+  invert_params_ = false;
+  if (!containers_allocated_) {
+    allocateContainers();
+  }
+
+  const bool has_w_max_dtod = par.w_max_dtod != (T)0.0;
+  const bool has_w_min_dtod = par.w_min_dtod != (T)0.0;
+  const bool has_gain_dtod = gain_std != (T)0.0;
+  const bool has_up_down_dtod = up_down_std != (T)0.0;
+  const bool has_corrupt = par.corrupt_devices_prob > (T)0.0;
+  const bool has_diffusion = par.diffusion > (T)0.0;
+  const bool has_diffusion_dtod = par.diffusion_dtod != (T)0.0;
+  const bool has_reset_bias = (par.reset != (T)0.0) || (par.reset_dtod != (T)0.0);
+  const bool has_reset_dtod = par.reset_dtod != (T)0.0;
+  const bool has_lifetime = par.lifetime > (T)0.0;
+  const bool has_lifetime_dtod = par.lifetime_dtod != (T)0.0;
+
+  if (has_diffusion) {
+    ensureDiffusionRate();
+  } else if (w_diffusion_rate_ != nullptr) {
+    Array_2D_Free<T>(w_diffusion_rate_);
+    w_diffusion_rate_ = nullptr;
+  }
+
+  if (has_reset_bias) {
+    ensureResetBias();
+  } else if (w_reset_bias_ != nullptr) {
+    Array_2D_Free<T>(w_reset_bias_);
+    w_reset_bias_ = nullptr;
+  }
+
+  if (has_lifetime) {
+    ensureDecayScale();
+  } else if (w_decay_scale_ != nullptr) {
+    Array_2D_Free<T>(w_decay_scale_);
+    w_decay_scale_ = nullptr;
+  }
+
+  if (par.usesPersistentWeight()) {
+    ensurePersistentWeights();
+  } else if (w_persistent_ != nullptr) {
+    Array_2D_Free<T>(w_persistent_);
+    w_persistent_ = nullptr;
+  }
+
+  // Row-major contiguous traversal matching Array_2D_Get(d_size_, x_size_) layout
+  for (int i = 0; i < this->d_size_; ++i) {
+    for (int j = 0; j < this->x_size_; ++j) {
+
+      T w_max_val =
+          has_w_max_dtod ? par.w_max * ((T)1.0 + par.w_max_dtod * rng->sampleGauss()) : par.w_max;
+      T w_min_val =
+          has_w_min_dtod ? par.w_min * ((T)1.0 + par.w_min_dtod * rng->sampleGauss()) : par.w_min;
+      T gain = (T)1.0;
+      if (has_gain_dtod) {
+        if (par.dw_min_dtod_log_normal) {
+          gain = expf(gain_std * rng->sampleGauss());
+        } else {
+          gain = ((T)1.0 + gain_std * rng->sampleGauss());
+        }
       }
 
-      T r = up_down_std * rng->sampleGauss();
-      w_scale_up_[i][j] = (up_bias + gain + r) * par.dw_min; // to reduce mults in updates
-      w_scale_down_[i][j] = (down_bias + gain - r) * par.dw_min;
+      T r = has_up_down_dtod ? (up_down_std * rng->sampleGauss()) : (T)0.0;
+      T su_val = (up_bias + gain + r) * par.dw_min; // to reduce mults in updates
+      T sd_val = (down_bias + gain - r) * par.dw_min;
 
       // enforce consistency
       if (par.enforce_consistency) {
-        w_scale_up_[i][j] = (T)fabsf(w_scale_up_[i][j]);
-        w_scale_down_[i][j] = (T)fabsf(w_scale_down_[i][j]);
+        su_val = (T)fabsf(su_val);
+        sd_val = (T)fabsf(sd_val);
 
-        if (w_min_bound_[i][j] > w_max_bound_[i][j]) {
-          std::swap(w_min_bound_[i][j], w_max_bound_[i][j]);
+        if (w_min_val > w_max_val) {
+          std::swap(w_min_val, w_max_val);
         }
-        w_max_bound_[i][j] = (T)fabsf(w_max_bound_[i][j]);
-        w_min_bound_[i][j] = -(T)fabsf(w_min_bound_[i][j]);
+        w_max_val = (T)fabsf(w_max_val);
+        w_min_val = -(T)fabsf(w_min_val);
 
       } else {
         // "turn off" weight if max<min
-        if (w_min_bound_[i][j] > w_max_bound_[i][j]) {
-          T m = w_max_bound_[i][j] + (w_min_bound_[i][j] - w_max_bound_[i][j]) / ((T)2.0);
-          w_max_bound_[i][j] = m;
-          w_min_bound_[i][j] = m;
+        if (w_min_val > w_max_val) {
+          T m = w_max_val + (w_min_val - w_max_val) / ((T)2.0);
+          w_max_val = m;
+          w_min_val = m;
         }
       }
 
@@ -654,12 +1253,12 @@ void PulsedRPUDevice<T>::populate(const PulsedRPUDeviceMetaParameter<T> &p, Real
         // close to one sided. If large, up_down all device bounds will be
         // symmetric around the 0
 
-        if (w_min_bound_[i][j] > w_max_bound_[i][j]) {
-          std::swap(w_min_bound_[i][j], w_max_bound_[i][j]);
+        if (w_min_val > w_max_val) {
+          std::swap(w_min_val, w_max_val);
         }
 
-        T up_down_alpha = w_scale_up_[i][j] / (w_scale_up_[i][j] + w_scale_down_[i][j]);
-        T mm = w_max_bound_[i][j] - w_min_bound_[i][j];
+        T up_down_alpha = su_val / (su_val + sd_val);
+        T mm = w_max_val - w_min_val;
 
         T new_min_bound = (T)0.0;
         T up_down_deviation = par.adjust_bounds_with_up_down_dev;
@@ -676,57 +1275,58 @@ void PulsedRPUDevice<T>::populate(const PulsedRPUDeviceMetaParameter<T> &p, Real
           else
             new_min_bound = -mm;
         }
-        w_min_bound_[i][j] = new_min_bound;
-        w_max_bound_[i][j] = new_min_bound + mm;
+        w_min_val = new_min_bound;
+        w_max_val = new_min_bound + mm;
       }
 
       // corrupt devices
-      if (par.corrupt_devices_prob > rng->sampleUniform()) {
+      if (has_corrupt && (par.corrupt_devices_prob > rng->sampleUniform())) {
         // stuck somewhere in min_max
-        T mn =
-            MAX(MIN(w_max_bound_[i][j], w_min_bound_[i][j]), -(T)fabsf(par.corrupt_devices_range));
-        T mx =
-            MIN(MAX(w_max_bound_[i][j], w_min_bound_[i][j]), (T)fabsf(par.corrupt_devices_range));
+        T mn = MAX(MIN(w_max_val, w_min_val), -(T)fabsf(par.corrupt_devices_range));
+        T mx = MIN(MAX(w_max_val, w_min_val), (T)fabsf(par.corrupt_devices_range));
 
         T value = mn + (mx - mn) * rng->sampleUniform();
-        w_max_bound_[i][j] = value;
-        w_min_bound_[i][j] = value;
-        w_scale_up_[i][j] = (T)0.0;
-        w_scale_down_[i][j] = (T)0.0;
+        w_max_val = value;
+        w_min_val = value;
+        su_val = (T)0.0;
+        sd_val = (T)0.0;
       }
 
       // perfect bias
       if ((par.perfect_bias) && (j == this->x_size_ - 1)) {
-        w_scale_up_[i][j] = par.dw_min;
-        w_scale_down_[i][j] = par.dw_min;
-        w_min_bound_[i][j] = (T)100. * par.w_min; // essentially no bound
-        w_max_bound_[i][j] = (T)100. * par.w_max; // essentially no bound
+        su_val = par.dw_min;
+        sd_val = par.dw_min;
+        w_min_val = (T)100. * par.w_min; // essentially no bound
+        w_max_val = (T)100. * par.w_max; // essentially no bound
       }
+
+      w_max_bound_[i][j] = w_max_val;
+      w_min_bound_[i][j] = w_min_val;
+      w_scale_up_[i][j] = su_val;
+      w_scale_down_[i][j] = sd_val;
 
       //--------------------
       // diffusion
-      {
-        T t = (T)fabsf(par.diffusion * ((T)1.0 + par.diffusion_dtod * rng->sampleGauss()));
+      if (has_diffusion) {
+        T t = has_diffusion_dtod
+                  ? (T)fabsf(par.diffusion * ((T)1.0 + par.diffusion_dtod * rng->sampleGauss()))
+                  : par.diffusion;
         w_diffusion_rate_[i][j] = t;
       }
 
       //--------------------
       // reset
-      { // additive dtod
-        T t = par.reset + par.reset_dtod * rng->sampleGauss();
+      if (has_reset_bias) { // additive dtod
+        T t = has_reset_dtod ? (par.reset + par.reset_dtod * rng->sampleGauss()) : par.reset;
         w_reset_bias_[i][j] = t;
       }
 
       //--------------------
       // decay
-      {
-        if (par.lifetime > (T)0.0) {
-          T t = par.lifetime * ((T)1.0 + par.lifetime_dtod * rng->sampleGauss());
-          w_decay_scale_[i][j] = (t > (T)1.0) ? (T)((T)1. - ((T)1. / t)) : (T)0.0;
-        } else {
-          // meaning no decay
-          w_decay_scale_[i][j] = (T)1.0;
-        }
+      if (has_lifetime) {
+        T t = has_lifetime_dtod ? par.lifetime * ((T)1.0 + par.lifetime_dtod * rng->sampleGauss())
+                                : par.lifetime;
+        w_decay_scale_[i][j] = (t > (T)1.0) ? (T)((T)1. - ((T)1. / t)) : (T)0.0;
       }
     }
   }
@@ -745,6 +1345,28 @@ template <typename T> void PulsedRPUDevice<T>::printDP(int x_count, int d_count)
 
   bool persist_if = getPar().usesPersistentWeight();
 
+  if (procedural_active_) {
+    const ProceduralBaseParams bp = buildProceduralBaseParams();
+    for (int i = 0; i < d_count1; ++i) {
+      for (int j = 0; j < x_count1; ++j) {
+        float w_min, sd, w_max, su, ds, df, rb;
+        procedural::generateBaseParam4(bp, i, j, w_min, sd, w_max, su);
+        procedural::generateBaseAux(bp, i, j, ds, df, rb);
+        std::cout << "[<" << w_max << ", " << w_min << ">, <" << su << ", " << sd << "> ";
+        std::cout.precision(10);
+        std::cout << ds << ", ";
+        std::cout.precision(6);
+        std::cout << df << ", " << rb;
+        if (persist_if) {
+          std::cout << ", " << (w_persistent_ ? w_persistent_[i][j] : (T)0.0);
+        }
+        std::cout << "]";
+      }
+      std::cout << std::endl;
+    }
+    return;
+  }
+
   for (int i = 0; i < d_count1; ++i) {
     for (int j = 0; j < x_count1; ++j) {
       std::cout << "[<" << w_max_bound_[i][j] << ", ";
@@ -752,12 +1374,12 @@ template <typename T> void PulsedRPUDevice<T>::printDP(int x_count, int d_count)
       std::cout << w_scale_up_[i][j] << ", ";
       std::cout << w_scale_down_[i][j] << "> ";
       std::cout.precision(10);
-      std::cout << w_decay_scale_[i][j] << ", ";
+      std::cout << (w_decay_scale_ ? w_decay_scale_[i][j] : (T)1.0) << ", ";
       std::cout.precision(6);
-      std::cout << w_diffusion_rate_[i][j] << ", ";
-      std::cout << w_reset_bias_[i][j];
+      std::cout << (w_diffusion_rate_ ? w_diffusion_rate_[i][j] : (T)0.0) << ", ";
+      std::cout << (w_reset_bias_ ? w_reset_bias_[i][j] : (T)0.0);
       if (persist_if) {
-        std::cout << ", " << w_persistent_[i][j];
+        std::cout << ", " << (w_persistent_ ? w_persistent_[i][j] : (T)0.0);
       }
       std::cout << "]";
     }
