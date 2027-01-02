@@ -393,6 +393,69 @@ RPU_PROC_HD float applySoftBoundsRefAdjust(
   return sp;
 }
 
+// Generates only final Layer-1 weight bounds (w_min, w_max) when bounds do not depend on
+// step sizes (i.e. !adjustBoundsWithUpDown and no SoftBoundsReference slope_*_dtod).
+// Bit-for-bit identical to generateBaseParam4's (w_min, w_max) while skipping gain/up_down draws.
+RPU_PROC_HD void generateBaseBoundsOnly(
+    const ProceduralBaseParams &bp,
+    int d_idx,
+    int x_idx,
+    float &w_min_val,
+    float &w_max_val) {
+  if (bp.perfectBias() && (x_idx == bp.x_size - 1)) {
+    w_min_val = 100.0f * bp.w_min;
+    w_max_val = 100.0f * bp.w_max;
+  } else {
+    const bool has_w_max_dtod = bp.w_max_dtod != 0.0f;
+    const bool has_w_min_dtod = bp.w_min_dtod != 0.0f;
+    const uint64_t key = canonicalKey(d_idx, x_idx, bp.x_size);
+
+    float g_wmax = 0.0f;
+    float g_wmin = 0.0f;
+    if (has_w_max_dtod || has_w_min_dtod) {
+      const Philox4 r = philox4x32_7(key, kStreamBase4, bp.seed);
+      boxMullerPair(r.v0, r.v1, g_wmax, g_wmin);
+    }
+
+    w_max_val = has_w_max_dtod ? bp.w_max * (1.0f + bp.w_max_dtod * g_wmax) : bp.w_max;
+    w_min_val = has_w_min_dtod ? bp.w_min * (1.0f + bp.w_min_dtod * g_wmin) : bp.w_min;
+
+    if (bp.enforceConsistency()) {
+      if (w_min_val > w_max_val) {
+        const float tmp = w_min_val;
+        w_min_val = w_max_val;
+        w_max_val = tmp;
+      }
+      w_max_val = fabsf(w_max_val);
+      w_min_val = -fabsf(w_min_val);
+    } else if (w_min_val > w_max_val) {
+      const float m = w_max_val + (w_min_val - w_max_val) * 0.5f;
+      w_max_val = m;
+      w_min_val = m;
+    }
+
+    if (bp.hasCorrupt()) {
+      const Philox4 rc = philox4x32_7(key, kStreamCorrupt, bp.seed);
+      if (bp.corrupt_devices_prob > u32ToUniformOpen(rc.v0)) {
+        const float cr = fabsf(bp.corrupt_devices_range);
+        const float lo = (w_max_val < w_min_val) ? w_max_val : w_min_val;
+        const float hi = (w_max_val > w_min_val) ? w_max_val : w_min_val;
+        const float mn = (lo > -cr) ? lo : -cr;
+        const float mx = (hi < cr) ? hi : cr;
+        const float val = mn + (mx - mn) * u32ToUniformOpen(rc.v1);
+        w_max_val = val;
+        w_min_val = val;
+      }
+    }
+  }
+
+  if (bp.invertParams()) {
+    const float tmp_b = w_max_val;
+    w_max_val = -w_min_val;
+    w_min_val = -tmp_b;
+  }
+}
+
 // Generates final Layer-1 param4 (including SoftBoundsReference bound adjustment & inversion).
 RPU_PROC_HD void generateBaseParam4(
     const ProceduralBaseParams &bp,

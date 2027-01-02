@@ -388,6 +388,24 @@ def print_summary(results: List[Dict[str, Any]]) -> None:
         print("{:>14}".format(result["config"]) + line)
 
 
+def warmup_cuda_context(device: torch.device) -> None:
+    """Initialize CUDA, cuBLAS, and caching allocator once before timing/VRAM measurements."""
+    if device.type != "cuda":
+        return
+    rpu_config = build_config("agad", device=SoftBoundsReferenceDevice(dw_min=0.05))
+    layer = AnalogLinear(16, 16, rpu_config=rpu_config).to(device)
+    x_in = torch.randn(4, 16, device=device)
+    out = layer(x_in)
+    out.sum().backward()
+    opt = AnalogSGD(layer.parameters(), lr=0.01)
+    opt.step()
+    torch.cuda.synchronize(device)
+    del opt, out, x_in, layer
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.synchronize(device)
+
+
 def run_benchmark(
     args: argparse.Namespace,
     create_model: Callable[[str, argparse.Namespace], nn.Module],
@@ -403,6 +421,7 @@ def run_benchmark(
     print(json.dumps(environment, indent=2))
     train_data = load_data(args, True, device)
     test_data = load_data(args, False, device)
+    warmup_cuda_context(device)
     results = []
     for name in args.configs:
         torch.manual_seed(args.seed)

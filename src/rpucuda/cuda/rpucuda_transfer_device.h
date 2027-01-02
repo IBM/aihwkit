@@ -230,6 +230,8 @@ public:
       T learning_rate, int current_m_batch, const PulsedUpdateMetaParameter<T> &up) override;
 
   void disableWeightOutput() override { weight_output_disabled_ = true; };
+  inline bool hasOneHotTransferVecs() const { return has_one_hot_transfer_vecs_; };
+  inline bool hasAllocatedTransferVecs() const { return transfer_vecs_ != nullptr; };
 
   bool getWeightOutputSignalParams(
       int m_batch,
@@ -259,6 +261,7 @@ protected:
 
   void readWeightOutputs(
       const ChoppedWeightOutput<T> &cwo, T *out_vec, T alpha, int max_vec_chunk_size = 0);
+  void readOneHot(int device_idx, int i_start, T *out_vec, int m_batch, T alpha);
   void writeOneHot(
       int device_idx,
       const T *out_vec,

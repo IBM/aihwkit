@@ -212,7 +212,12 @@ void BufferedTransferRPUDeviceCuda<T>::readAndUpdate(
   // if (from_device_idx == 0 && par.fast_lr > (T)0.0 && count_lr > (T)0.0) {
   //   alpha = (T)1.0 / count_lr;
   // }
-  this->readMatrix(from_device_idx, vec, transfer_tmp, n_vec, alpha);
+  const bool use_one_hot = this->hasOneHotTransferVecs() && vec == nullptr;
+  if (use_one_hot) {
+    this->readOneHot(from_device_idx, i_slice_start, transfer_tmp, n_vec, alpha);
+  } else {
+    this->readMatrix(from_device_idx, vec, transfer_tmp, n_vec, alpha);
+  }
 
   // out-size major
   T *B = transfer_buffer_vec_[from_device_idx]->getData() + i_slice_start * out_size;
@@ -229,7 +234,13 @@ void BufferedTransferRPUDeviceCuda<T>::readAndUpdate(
       par.forget_buffer);
 
   // update according to device
-  this->writeMatrix(to_device_idx, vec, transfer_out, n_vec, fabsf(step * weight_granularity), up);
+  if (use_one_hot) {
+    this->writeOneHot(
+        to_device_idx, transfer_out, i_slice_start, n_vec, fabsf(step * weight_granularity), up);
+  } else {
+    this->writeMatrix(
+        to_device_idx, vec, transfer_out, n_vec, fabsf(step * weight_granularity), up);
+  }
 
   this->context_->template releaseSharedBuffer<T>(RPU_BUFFER_DEVICE_0);
   this->context_->template releaseSharedBuffer<T>(RPU_BUFFER_DEVICE_1);

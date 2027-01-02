@@ -153,6 +153,7 @@ public:
     swap(a.transfer_pwu_, b.transfer_pwu_);
     swap(a.transfer_fb_pass_, b.transfer_fb_pass_);
     swap(a.transfer_vecs_, b.transfer_vecs_);
+    swap(a.has_one_hot_transfer_vecs_, b.has_one_hot_transfer_vecs_);
     swap(a.transfer_every_, b.transfer_every_);
     swap(a.current_slice_indices_, b.current_slice_indices_);
     swap(a.fully_hidden_, b.fully_hidden_);
@@ -196,7 +197,11 @@ public:
       const T reset_prob,
       const int i_col,
       const int m_batch_info);
-  virtual const T *getTransferVecs() const { return &transfer_vecs_[0]; };
+  virtual const T *getTransferVecs() const {
+    return transfer_vecs_.empty() ? nullptr : transfer_vecs_.data();
+  };
+  inline bool hasOneHotTransferVecs() const { return has_one_hot_transfer_vecs_; };
+  inline bool hasAllocatedTransferVecs() const { return !transfer_vecs_.empty(); };
   virtual void writeVector(
       int device_idx, const T *in_vec, const T *out_vec, const T lr, const int m_batch_info);
   virtual void readVector(int device_idx, const T *in_vec, T *out_vec, T alpha);
@@ -221,6 +226,7 @@ protected:
   std::unique_ptr<ForwardBackwardPassIOManaged<T>> transfer_fb_pass_ = nullptr;
   std::unique_ptr<PulsedRPUWeightUpdater<T>> transfer_pwu_ = nullptr;
   std::vector<T> transfer_vecs_;
+  bool has_one_hot_transfer_vecs_ = true;
   std::vector<T> transfer_every_;
   std::vector<int> current_slice_indices_;
   bool fully_hidden_ = false;
@@ -228,6 +234,7 @@ protected:
 
   // no need to swap/copy.
   std::vector<T> transfer_tmp_;
+  std::vector<T> one_hot_transfer_vec_;
 };
 
 } // namespace RPU

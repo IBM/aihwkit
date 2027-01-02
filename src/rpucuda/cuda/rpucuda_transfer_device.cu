@@ -143,10 +143,14 @@ void TransferRPUDeviceCuda<T>::populateFrom(const AbstractRPUDevice<T> &rpu_devi
     }
   }
   int in_size = par.getInSize();
-  transfer_vecs_ = RPU::make_unique<CudaArray<T>>(
-      this->context_, in_size * in_size, rpu_device.getTransferVecs());
-
-  has_one_hot_transfer_vecs_ = isIdentity(rpu_device.getTransferVecs(), in_size);
+  const T *tv = rpu_device.getTransferVecs();
+  if (rpu_device.hasOneHotTransferVecs() || tv == nullptr || isIdentity(tv, in_size)) {
+    transfer_vecs_ = nullptr;
+    has_one_hot_transfer_vecs_ = true;
+  } else {
+    transfer_vecs_ = RPU::make_unique<CudaArray<T>>(this->context_, in_size * in_size, tv);
+    has_one_hot_transfer_vecs_ = false;
+  }
   weight_output_ = nullptr;
 
   initialize(par.transfer_columns); // pwu/iom
@@ -195,6 +199,9 @@ void TransferRPUDeviceCuda<T>::loadExtra(
       std::vector<T> transfer_vecs(transfer_vecs_->getSize());
       transfer_vecs_->copyTo(transfer_vecs.data());
       has_one_hot_transfer_vecs_ = isIdentity(transfer_vecs.data(), getPar().getInSize());
+      if (has_one_hot_transfer_vecs_) {
+        transfer_vecs_ = nullptr;
+      }
     }
   }
   transfer_fb_pass_->loadExtra(state, "transfer_fb_pass", strict);
@@ -614,6 +621,26 @@ void TransferRPUDeviceCuda<T>::readMatrix(
 }
 
 template <typename T>
+void TransferRPUDeviceCuda<T>::readOneHot(
+    int device_idx, int i_start, T *out_vec, int m_batch, T alpha) {
+  const auto &par = getPar();
+  const int in_size = par.getInSize();
+  EyeInputIterator<T> eye_iter(in_size, i_start * in_size);
+
+  if (par.transfer_columns) {
+    // forward with one-hot transfer vectors
+    transfer_fb_pass_->forwardMatrixIterator(
+        this->dev_weights_ptrs_[device_idx], eye_iter, this->x_size_, false, out_vec,
+        this->d_size_, false, m_batch, alpha, *transfer_iom_, par.transfer_io, false);
+  } else {
+    // backward with one-hot transfer vectors
+    transfer_fb_pass_->backwardMatrixIterator(
+        this->dev_weights_ptrs_[device_idx], eye_iter, this->d_size_, false, out_vec,
+        this->x_size_, false, m_batch, alpha, *transfer_iom_, par.transfer_io);
+  }
+}
+
+template <typename T>
 void TransferRPUDeviceCuda<T>::writeMatrix(
     int device_idx,
     const T *in_vec,
@@ -622,7 +649,7 @@ void TransferRPUDeviceCuda<T>::writeMatrix(
     const T lr,
     const PulsedUpdateMetaParameter<T> &up) {
   const auto &par = getPar();
-  if (has_one_hot_transfer_vecs_) {
+  if (has_one_hot_transfer_vecs_ && transfer_vecs_ != nullptr) {
     const int i_start = (int)((in_vec - transfer_vecs_->getDataConst()) / par.getInSize());
     writeOneHot(device_idx, out_vec, i_start, m_batch, lr, up);
     return;
@@ -695,9 +722,14 @@ void TransferRPUDeviceCuda<T>::readAndUpdate(
   // update, LR needs to be negative. However, this is not supported
   // in the PWU really. Thus we scale the output by -1 and set alpha
   // accordingly
-  readMatrix(from_device_idx, vec, out_vec, n_vec, -1.0);
-  // update according to device
-  writeMatrix(to_device_idx, vec, out_vec, n_vec, fabsf(lr), up);
+  if (has_one_hot_transfer_vecs_ && vec == nullptr) {
+    readOneHot(from_device_idx, i_col_start, out_vec, n_vec, -1.0);
+    writeOneHot(to_device_idx, out_vec, i_col_start, n_vec, fabsf(lr), up);
+  } else {
+    readMatrix(from_device_idx, vec, out_vec, n_vec, -1.0);
+    // update according to device
+    writeMatrix(to_device_idx, vec, out_vec, n_vec, fabsf(lr), up);
+  }
 
   this->context_->template releaseSharedBuffer<T>(RPU_BUFFER_DEVICE_0);
 }
@@ -801,7 +833,10 @@ void TransferRPUDeviceCuda<T>::transfer(
   }
 
   // transfer_vecs_ is always in_size-major (that is trans==false)
-  T *tvec = transfer_vecs_->getData() + i_slice * in_size;
+  // When using implicit one-hot vectors, transfer_vecs_ is nullptr and readAndUpdate uses
+  // EyeInputIterator starting at i_slice.
+  T *tvec = transfer_vecs_ ? (transfer_vecs_->getData() + (size_t)i_slice * in_size) : nullptr;
+  T *tvec_start = transfer_vecs_ ? transfer_vecs_->getData() : nullptr;
   int n_rest = in_size - i_slice;
 
   T lr = par.getTransferLR(to_device_idx, from_device_idx, current_lr);
@@ -816,8 +851,8 @@ void TransferRPUDeviceCuda<T>::transfer(
     readAndUpdate(to_device_idx, from_device_idx, i_slice, lr, current_count_lr, tvec, n_rest, *up);
     // from beginning
     readAndUpdate(
-        to_device_idx, from_device_idx, 0, lr, current_count_lr, transfer_vecs_->getData(),
-        n_transfers - n_rest, *up);
+        to_device_idx, from_device_idx, 0, lr, current_count_lr, tvec_start, n_transfers - n_rest,
+        *up);
 
   } else {
     readAndUpdate(

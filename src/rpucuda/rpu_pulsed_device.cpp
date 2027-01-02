@@ -1011,14 +1011,63 @@ template <typename T> bool PulsedRPUDevice<T>::onSetWeights(T **weights) {
   T *w = weights[0];
   if (procedural_active_) {
     const ProceduralBaseParams bp = buildProceduralBaseParams();
-    for (int d_idx = 0; d_idx < this->d_size_; ++d_idx) {
-      const int row_off = d_idx * this->x_size_;
-      for (int x_idx = 0; x_idx < this->x_size_; ++x_idx) {
-        float w_min, sd, w_max, su;
-        procedural::generateBaseParam4(bp, d_idx, x_idx, w_min, sd, w_max, su);
-        const int i = row_off + x_idx;
-        w[i] = MIN(w[i], (T)w_max);
-        w[i] = MAX(w[i], (T)w_min);
+    const bool needs_full_param4 =
+        bp.adjustBoundsWithUpDown() ||
+        (bp.isSoftBoundsRef() && (bp.slope_down_dtod != 0.0f || bp.slope_up_dtod != 0.0f));
+    const bool const_bounds = !needs_full_param4 && bp.w_max_dtod == 0.0f &&
+                              bp.w_min_dtod == 0.0f && !bp.hasCorrupt();
+    const bool zero_safe =
+        bp.enforceConsistency() && !bp.hasCorrupt() && !bp.adjustBoundsWithUpDown();
+    const int d_size = this->d_size_;
+    const int x_size = this->x_size_;
+
+    if (const_bounds) {
+      float c_min = bp.w_min;
+      float c_max = bp.w_max;
+      if (bp.invertParams()) {
+        const float tmp = c_max;
+        c_max = -c_min;
+        c_min = -tmp;
+      }
+      const T t_min = (T)c_min;
+      const T t_max = (T)c_max;
+      const T b_min = (T)(100.0f * c_min);
+      const T b_max = (T)(100.0f * c_max);
+      const bool pbias = bp.perfectBias();
+      for (int d_idx = 0; d_idx < d_size; ++d_idx) {
+        T *row = w + (size_t)d_idx * x_size;
+        const int x_lim = pbias ? (x_size - 1) : x_size;
+        PRAGMA_SIMD
+        for (int x_idx = 0; x_idx < x_lim; ++x_idx) {
+          row[x_idx] = MIN(MAX(row[x_idx], t_min), t_max);
+        }
+        if (pbias && x_size > 0) {
+          row[x_size - 1] = MIN(MAX(row[x_size - 1], b_min), b_max);
+        }
+      }
+    } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (this->size_ >= 16384)
+#endif
+      for (int d_idx = 0; d_idx < d_size; ++d_idx) {
+        const size_t row_off = (size_t)d_idx * x_size;
+        for (int x_idx = 0; x_idx < x_size; ++x_idx) {
+          const size_t i = row_off + x_idx;
+          const T wi = w[i];
+          if (zero_safe && wi == (T)0.0) {
+            continue;
+          }
+          float w_min, w_max;
+          if (needs_full_param4) {
+            float sd, su;
+            procedural::generateBaseParam4(bp, d_idx, x_idx, w_min, sd, w_max, su);
+          } else {
+            procedural::generateBaseBoundsOnly(bp, d_idx, x_idx, w_min, w_max);
+          }
+          T clamped = MIN(wi, (T)w_max);
+          clamped = MAX(clamped, (T)w_min);
+          w[i] = clamped;
+        }
       }
     }
   } else {

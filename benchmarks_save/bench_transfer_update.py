@@ -558,6 +558,20 @@ def print_result(result: Dict[str, Any], top: int) -> None:
         print("  {:>10.1f}{:>7.1f}x  {}".format(call["us"], call["calls"], call["name"]))
 
 
+def warmup_cuda_context(device: torch.device) -> None:
+    """Initialize CUDA, cuBLAS, and caching allocator once before timing/VRAM measurements."""
+    if device.type != "cuda":
+        return
+    runner = Runner(AGADReRamSBPreset(), 16, 16, 4, device)
+    for phase in PHASES:
+        runner.phases[phase]()
+    runner.sync()
+    del runner
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.synchronize(device)
+
+
 def main() -> None:
     """Run all combinations."""
     args = parse_args()
@@ -567,6 +581,7 @@ def main() -> None:
 
     environment = get_environment(device, args)
     print(json.dumps(environment, indent=2))
+    warmup_cuda_context(device)
     results = []
     with tempfile.TemporaryDirectory() as tmp_dir:
         trace_dir = args.keep_traces or tmp_dir

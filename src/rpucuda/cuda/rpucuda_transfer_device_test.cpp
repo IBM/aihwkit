@@ -885,6 +885,165 @@ TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
   }
 }
 
+// Verify zero-alloc implicit one-hot transfer_vecs_ (non-CWO readOneHot/writeOneHot path with
+// multi-read wraparound) AND custom user-defined non-identity setTransferVecs() match CPU.
+TEST(TransferOneHotZeroAllocTest, DefaultZeroAllocAndCustomTransferVecsMatchCPU) {
+  CudaContext context_container{-1, false};
+  CudaContextPtr context = &context_container;
+
+  const int x_size = 7;
+  const int d_size = 5;
+  const num_t dw_min = 0.02;
+
+  SoftBoundsRPUDeviceMetaParameter<num_t> dp_sb;
+  dp_sb.dw_min = dw_min;
+  dp_sb.dw_min_std = 0.0;
+  dp_sb.dw_min_dtod = 0.0;
+  dp_sb.up_down_dtod = 0.0;
+  dp_sb.w_max = 1.0;
+  dp_sb.w_min = -1.0;
+  dp_sb.w_max_dtod = 0.0;
+  dp_sb.w_min_dtod = 0.0;
+
+  PulsedUpdateMetaParameter<num_t> up;
+  up.pulse_type = PulseType::DeterministicImplicit;
+  up.desired_BL = 20;
+  up.x_res_implicit = 1.0 / 101.0;
+  up.d_res_implicit = 1.0 / 101.0;
+  up.update_management = true;
+  up.update_bl_management = true;
+  up.initialize();
+
+  for (bool buffered : {false, true}) {
+    for (bool transfer_columns : {true, false}) {
+      for (bool custom_vecs : {false, true}) {
+        for (bool is_perfect : {true, false}) {
+          SCOPED_TRACE(
+              "buffered=" + std::to_string(buffered) +
+              " transfer_columns=" + std::to_string(transfer_columns) +
+              " custom_vecs=" + std::to_string(custom_vecs) +
+              " is_perfect=" + std::to_string(is_perfect));
+
+          std::unique_ptr<TransferRPUDeviceMetaParameter<num_t>> dp;
+          if (buffered) {
+            auto bdp = RPU::make_unique<BufferedTransferRPUDeviceMetaParameter<num_t>>(dp_sb, 2);
+            bdp->thres_scale = 0.5;
+            bdp->momentum = 0.25;
+            dp = std::move(bdp);
+          } else {
+            dp = RPU::make_unique<TransferRPUDeviceMetaParameter<num_t>>(dp_sb, 2);
+          }
+          dp->gamma = 0.0;
+          dp->transfer_every = 2;
+          dp->units_in_mbatch = false;
+          dp->transfer_columns = transfer_columns;
+          // n_reads_per_transfer = 3 disables CWO so CUDA exercises transfer() -> readOneHot /
+          // writeOneHot (and wraparound since 7 % 3 != 0 and 5 % 3 != 0).
+          dp->n_reads_per_transfer = 3;
+          dp->scale_fast_lr = false;
+          dp->fast_lr = 0.1;
+          dp->scale_transfer_lr = false;
+          dp->transfer_lr = 0.35;
+          dp->transfer_io.is_perfect = is_perfect;
+          if (!is_perfect) {
+            dp->transfer_io.inp_bound = 1.0;
+            dp->transfer_io.inp_res = 1.0 / 127.0;
+            dp->transfer_io.inp_noise = 0.0;
+            dp->transfer_io.inp_sto_round = false;
+            dp->transfer_io.out_bound = 0.9;
+            dp->transfer_io.out_res = 1.0 / 127.0;
+            dp->transfer_io.out_noise = 0.0;
+            dp->transfer_io.out_sto_round = false;
+            dp->transfer_io.out_scale = 0.9;
+            dp->transfer_io.noise_management = NoiseManagementType::None;
+            dp->transfer_io.bound_management = BoundManagementType::None;
+          }
+          dp->transfer_up = up;
+
+          RealWorldRNG<num_t> rng{321};
+          auto rpu_dev_base = dp->createDeviceUnique(x_size, d_size, &rng);
+          auto &rpu_dev = static_cast<TransferRPUDevice<num_t> &>(*rpu_dev_base);
+
+          const int in_size = transfer_columns ? x_size : d_size;
+          if (custom_vecs) {
+            // Reversed-permutation + 0.5 off-diagonal non-identity transfer matrix
+            std::vector<num_t> custom((size_t)in_size * in_size, (num_t)0.0);
+            for (int r = 0; r < in_size; r++) {
+              custom[(size_t)r * in_size + (in_size - 1 - r)] = (num_t)0.8;
+              custom[(size_t)r * in_size + r] = (num_t)0.2;
+            }
+            rpu_dev.setTransferVecs(custom.data());
+            ASSERT_FALSE(rpu_dev.hasOneHotTransferVecs());
+            ASSERT_TRUE(rpu_dev.hasAllocatedTransferVecs());
+          } else {
+            ASSERT_TRUE(rpu_dev.hasOneHotTransferVecs());
+            ASSERT_FALSE(rpu_dev.hasAllocatedTransferVecs());
+          }
+
+          num_t **w_cpu = Array_2D_Get<num_t>(d_size, x_size);
+          std::fill_n(w_cpu[0], x_size * d_size, (num_t)0.0);
+          rpu_dev.onSetWeights(w_cpu);
+
+          auto cuda_dev_base = AbstractRPUDeviceCuda<num_t>::createFromUnique(context, rpu_dev);
+          auto &cuda_dev = static_cast<TransferRPUDeviceCuda<num_t> &>(*cuda_dev_base);
+          ASSERT_EQ(cuda_dev.hasOneHotTransferVecs(), !custom_vecs);
+          ASSERT_EQ(cuda_dev.hasAllocatedTransferVecs(), custom_vecs);
+
+          // Compare CPU and CUDA trajectories over multiple updates with wraparound.
+          PulsedRPUWeightUpdater<num_t> cpu_pwu(x_size, d_size, std::make_shared<RNG<num_t>>(0));
+          cpu_pwu.setUpPar(up);
+          PulsedWeightUpdater<num_t> gpu_pwu(context, x_size, d_size);
+
+          CudaArray<num_t> w_gpu(context, x_size * d_size);
+          w_gpu.setConst((num_t)0.0);
+
+          std::default_random_engine gen{555};
+          std::uniform_real_distribution<float> dist(-0.9f, 0.9f);
+          // Match transfer_every = 2 so DeterministicImplicit (non-chunked on CUDA) transfers at
+          // identical boundaries to CPU across 12 steps (36 slices -> multiple wraparounds).
+          const int m_batch = 2;
+          for (int step = 0; step < 12; step++) {
+            std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+            for (auto &v : x) {
+              v = (num_t)dist(gen);
+            }
+            for (auto &v : d) {
+              v = (num_t)dist(gen);
+            }
+            for (int b = 0; b < m_batch; b++) {
+              cpu_pwu.updateVectorWithDevice(
+                  w_cpu, x.data() + b * x_size, 1, d.data() + b * d_size, 1, (num_t)0.5, m_batch,
+                  &rpu_dev);
+            }
+            CudaArray<num_t> dev_x(context, x);
+            CudaArray<num_t> dev_d(context, d);
+            context->synchronize();
+            gpu_pwu.update(
+                dev_x.getDataConst(), dev_d.getDataConst(), w_gpu.getData(), &cuda_dev, up,
+                (num_t)0.5, m_batch);
+            context->synchronize();
+          }
+
+          std::vector<num_t> w_gpu_host(x_size * d_size);
+          w_gpu.copyTo(w_gpu_host);
+          double abs_sum = 0.0;
+          for (int idx = 0; idx < x_size * d_size; idx++) {
+            const int d_i = idx / x_size;
+            const int x_i = idx % x_size;
+            // w_gpu is d-major (x_i * d_size + d_i); w_cpu is x-major (d_i * x_size + x_i)
+            const num_t gval = w_gpu_host[x_i * d_size + d_i];
+            const num_t cval = w_cpu[d_i][x_i];
+            ASSERT_NEAR(gval, cval, (num_t)1e-4) << "idx=" << idx;
+            abs_sum += std::fabs((double)gval);
+          }
+          ASSERT_GT(abs_sum, 0.0);
+          Array_2D_Free<num_t>(w_cpu);
+        }
+      }
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
