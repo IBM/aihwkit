@@ -786,6 +786,25 @@ TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
                 << "hidden mismatch at step=" << step_idx << " m_batch=" << m_batch << " idx=" << i;
           }
           for (size_t i = 0; i < wv_fused.size(); i++) {
+            if (std::fabs((double)(wv_fused[i] - wv_ref[i])) > TOLERANCE) {
+              std::cerr << "DIAG step=" << step_idx << " m_batch=" << m_batch
+                        << " idx=" << i << " (d=" << (i % d_size) << ", x=" << (i / d_size) << ")"
+                        << " w_fused=" << wv_fused[i] << " w_ref=" << wv_ref[i]
+                        << " A[d,x]=" << hv_fused[(i % d_size) * x_size + (i / d_size)]
+                        << "\n  A row " << (i % d_size) << ":";
+              for (int xi = 0; xi < x_size; xi++) {
+                std::cerr << " " << hv_fused[(i % d_size) * x_size + xi];
+              }
+              std::cerr << "\n  C row " << (i % d_size) << " fused:";
+              for (int xi = 0; xi < x_size; xi++) {
+                std::cerr << " " << wv_fused[xi * d_size + (i % d_size)];
+              }
+              std::cerr << "\n  C row " << (i % d_size) << " ref:  ";
+              for (int xi = 0; xi < x_size; xi++) {
+                std::cerr << " " << wv_ref[xi * d_size + (i % d_size)];
+              }
+              std::cerr << std::endl;
+            }
             ASSERT_NEAR(wv_fused[i], wv_ref[i], TOLERANCE)
                 << "weight mismatch at step=" << step_idx << " m_batch=" << m_batch << " idx=" << i;
           }
