@@ -295,23 +295,99 @@ TEST(ProceduralParamsTest, CompoundDevicesCPUVsCUDAParity) {
   }
 
   // 2. DynamicTransferRPUDevice (AGAD) with SoftBoundsReference
+  //    (DynamicTransfer decides its post-warmup write gate once per batch on CUDA vs per sample on
+  //    CPU, so verify exact procedural ON vs exported-params OFF parity independently on both CPU
+  //    and CUDA.)
   {
-    SoftBoundsReferenceRPUDeviceMetaParameter<num_t> sub;
-    configureCommonPulsedParams(sub, ProceduralParamsMode::Off, 202);
-    sub.subtract_symmetry_point = true;
-    sub.lifetime = (num_t)0.0;
-    DynamicTransferRPUDeviceMetaParameter<num_t> dp(sub, 2);
-    dp.transfer_every = 1;
-    dp.units_in_mbatch = false;
-    dp.transfer_lr = (num_t)0.5;
-    dp.in_chop_prob = (num_t)0.5;
-    dp.in_chop_random = false;
-    dp.out_chop_prob = (num_t)0.0;
-    dp.auto_scale = false;
-    dp.buffer_granularity = (num_t)0.5;
-    dp.transfer_io.is_perfect = true;
-    dp.transfer_up = p.up;
-    runCompoundCheck(dp, "DynamicTransfer_AGAD");
+    SCOPED_TRACE("DynamicTransfer_AGAD");
+    SoftBoundsReferenceRPUDeviceMetaParameter<num_t> sub_on, sub_off;
+    configureCommonPulsedParams(sub_on, ProceduralParamsMode::On, 202);
+    configureCommonPulsedParams(sub_off, ProceduralParamsMode::Off, 202);
+    sub_on.subtract_symmetry_point = true;
+    sub_off.subtract_symmetry_point = true;
+    sub_on.lifetime = (num_t)0.0;
+    sub_off.lifetime = (num_t)0.0;
+
+    DynamicTransferRPUDeviceMetaParameter<num_t> dp_on(sub_on, 2), dp_off(sub_off, 2);
+    for (auto *dpp : {&dp_on, &dp_off}) {
+      dpp->transfer_every = 1;
+      dpp->units_in_mbatch = false;
+      dpp->transfer_lr = (num_t)0.5;
+      dpp->in_chop_prob = (num_t)0.5;
+      dpp->in_chop_random = false;
+      dpp->out_chop_prob = (num_t)0.0;
+      dpp->auto_scale = false;
+      dpp->buffer_granularity = (num_t)0.5;
+      dpp->transfer_io.is_perfect = true;
+      dpp->transfer_up = p.up;
+    }
+
+    RPUPulsed<num_t> rpu_on_cpu(x_size, d_size), rpu_off_cpu(x_size, d_size);
+    rpu_on_cpu.populateParameter(&p, &dp_on);
+    rpu_off_cpu.populateParameter(&p, &dp_off);
+    ASSERT_TRUE(rpu_on_cpu.hasProceduralParams());
+    ASSERT_FALSE(rpu_off_cpu.hasProceduralParams());
+
+    // Copy ON's exact device parameters into OFF so both have identical static D2D params
+    std::vector<std::string> names;
+    rpu_on_cpu.getDeviceParameterNames(names);
+    std::vector<std::vector<num_t>> bufs(names.size(), std::vector<num_t>(size));
+    std::vector<num_t *> ptrs(names.size());
+    for (size_t k = 0; k < names.size(); ++k) {
+      ptrs[k] = bufs[k].data();
+    }
+    rpu_on_cpu.getDeviceParameter(ptrs);
+    rpu_off_cpu.setDeviceParameter(ptrs);
+
+    std::vector<num_t> w_init(size, (num_t)0.0);
+    rpu_on_cpu.setWeights(w_init.data());
+    rpu_off_cpu.setWeights(w_init.data());
+    rpu_on_cpu.setLearningRate((num_t)0.2);
+    rpu_off_cpu.setLearningRate((num_t)0.2);
+
+    CudaContext ctx_on{-1, false}, ctx_off{-1, false};
+    RPUCudaPulsed<num_t> rpu_on_cuda(&ctx_on, rpu_on_cpu);
+    RPUCudaPulsed<num_t> rpu_off_cuda(&ctx_off, rpu_off_cpu);
+    ASSERT_TRUE(rpu_on_cuda.hasProceduralParams());
+    ASSERT_FALSE(rpu_off_cuda.hasProceduralParams());
+    rpu_on_cuda.setLearningRate((num_t)0.2);
+    rpu_off_cuda.setLearningRate((num_t)0.2);
+
+    std::default_random_engine gen{99};
+    std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+    for (int m_batch : {1, 6, 15, 15, 15}) {
+      std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
+      for (auto &v : x) {
+        v = (num_t)udist(gen);
+      }
+      for (auto &v : d) {
+        v = (num_t)udist(gen);
+      }
+      rpu_on_cpu.update(x.data(), d.data(), false, m_batch, false, false);
+      rpu_off_cpu.update(x.data(), d.data(), false, m_batch, false, false);
+
+      CudaArray<num_t> dx_on(&ctx_on, x), dd_on(&ctx_on, d);
+      CudaArray<num_t> dx_off(&ctx_off, x), dd_off(&ctx_off, d);
+      ctx_on.synchronize();
+      ctx_off.synchronize();
+      rpu_on_cuda.update(dx_on.getData(), dd_on.getData(), false, m_batch, false, false);
+      rpu_off_cuda.update(dx_off.getData(), dd_off.getData(), false, m_batch, false, false);
+      ctx_on.synchronize();
+      ctx_off.synchronize();
+    }
+
+    std::vector<num_t> w_on_cpu(size), w_off_cpu(size), w_on_gpu(size), w_off_gpu(size);
+    rpu_on_cpu.getWeights(w_on_cpu.data());
+    rpu_off_cpu.getWeights(w_off_cpu.data());
+    rpu_on_cuda.getWeights(w_on_gpu.data());
+    rpu_off_cuda.getWeights(w_off_gpu.data());
+    double abs_sum_gpu = 0.0;
+    for (int i = 0; i < size; ++i) {
+      abs_sum_gpu += std::fabs((double)w_on_gpu[i]);
+      ASSERT_NEAR(w_on_cpu[i], w_off_cpu[i], (num_t)1e-5) << "CPU ON vs OFF idx=" << i;
+      ASSERT_NEAR(w_on_gpu[i], w_off_gpu[i], (num_t)1e-5) << "CUDA ON vs OFF idx=" << i;
+    }
+    ASSERT_GT(abs_sum_gpu, 0.0);
   }
 
   // 3. OneSidedRPUDevice with copy_inverted = true (verifies procedural invert_params_)
