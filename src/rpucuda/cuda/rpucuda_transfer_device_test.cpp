@@ -639,10 +639,17 @@ INSTANTIATE_TEST_SUITE_P(
     [](const auto &info) { return info.param.name; });
 
 // Verify TTv1 fused kernelDirectDiagReadWithUM + precomputed one-hot UM matches the unfused
-// (disableWeightOutput) path across transfer_columns, is_perfect, zero-WO batches, and multi-wrap.
+// (readWeightOutputs + UM) path across transfer_columns, is_perfect, zero-WO batches, and wraps.
 TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
   CudaContext context_container{-1, false};
   CudaContextPtr context = &context_container;
+  CudaContext context_ref_container{-1, false};
+  CudaContextPtr context_ref = &context_ref_container;
+
+  // Pre-allocate random states on both contexts so they never reallocate/reseed mid-test.
+  const int n_states = MAX(context->getSMCount() * context->maxThreadsPerBlock(), 4096);
+  auto *states_fused = context->getRandomStates(n_states);
+  auto *states_ref = context_ref->getRandomStates(n_states);
 
   const int x_size = 10;
   const int d_size = 8;
@@ -657,9 +664,15 @@ TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
             " is_perfect=" + std::to_string(is_perfect) +
             " implicit_transfer=" + std::to_string(implicit_transfer));
 
+        // Synchronize curand states so fused and unfused paths draw identical stochastic pulses
+        // when UM normalizes x_sprob = 1 / x_amax (transfer_columns=false, StochasticCompressed).
+        CUDA_CALL(cudaMemcpy(
+            states_ref, states_fused, (size_t)n_states * sizeof(curandState_t),
+            cudaMemcpyDeviceToDevice));
+        context->synchronizeDevice();
+
         // Use SoftBounds for DeterministicImplicit (tests exact non-saturated UM/UBLM scale & K),
-        // and ConstantStep for StochasticCompressed (exact dw_min grid so saturated transfer_lr
-        // yields deterministic p >= 1 for every non-zero weight while exercising OneHot BO32).
+        // and ConstantStep for StochasticCompressed (exercises OneHot BO32 pulse generation).
         SoftBoundsRPUDeviceMetaParameter<num_t> dp_sb;
         dp_sb.dw_min = dw_min;
         dp_sb.dw_min_std = 0.0;
@@ -690,11 +703,11 @@ TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
         dp.transfer_columns = transfer_columns;
         dp.n_reads_per_transfer = 1;
         dp.scale_fast_lr = false;
-        dp.fast_lr = 16.0 * dw_min; // deterministic pulses on fast device (sprob >= 2.0)
+        dp.fast_lr = 16.0 * dw_min; // deterministic pulses on fast device (sprob >= 1.0)
         dp.scale_transfer_lr = false;
         // For implicit_transfer: realistic lr exercising variable K and UM scale.
-        // For StochasticCompressed: large lr so every non-zero grid value (|A| >= dw_min or
-        // quantized >= out_scale/127) has |p| > 1.0 -> 100% deterministic pulse counts.
+        // For StochasticCompressed: large lr so d_sprob >> 1 (deterministic on d; on x when
+        // transfer_columns=false, UM enforces x_sprob = 1/x_amax so synced RNG matches bit-for-bit).
         dp.transfer_lr = implicit_transfer ? (num_t)0.25 : (num_t)2.0e5 * dw_min;
         dp.transfer_io.is_perfect = is_perfect;
         if (!is_perfect) {
@@ -717,16 +730,13 @@ TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
         dp.transfer_up.desired_BL = implicit_transfer ? 20 : BL;
         dp.transfer_up.x_res_implicit = 1.0 / 101.0;
         dp.transfer_up.d_res_implicit = 1.0 / 101.0;
-        // For implicit_transfer: UM+UBLM (100% deterministic, tests exact scale & K).
-        // For StochasticCompressed: UBLM only (with UM=true and transfer_columns=false, UM
-        // normalizes x_sprob = 1/x_amax regardless of lr, making |x[j]| < x_amax stochastic).
-        dp.transfer_up.update_management = implicit_transfer;
+        dp.transfer_up.update_management = true;
         dp.transfer_up.update_bl_management = true;
         dp.transfer_up.initialize();
 
         PulsedUpdateMetaParameter<num_t> up;
         up.pulse_type = PulseType::StochasticCompressed;
-        up.update_management = false;
+        up.update_management = true;
         up.update_bl_management = true;
         up.desired_BL = BL;
         up.initialize();
@@ -740,21 +750,26 @@ TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
         auto rpu_device_ref = dp_ref.createDeviceUnique(x_size, d_size, &rng);
 
         auto dev_fused = AbstractRPUDeviceCuda<num_t>::createFromUnique(context, *rpu_device);
-        auto dev_ref = AbstractRPUDeviceCuda<num_t>::createFromUnique(context, *rpu_device_ref);
+        auto dev_ref = AbstractRPUDeviceCuda<num_t>::createFromUnique(context_ref, *rpu_device_ref);
 
         PulsedWeightUpdater<num_t> pwu_fused(context, x_size, d_size);
-        PulsedWeightUpdater<num_t> pwu_ref(context, x_size, d_size);
+        PulsedWeightUpdater<num_t> pwu_ref(context_ref, x_size, d_size);
         CudaArray<num_t> w_fused(context, x_size * d_size);
-        CudaArray<num_t> w_ref(context, x_size * d_size);
+        CudaArray<num_t> w_ref(context_ref, x_size * d_size);
         w_fused.setConst(0.0);
         w_ref.setConst(0.0);
 
         std::default_random_engine gen{777};
         std::uniform_int_distribution<int> idist(-1, 1);
 
-        // Include batches with n_wo == 0 (2, 2), single-wrap (10, 25), and multi-wrap (75 > 10*5)
+        // Include zero-WO batches (2, 2), partial-wrap (10, 25), and full/multi-wrap (40 or 75).
+        // For stochastic transfer_columns=false, cap at n_vec <= d_size (40 -> 8) so OneHot stays
+        // the sole kernel and tuneUpdate cannot pick a different out_trans layout on one context.
+        const std::vector<int> batches = (!implicit_transfer && !transfer_columns)
+                                             ? std::vector<int>{2, 2, 10, 1, 25, 3, 40}
+                                             : std::vector<int>{2, 2, 10, 1, 25, 3, 75};
         int step_idx = 0;
-        for (int m_batch : {2, 2, 10, 1, 25, 3, 75}) {
+        for (int m_batch : batches) {
           std::vector<num_t> x(x_size * m_batch), d(d_size * m_batch);
           for (auto &v : x) {
             v = (num_t)idist(gen);
@@ -764,15 +779,19 @@ TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
           }
           CudaArray<num_t> dev_x(context, x);
           CudaArray<num_t> dev_d(context, d);
+          CudaArray<num_t> dev_x_ref(context_ref, x);
+          CudaArray<num_t> dev_d_ref(context_ref, d);
           context->synchronize();
+          context_ref->synchronize();
 
           pwu_fused.update(
               dev_x.getDataConst(), dev_d.getDataConst(), w_fused.getData(), &*dev_fused, up,
               (num_t)1.0, m_batch);
           pwu_ref.update(
-              dev_x.getDataConst(), dev_d.getDataConst(), w_ref.getData(), &*dev_ref, up,
+              dev_x_ref.getDataConst(), dev_d_ref.getDataConst(), w_ref.getData(), &*dev_ref, up,
               (num_t)1.0, m_batch);
           context->synchronize();
+          context_ref->synchronize();
 
           std::vector<num_t> hv_fused, hv_ref, wv_fused, wv_ref;
           w_fused.copyTo(wv_fused);
@@ -786,25 +805,6 @@ TEST(TransferFusedDirectReadUMTest, FusedReadUMMatchesUnfused) {
                 << "hidden mismatch at step=" << step_idx << " m_batch=" << m_batch << " idx=" << i;
           }
           for (size_t i = 0; i < wv_fused.size(); i++) {
-            if (std::fabs((double)(wv_fused[i] - wv_ref[i])) > TOLERANCE) {
-              std::cerr << "DIAG step=" << step_idx << " m_batch=" << m_batch
-                        << " idx=" << i << " (d=" << (i % d_size) << ", x=" << (i / d_size) << ")"
-                        << " w_fused=" << wv_fused[i] << " w_ref=" << wv_ref[i]
-                        << " A[d,x]=" << hv_fused[(i % d_size) * x_size + (i / d_size)]
-                        << "\n  A row " << (i % d_size) << ":";
-              for (int xi = 0; xi < x_size; xi++) {
-                std::cerr << " " << hv_fused[(i % d_size) * x_size + xi];
-              }
-              std::cerr << "\n  C row " << (i % d_size) << " fused:";
-              for (int xi = 0; xi < x_size; xi++) {
-                std::cerr << " " << wv_fused[xi * d_size + (i % d_size)];
-              }
-              std::cerr << "\n  C row " << (i % d_size) << " ref:  ";
-              for (int xi = 0; xi < x_size; xi++) {
-                std::cerr << " " << wv_ref[xi * d_size + (i % d_size)];
-              }
-              std::cerr << std::endl;
-            }
             ASSERT_NEAR(wv_fused[i], wv_ref[i], TOLERANCE)
                 << "weight mismatch at step=" << step_idx << " m_batch=" << m_batch << " idx=" << i;
           }
