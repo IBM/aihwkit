@@ -456,3 +456,56 @@ def test_off_vs_on_params_exact_distributions_and_exported_parity(device):
     tile_on.reset_columns(2, 3, 1.0)
     tile_off.reset_columns(2, 3, 1.0)
     assert allclose(tile_on.get_weights()[0], tile_off.get_weights()[0], atol=1e-4)
+
+
+@mark.parametrize("device", DEVICES)
+@mark.parametrize("target_mode", [ProceduralParamsMode.AUTO, ProceduralParamsMode.ON])
+def test_loading_stored_checkpoint_switches_tile_to_off(device, target_mode):
+    """Loading a checkpoint with explicit hidden_parameters switches tile to OFF mode."""
+    dev = SoftBoundsReferenceDevice(dw_min_std=0.0, subtract_symmetry_point=True)
+    layer_old = AnalogLinear(
+        8, 6, bias=False, rpu_config=_make_config(deepcopy(dev), ProceduralParamsMode.OFF)
+    ).to(device)
+    tile_old = next(layer_old.analog_tiles())
+    old_params = tile_old.get_hidden_parameters()
+    old_weights = tile_old.get_weights()[0].clone()
+
+    buf = BytesIO()
+    save(layer_old.state_dict(), buf)
+    buf.seek(0)
+    ckpt = load(buf, weights_only=False)
+
+    # Simulate loading an old/stored checkpoint with load_rpu_config=False into AUTO or ON
+    layer_new = AnalogLinear(
+        8, 6, bias=False, rpu_config=_make_config(deepcopy(dev), target_mode)
+    ).to(device)
+    assert next(layer_new.analog_tiles()).tile.has_procedural_params()
+    layer_new.load_state_dict(deepcopy(ckpt), load_rpu_config=False)
+
+    tile_new = next(layer_new.analog_tiles())
+    assert not tile_new.tile.has_procedural_params()
+    assert tile_new.rpu_config.runtime.procedural_params == ProceduralParamsMode.OFF
+    assert allclose(tile_new.get_weights()[0], old_weights, atol=1e-6)
+    new_params = tile_new.get_hidden_parameters()
+    for key in old_params:
+        assert allclose(new_params[key], old_params[key], atol=1e-6), key
+
+    # Simulate a pre-procedural legacy checkpoint (no procedural_params attr on runtime,
+    # no hidden_weights key) loaded with load_rpu_config=True into an AUTO or ON model.
+    legacy_ckpt = deepcopy(ckpt)
+    for key, val in legacy_ckpt.items():
+        if key.endswith("analog_tile_state") and isinstance(val, dict):
+            val["rpu_config"].runtime.__dict__.pop("procedural_params", None)
+            val.pop("analog_tile_hidden_weights", None)
+    layer_legacy = AnalogLinear(
+        8, 6, bias=False, rpu_config=_make_config(deepcopy(dev), target_mode)
+    ).to(device)
+    layer_legacy.load_state_dict(legacy_ckpt, load_rpu_config=True)
+
+    tile_legacy = next(layer_legacy.analog_tiles())
+    assert not tile_legacy.tile.has_procedural_params()
+    assert tile_legacy.rpu_config.runtime.procedural_params == ProceduralParamsMode.OFF
+    assert allclose(tile_legacy.get_weights()[0], old_weights, atol=1e-6)
+    legacy_params = tile_legacy.get_hidden_parameters()
+    for key in old_params:
+        assert allclose(legacy_params[key], old_params[key], atol=1e-6), key

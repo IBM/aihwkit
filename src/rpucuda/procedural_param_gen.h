@@ -23,6 +23,12 @@ enum class ProceduralParamsMode : int {
 #define RPU_PROC_HD inline
 #endif
 
+#ifdef __CUDA_ARCH__
+#define RPU_PROC_CONSTEXPR
+#else
+#define RPU_PROC_CONSTEXPR constexpr
+#endif
+
 namespace procedural {
 
 // Stream IDs partitioning independent per-weight RNG streams for Philox4x32-7.
@@ -51,14 +57,14 @@ struct Philox4 {
   uint32_t v3;
 };
 
-RPU_PROC_HD uint64_t splitMix64(uint64_t x) {
+RPU_PROC_HD RPU_PROC_CONSTEXPR uint64_t splitMix64(uint64_t x) {
   x += 0x9e3779b97f4a7c15ull;
   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
   x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
   return x ^ (x >> 31);
 }
 
-RPU_PROC_HD void mulhilo32(uint32_t a, uint32_t b, uint32_t &hi, uint32_t &lo) {
+RPU_PROC_HD RPU_PROC_CONSTEXPR void mulhilo32(uint32_t a, uint32_t b, uint32_t &hi, uint32_t &lo) {
 #ifdef __CUDA_ARCH__
   lo = a * b;
   hi = __umulhi(a, b);
@@ -70,7 +76,8 @@ RPU_PROC_HD void mulhilo32(uint32_t a, uint32_t b, uint32_t &hi, uint32_t &lo) {
 }
 
 // 7-round Philox4x32 counter-based PRNG (Salmon et al., SC11).
-RPU_PROC_HD Philox4 philox4x32_7(uint64_t key_idx, uint32_t stream_id, uint64_t seed) {
+RPU_PROC_HD RPU_PROC_CONSTEXPR Philox4
+philox4x32_7(uint64_t key_idx, uint32_t stream_id, uint64_t seed) {
   constexpr uint32_t kM0 = 0xD2511F53u;
   constexpr uint32_t kM1 = 0xCD9E8D57u;
   constexpr uint32_t kW0 = 0x9E3779B9u;
@@ -88,7 +95,10 @@ RPU_PROC_HD Philox4 philox4x32_7(uint64_t key_idx, uint32_t stream_id, uint64_t 
 #pragma unroll
 #endif
   for (int r = 0; r < 7; ++r) {
-    uint32_t hi0, lo0, hi1, lo1;
+    uint32_t hi0 = 0u;
+    uint32_t lo0 = 0u;
+    uint32_t hi1 = 0u;
+    uint32_t lo1 = 0u;
     mulhilo32(kM0, c0, hi0, lo0);
     mulhilo32(kM1, c2, hi1, lo1);
     const uint32_t n0 = hi1 ^ c1 ^ k0;
@@ -125,9 +135,31 @@ RPU_PROC_HD void boxMullerPair(uint32_t u0_bits, uint32_t u1_bits, float &g0, fl
   g1 = r * s;
 }
 
-RPU_PROC_HD uint64_t canonicalKey(int d_idx, int x_idx, int x_size) {
+RPU_PROC_HD RPU_PROC_CONSTEXPR uint64_t canonicalKey(int d_idx, int x_idx, int x_size) {
   return (uint64_t)d_idx * (uint64_t)x_size + (uint64_t)x_idx;
 }
+
+// Compile-time regression guard: locks down SplitMix64, canonicalKey, stream IDs, and
+// Philox4x32-7 outputs so accidental edits cannot silently invalidate saved procedural
+// checkpoints or construction_seed reproducibility.
+#ifndef __CUDA_ARCH__
+namespace golden_check {
+constexpr uint64_t kSeed42 = splitMix64(42ull);
+constexpr uint64_t kKey = canonicalKey(3, 5, 13);
+constexpr Philox4 kBase4 = philox4x32_7(kKey, kStreamBase4, kSeed42);
+constexpr Philox4 kSynapse = philox4x32_7(kKey, kStreamSynapse, kSeed42);
+static_assert(kSeed42 == 0xbdd732262feb6e95ull, "splitMix64(42) golden value changed");
+static_assert(kKey == 44ull, "canonicalKey(3, 5, 13) golden value changed");
+static_assert(
+    kBase4.v0 == 0x78efc301u && kBase4.v1 == 0xb902d332u && kBase4.v2 == 0xb3021869u &&
+        kBase4.v3 == 0x438780f3u,
+    "philox4x32_7(kStreamBase4) golden vector changed");
+static_assert(
+    kSynapse.v0 == 0xfed69ba4u && kSynapse.v1 == 0x24b95871u && kSynapse.v2 == 0x723cde90u &&
+        kSynapse.v3 == 0x0cea7b8bu,
+    "philox4x32_7(kStreamSynapse) golden vector changed");
+} // namespace golden_check
+#endif
 
 } // namespace procedural
 

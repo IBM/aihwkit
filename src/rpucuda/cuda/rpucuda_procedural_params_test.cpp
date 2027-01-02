@@ -19,6 +19,7 @@
 #include "rpucuda_pulsed.h"
 #include "test_helper.h"
 #include "gtest/gtest.h"
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <random>
@@ -317,7 +318,7 @@ TEST(ProceduralParamsTest, CompoundDevicesCPUVsCUDAParity) {
     configureCommonPulsedParams(sub, ProceduralParamsMode::Off, 203);
     sub.subtract_symmetry_point = true;
     sub.lifetime = (num_t)0.0;
-    OneSidedRPUDeviceMetaParameter<num_t> dp(sub, 1);
+    OneSidedRPUDeviceMetaParameter<num_t> dp(sub, 2);
     dp.copy_inverted = true;
     dp.refresh_every = 0;
     runCompoundCheck(dp, "OneSided_CopyInverted");
@@ -647,6 +648,7 @@ void compareOffVsOnDistributions(
     PulsedRPUDeviceMetaParameter<T> &dp_off,
     PulsedRPUDeviceMetaParameter<T> &dp_on,
     const std::string &label,
+    bool bias_bounds_exact = true,
     int x_size = 256,
     int d_size = 256) {
   SCOPED_TRACE(label);
@@ -676,8 +678,10 @@ void compareOffVsOnDistributions(
   ASSERT_EQ(names_off, names_cuda);
 
   const int x_end = dp_off.perfect_bias ? (x_size - 1) : x_size;
-  const double count = (double)d_size * (double)x_end;
+  const int n_elem = d_size * x_end;
+  const double count = (double)n_elem;
 
+  std::vector<double> v_off(n_elem), v_on(n_elem);
   for (size_t k = 0; k < names_off.size(); ++k) {
     // Check CPU-ON vs CUDA-ON exact parity across all entries
     for (int i = 0; i < x_size * d_size; ++i) {
@@ -685,8 +689,11 @@ void compareOffVsOnDistributions(
           << "CPU ON vs CUDA ON mismatch in " << names_off[k] << " idx=" << i;
     }
 
-    // If perfect_bias is active, last column base bounds/scales must match OFF exactly
-    if (dp_off.perfect_bias && k < 4) {
+    // If perfect_bias is active, last column dwmin_up/dwmin_down (and bounds unless
+    // SoftBoundsReference slope_*_dtod scales them) must match OFF exactly
+    const bool check_bias_col =
+        dp_off.perfect_bias && ((k == 2 || k == 3) || (bias_bounds_exact && (k == 0 || k == 1)));
+    if (check_bias_col) {
       for (int i = 0; i < d_size; ++i) {
         const int bias_idx = i * x_size + (x_size - 1);
         ASSERT_NEAR(b_off[k][bias_idx], b_on[k][bias_idx], (T)1e-5)
@@ -695,35 +702,52 @@ void compareOffVsOnDistributions(
     }
 
     double sum_off = 0.0, sum_on = 0.0;
+    int pos = 0;
     for (int i = 0; i < d_size; ++i) {
       for (int j = 0; j < x_end; ++j) {
         const int idx = i * x_size + j;
-        sum_off += (double)b_off[k][idx];
-        sum_on += (double)b_on[k][idx];
+        const double xo = (double)b_off[k][idx];
+        const double xn = (double)b_on[k][idx];
+        v_off[pos] = xo;
+        v_on[pos] = xn;
+        pos++;
+        sum_off += xo;
+        sum_on += xn;
       }
     }
     const double mean_off = sum_off / count;
     const double mean_on = sum_on / count;
 
     double var_off = 0.0, var_on = 0.0;
-    for (int i = 0; i < d_size; ++i) {
-      for (int j = 0; j < x_end; ++j) {
-        const int idx = i * x_size + j;
-        const double doff = (double)b_off[k][idx] - mean_off;
-        const double don = (double)b_on[k][idx] - mean_on;
-        var_off += doff * doff;
-        var_on += don * don;
-      }
+    for (int i = 0; i < n_elem; ++i) {
+      const double doff = v_off[i] - mean_off;
+      const double don = v_on[i] - mean_on;
+      var_off += doff * doff;
+      var_on += don * don;
     }
     const double std_off = std::sqrt(var_off / count);
     const double std_on = std::sqrt(var_on / count);
 
-    // 256x256 => SE(mean) ~ std/256, SE(std) ~ std/362; allow generous 5% margin + floor
+    std::sort(v_off.begin(), v_off.end());
+    std::sort(v_on.begin(), v_on.end());
+    const double q25_off = v_off[n_elem / 4];
+    const double q50_off = v_off[n_elem / 2];
+    const double q75_off = v_off[(3 * n_elem) / 4];
+    const double q25_on = v_on[n_elem / 4];
+    const double q50_on = v_on[n_elem / 2];
+    const double q75_on = v_on[(3 * n_elem) / 4];
+    const double iqr_off = q75_off - q25_off;
+
+    // 256x256 => SE(mean) ~ std/256, SE(std) ~ std/362; verify mean, std, and quartiles
     const double mean_tol = std::max(1e-5, 0.04 * std_off + 0.005 * std::fabs(mean_off));
     const double std_tol = std::max(1e-5, 0.05 * std_off);
+    const double q_tol = std::max(1e-5, 0.04 * std::max(std_off, iqr_off));
     ASSERT_NEAR(mean_on, mean_off, mean_tol)
         << "mean mismatch in " << names_off[k] << " (std_off=" << std_off << ")";
     ASSERT_NEAR(std_on, std_off, std_tol) << "std mismatch in " << names_off[k];
+    ASSERT_NEAR(q25_on, q25_off, q_tol) << "q25 mismatch in " << names_off[k];
+    ASSERT_NEAR(q50_on, q50_off, q_tol) << "median mismatch in " << names_off[k];
+    ASSERT_NEAR(q75_on, q75_off, q_tol) << "q75 mismatch in " << names_off[k];
   }
 }
 
@@ -844,7 +868,7 @@ TEST(ProceduralParamsTest, OffVsOnDeterministicExactParamsAllSynapses) {
     sub_on.reference_mean = (num_t)0.08;
     sub_off.subtract_symmetry_point = false;
     sub_on.subtract_symmetry_point = false;
-    OneSidedRPUDeviceMetaParameter<num_t> dp_off(sub_off, 1), dp_on(sub_on, 1);
+    OneSidedRPUDeviceMetaParameter<num_t> dp_off(sub_off, 2), dp_on(sub_on, 2);
     dp_off.copy_inverted = true;
     dp_on.copy_inverted = true;
     dp_off.refresh_every = 0;
@@ -863,7 +887,7 @@ TEST(ProceduralParamsTest, OffVsOnDeterministicExactParamsAllSynapses) {
     sub_on.ls_decrease_up_dtod = (num_t)0.0;
     sub_off.ls_decrease_down_dtod = (num_t)0.0;
     sub_on.ls_decrease_down_dtod = (num_t)0.0;
-    OneSidedRPUDeviceMetaParameter<num_t> dp_off(sub_off, 1), dp_on(sub_on, 1);
+    OneSidedRPUDeviceMetaParameter<num_t> dp_off(sub_off, 2), dp_on(sub_on, 2);
     dp_off.copy_inverted = true;
     dp_on.copy_inverted = true;
     dp_off.refresh_every = 0;
@@ -906,14 +930,20 @@ TEST(ProceduralParamsTest, OffVsOnDistributionParityAndSeedDeterminism) {
     dp_on.reference_std = (num_t)0.04;
     dp_off.subtract_symmetry_point = true;
     dp_on.subtract_symmetry_point = true;
-    compareOffVsOnDistributions(dp_off, dp_on, "SoftBoundsReference_FullDtod_SubSP");
+    // SoftBoundsReference scales bounds by 1/|1 + slope_dtod * N(0,1)| on all cols incl. bias
+    compareOffVsOnDistributions(dp_off, dp_on, "SoftBoundsReference_FullDtod_SubSP", false);
   }
 
   // 3. LinearStep with slope dtod and actual-bound reference
+  //    (use bound dtod=0.15 so 1/w_bound avoids the infinite-variance Cauchy pole near 0)
   {
     LinearStepRPUDeviceMetaParameter<num_t> dp_off, dp_on;
     configureCommonPulsedParams(dp_off, ProceduralParamsMode::Off, 44);
     configureCommonPulsedParams(dp_on, ProceduralParamsMode::On, 44);
+    dp_off.w_max_dtod = (num_t)0.15;
+    dp_on.w_max_dtod = (num_t)0.15;
+    dp_off.w_min_dtod = (num_t)0.15;
+    dp_on.w_min_dtod = (num_t)0.15;
     dp_off.ls_decrease_up = (num_t)0.7;
     dp_on.ls_decrease_up = (num_t)0.7;
     dp_off.ls_decrease_down = (num_t)0.6;

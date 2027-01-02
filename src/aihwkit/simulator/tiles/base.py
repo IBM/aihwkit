@@ -24,7 +24,7 @@ from aihwkit.exceptions import TileError
 from aihwkit.simulator.parameters.mapping import MappingParameter
 from aihwkit.simulator.parameters.base import RPUConfigGeneric
 from aihwkit.simulator.parameters.runtime import RuntimeParameter
-from aihwkit.simulator.parameters.enums import RPUDataType
+from aihwkit.simulator.parameters.enums import ProceduralParamsMode, RPUDataType
 from aihwkit.optim.context import AnalogContext
 
 
@@ -757,6 +757,21 @@ class SimulatorTileWrapper:
             self.rpu_config = rpu_config
             self.__dict__.update(current_dict)
 
+            if hidden_parameters is not None and not isinstance(hidden_parameters, Tensor):
+                hidden_parameters = from_numpy(array(hidden_parameters))
+
+            if (
+                hidden_parameters is not None
+                and hidden_parameters.numel() > 0
+                and hasattr(self.rpu_config, "runtime")
+                and hasattr(self.rpu_config.runtime, "procedural_params")
+                and self.rpu_config.runtime.procedural_params != ProceduralParamsMode.OFF
+            ):
+                # Checkpoint carries explicit stored device parameters: switch to OFF mode
+                # before recreating the tile so those exact values are loaded cleanly.
+                self.rpu_config = deepcopy(self.rpu_config)
+                self.rpu_config.runtime.procedural_params = ProceduralParamsMode.OFF
+
             # recreate attributes not saved
             # always first create on CPU
             x_size = self.in_size + 1 if self.analog_bias else self.in_size
@@ -801,8 +816,6 @@ class SimulatorTileWrapper:
                         hidden_weights = from_numpy(array(hidden_weights))
                     self.tile.set_hidden_weights(hidden_weights)
             else:
-                if not isinstance(hidden_parameters, Tensor):
-                    hidden_parameters = from_numpy(array(hidden_parameters))
                 self.tile.set_hidden_parameters(hidden_parameters)
                 self.tile.set_weights(weights)
                 self._copy_weights_to_shared_tensors(weights)
