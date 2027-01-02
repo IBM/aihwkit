@@ -1,4 +1,0 @@
-==PROF== Connected to process 536560 (/home/EU/chraschm/.pyenv/versions/3.12.10/bin/python3.12)
-==PROF== Profiling "kernelUpdateWBatchSharedWeightOutputFunctor": 0%....50%....100% - 45 passes
-==PROF== Trying to shutdown target application
-==PROF== Report: /tmp/ncu_change3.ncu-repz
