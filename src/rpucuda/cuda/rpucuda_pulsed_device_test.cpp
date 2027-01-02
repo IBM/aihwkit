@@ -823,7 +823,8 @@ TEST(RPUDeviceLazyParamsAndRNGTest, SetGetDeviceParameterPropagationAndLazyDecay
     ASSERT_NEAR(w_gpu[i], (num_t)0.5, (num_t)1e-5);
   }
 
-  // Verify copy constructor preserves lazy-allocated dev_decay_scale_
+  // Verify RPUCudaPulsed copy constructor AND PulsedRPUDeviceCuda copy constructor (clone)
+  // preserve lazy-allocated dev_decay_scale_ and dev_reset_bias_
   RPUCudaPulsed<num_t> cuda_copy(cuda_layer);
   cuda_copy.decayWeights(false);
   context->synchronize();
@@ -831,6 +832,18 @@ TEST(RPUDeviceLazyParamsAndRNGTest, SetGetDeviceParameterPropagationAndLazyDecay
   cuda_copy.getWeights(w_copy.data());
   for (int i = 0; i < size; i++) {
     ASSERT_NEAR(w_copy[i], (num_t)0.35, (num_t)1e-5); // (0.5 - 0.2) * 0.5 + 0.2 = 0.35
+  }
+
+  auto dev_cuda = AbstractRPUDeviceCuda<num_t>::createFromUnique(context, cpu_layer.getRPUDevice());
+  auto dev_cuda_copy = std::unique_ptr<AbstractRPUDeviceCuda<num_t>>(dev_cuda->clone());
+  CudaArray<num_t> dev_w_clone(context, size);
+  dev_w_clone.setConst((num_t)0.5);
+  dev_cuda_copy->decayWeights(dev_w_clone.getData(), false);
+  context->synchronize();
+  std::vector<num_t> w_clone(size);
+  dev_w_clone.copyTo(w_clone);
+  for (int i = 0; i < size; i++) {
+    ASSERT_NEAR(w_clone[i], (num_t)0.35, (num_t)1e-5);
   }
 
   // 3. Reset decay_scales back to 1.0 and reset_bias to 0.0 -> frees lazy arrays cleanly

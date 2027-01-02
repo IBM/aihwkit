@@ -95,10 +95,14 @@ template <typename T> RPUCudaSimple<T>::~RPUCudaSimple() {
 template <typename T>
 RPUCudaSimple<T>::RPUCudaSimple(const RPUCudaSimple<T> &other) : RPUSimple<T>(other) {
   other.context_->synchronizeContext();
-  this->initialize(other.context_); // private
 
-  // note: CUDA event/stream logic should be unique. It is only copied if already shared
-  internal_context_ = RPU::make_unique<CudaContext>(*other.internal_context_);
+  // note: CUDA event/stream logic should be unique. It is only copied if already owned
+  if (other.internal_context_) {
+    internal_context_ = RPU::make_unique<CudaContext>(*other.internal_context_);
+    this->initialize(&*internal_context_); // private
+  } else {
+    this->initialize(other.context_); // private
+  }
 
   if (other.dev_weights_) {
     dev_weights_->assign(*other.dev_weights_);

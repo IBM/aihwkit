@@ -108,8 +108,8 @@ RPUCudaPulsed<T>::RPUCudaPulsed(const RPUCudaPulsed<T> &other) : RPUCudaSimple<T
   // pwu etc. They get reconstructed. We only copy construct the
   // RPU_PULSED_, since all relevant parameters are set there, and
   // copy it to GPU
-  if (up_pwu_ != nullptr) { // check whether it is initialized
-    initialize();           // private
+  if (other.up_pwu_ != nullptr) { // check whether it is initialized
+    initialize();                 // private
   }
   par_ = other.par_;
 
