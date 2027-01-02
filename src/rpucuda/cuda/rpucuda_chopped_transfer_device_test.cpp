@@ -6,7 +6,7 @@
 
 #include "cuda_util.h"
 #include "rpu_pulsed.h"
-#include "rpu_softbounds_device.h"
+#include "rpu_linearstep_device.h"
 #include "rpucuda_chopped_transfer_device.h"
 #include "rpucuda_constantstep_device.h"
 #include "rpucuda_pulsed.h"
