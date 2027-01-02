@@ -211,7 +211,7 @@ class AnalogTile(TileModule, TileWithPeriphery, RPUCudaSimulatorTileWrapper):
             device_parameter, "set_procedural_params_mode"
         ):
             device_parameter.set_procedural_params_mode(
-                rpu_config.runtime.get_procedural_params_mode()
+                rpu_config.runtime.get_procedural_params_binding()
             )
 
         return meta_parameter.create_array(x_size, d_size, device_parameter)
@@ -278,7 +278,7 @@ class AnalogTileWithoutPeriphery(TileModule, BaseTile, RPUCudaSimulatorTileWrapp
             device_parameter, "set_procedural_params_mode"
         ):
             device_parameter.set_procedural_params_mode(
-                rpu_config.runtime.get_procedural_params_mode()
+                rpu_config.runtime.get_procedural_params_binding()
             )
 
         return meta_parameter.create_array(x_size, d_size, device_parameter)

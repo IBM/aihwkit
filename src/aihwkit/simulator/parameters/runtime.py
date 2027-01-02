@@ -10,10 +10,11 @@
 """Runtime parameters for settings at simulation time."""
 
 from dataclasses import dataclass
-from typing import Union
+from typing import Any
 from aihwkit.exceptions import ConfigError
+from aihwkit.simulator import rpu_base
 from .helpers import _PrintableMixin
-from .enums import RPUDataType
+from .enums import ProceduralParamsMode, RPUDataType
 
 
 @dataclass
@@ -60,37 +61,20 @@ class RuntimeParameter(_PrintableMixin):
        Only for in case tiles are simulated with RPUCuda library.
     """
 
-    procedural_params: Union[bool, str] = False
+    procedural_params: ProceduralParamsMode = ProceduralParamsMode.OFF
     """Generate static device-to-device (D2D) parameters on the fly using a
     counter-based PRNG (Philox4x32-7) instead of storing per-weight arrays in
     host RAM and GPU VRAM.
 
-    Supported values:
-       - ``False`` or ``"off"`` (default): Store per-weight parameter arrays
-         explicitly (legacy behavior).
-       - ``True`` or ``"on"``: Strictly procedural; avoids allocating static D2D
-         parameter arrays and raises an error if ``set_hidden_parameters`` is
-         called or if a device does not support procedural mode.
-       - ``"auto"``: Start procedurally for all supported devices; automatically
-         materialize stored parameter arrays if ``set_hidden_parameters`` is
-         called with user-defined values, and fall back to stored mode for
-         devices that do not support procedural generation.
+    See :class:`ProceduralParamsMode` for supported modes (``OFF``, ``ON``,
+    and ``AUTO``).
     """
 
-    def get_procedural_params_mode(self) -> int:
-        """Return integer ProceduralParamsMode enum value (0=Off, 1=On, 2=Auto)."""
-        val = self.procedural_params
-        if isinstance(val, bool):
-            return 1 if val else 0
-        if isinstance(val, str):
-            low = val.lower()
-            if low == "off":
-                return 0
-            if low == "on":
-                return 1
-            if low == "auto":
-                return 2
-        raise ConfigError(
-            f"Invalid runtime.procedural_params value '{val}'. "
-            "Expected False, True, 'off', 'on', or 'auto'."
-        )
+    def get_procedural_params_binding(self) -> Any:
+        """Return the C++ ``rpu_base.devices.ProceduralParamsMode`` enum value."""
+        if not isinstance(self.procedural_params, ProceduralParamsMode):
+            raise ConfigError(
+                f"Invalid runtime.procedural_params value '{self.procedural_params}'. "
+                "Expected a ProceduralParamsMode enum value (OFF, ON, or AUTO)."
+            )
+        return getattr(rpu_base.devices.ProceduralParamsMode, self.procedural_params.value)

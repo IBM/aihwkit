@@ -32,12 +32,14 @@ from aihwkit.simulator.configs import (
     UnitCellRPUConfig,
 )
 from aihwkit.simulator.configs.compounds import DynamicTransferCompound
-from aihwkit.simulator.parameters.enums import PulseType
+from aihwkit.simulator.parameters.enums import ProceduralParamsMode, PulseType
+from aihwkit.simulator.rpu_base import cuda as rpu_cuda
 
-DEVICES = ["cpu", "cuda"] if cuda_is_available() else ["cpu"]
+HAS_CUDA = cuda_is_available() and rpu_cuda.is_compiled()
+DEVICES = ["cpu", "cuda"] if HAS_CUDA else ["cpu"]
 
 
-def _make_config(device_cfg, procedural_params="on"):
+def _make_config(device_cfg, procedural_params=ProceduralParamsMode.ON):
     if isinstance(device_cfg, (OneSidedUnitCell, TransferCompound, DynamicTransferCompound)):
         cfg = UnitCellRPUConfig(device=device_cfg)
     else:
@@ -53,14 +55,14 @@ def _make_config(device_cfg, procedural_params="on"):
 
 
 def test_invalid_procedural_params_raises():
-    """Invalid runtime.procedural_params string raises ConfigError."""
+    """Invalid runtime.procedural_params value raises ConfigError."""
     cfg = SingleRPUConfig(device=ConstantStepDevice())
-    cfg.runtime.procedural_params = "bogus"
+    cfg.runtime.procedural_params = "bogus"  # type: ignore[assignment]
     with raises(ConfigError):
         AnalogLinear(4, 3, bias=False, rpu_config=cfg)
 
 
-@mark.parametrize("mode", [True, "on", "auto"])
+@mark.parametrize("mode", [ProceduralParamsMode.ON, ProceduralParamsMode.AUTO])
 @mark.parametrize(
     "device_factory",
     [
@@ -73,8 +75,8 @@ def test_invalid_procedural_params_raises():
         lambda: ExpStepDevice(dw_min_std=0.0, construction_seed=15),
         lambda: PiecewiseStepDevice(
             dw_min_std=0.0,
-            piecewise_up_vec=[1.2, 1.0, 0.8],
-            piecewise_down_vec=[0.8, 1.0, 1.2],
+            piecewise_up=[1.2, 1.0, 0.8],
+            piecewise_down=[0.8, 1.0, 1.2],
             construction_seed=16,
         ),
     ],
@@ -89,7 +91,7 @@ def test_procedural_readback_and_cpu_cuda_parity(mode, device_factory):
     params_cpu = tile_cpu.get_hidden_parameters()
     assert len(params_cpu) > 0
 
-    if not cuda_is_available():
+    if not HAS_CUDA:
         return
 
     layer_cuda = deepcopy(layer_cpu).cuda()
@@ -125,8 +127,10 @@ def test_procedural_readback_and_cpu_cuda_parity(mode, device_factory):
 @mark.parametrize("device", DEVICES)
 def test_strict_on_rejects_set_and_auto_materializes(device):
     """procedural_params=True rejects mutation; 'auto' materializes cleanly on mutation."""
-    # Strict True: rejects set_hidden_parameters
-    cfg_on = _make_config(SoftBoundsReferenceDevice(dw_min_std=0.0), procedural_params=True)
+    # Strict ON: rejects set_hidden_parameters
+    cfg_on = _make_config(
+        SoftBoundsReferenceDevice(dw_min_std=0.0), procedural_params=ProceduralParamsMode.ON
+    )
     layer_on = AnalogLinear(6, 5, bias=False, rpu_config=cfg_on).to(device)
     tile_on = next(layer_on.analog_tiles())
     assert tile_on.tile.has_procedural_params()
@@ -135,19 +139,19 @@ def test_strict_on_rejects_set_and_auto_materializes(device):
         tile_on.set_hidden_parameters(params)
     assert tile_on.tile.has_procedural_params()
 
-    # Unsupported device: True raises, "auto" falls back to stored
-    cfg_pow_on = _make_config(PowStepDevice(), procedural_params=True)
+    # Unsupported device: ON raises, AUTO falls back to stored
+    cfg_pow_on = _make_config(PowStepDevice(), procedural_params=ProceduralParamsMode.ON)
     with raises(RuntimeError):
         AnalogLinear(6, 5, bias=False, rpu_config=cfg_pow_on)
 
-    cfg_pow_auto = _make_config(PowStepDevice(), procedural_params="auto")
+    cfg_pow_auto = _make_config(PowStepDevice(), procedural_params=ProceduralParamsMode.AUTO)
     layer_pow = AnalogLinear(6, 5, bias=False, rpu_config=cfg_pow_auto).to(device)
     assert not next(layer_pow.analog_tiles()).tile.has_procedural_params()
 
     # Auto mode: starts procedural, runs updates, materializes on set_hidden_parameters
     cfg_auto = _make_config(
         SoftBoundsReferenceDevice(dw_min_std=0.0, subtract_symmetry_point=False),
-        procedural_params="auto",
+        procedural_params=ProceduralParamsMode.AUTO,
     )
     layer = AnalogLinear(6, 5, bias=False, rpu_config=cfg_auto).to(device)
     tile = next(layer.analog_tiles())
@@ -190,11 +194,11 @@ def test_checkpoint_deepcopy_and_device_roundtrip(device, compound_kind):
     """state_dict, deepcopy, and cpu/cuda moves stay procedural and match trajectories."""
     sub = SoftBoundsReferenceDevice(dw_min_std=0.0, subtract_symmetry_point=True)
     if compound_kind == "single":
-        cfg = _make_config(sub, procedural_params="auto")
+        cfg = _make_config(sub, procedural_params=ProceduralParamsMode.AUTO)
     elif compound_kind == "onesided":
         cfg = _make_config(
             OneSidedUnitCell(unit_cell_devices=[sub], copy_inverted=True),
-            procedural_params="auto",
+            procedural_params=ProceduralParamsMode.AUTO,
         )
     else:
         comp = DynamicTransferCompound(
@@ -209,7 +213,7 @@ def test_checkpoint_deepcopy_and_device_roundtrip(device, compound_kind):
         comp.transfer_forward.is_perfect = True
         comp.transfer_update.pulse_type = PulseType.DETERMINISTIC_IMPLICIT
         comp.transfer_update.desired_bl = 15
-        cfg = _make_config(comp, procedural_params="auto")
+        cfg = _make_config(comp, procedural_params=ProceduralParamsMode.AUTO)
 
     manual_seed(123)
     layer = AnalogLinear(9, 7, bias=False, rpu_config=cfg).to(device)
@@ -264,14 +268,14 @@ def test_checkpoint_deepcopy_and_device_roundtrip(device, compound_kind):
     assert allclose(layer.get_weights()[0], layer_loaded.get_weights()[0], atol=1e-5)
 
 
-@mark.skipif(not cuda_is_available(), reason="CUDA required for GPU VRAM savings check")
+@mark.skipif(not HAS_CUDA, reason="CUDA-compiled aihwkit required for GPU VRAM savings check")
 def test_cuda_vram_savings_agad():
     """Procedural mode substantially reduces CUDA VRAM for large AGAD layers."""
     sub = SoftBoundsReferenceDevice(subtract_symmetry_point=True)
     comp = DynamicTransferCompound(unit_cell_devices=[sub, deepcopy(sub)])
 
-    cfg_stored = _make_config(deepcopy(comp), procedural_params=False)
-    cfg_proc = _make_config(deepcopy(comp), procedural_params="auto")
+    cfg_stored = _make_config(deepcopy(comp), procedural_params=ProceduralParamsMode.OFF)
+    cfg_proc = _make_config(deepcopy(comp), procedural_params=ProceduralParamsMode.AUTO)
 
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
@@ -342,12 +346,16 @@ def test_off_vs_on_params_exact_distributions_and_exported_parity(device):
     ]
     for factory in synapse_factories:
         tile_off = next(
-            AnalogLinear(9, 7, bias=True, rpu_config=_make_config(factory(), False))
+            AnalogLinear(
+                9, 7, bias=True, rpu_config=_make_config(factory(), ProceduralParamsMode.OFF)
+            )
             .to(device)
             .analog_tiles()
         )
         tile_on = next(
-            AnalogLinear(9, 7, bias=True, rpu_config=_make_config(factory(), True))
+            AnalogLinear(
+                9, 7, bias=True, rpu_config=_make_config(factory(), ProceduralParamsMode.ON)
+            )
             .to(device)
             .analog_tiles()
         )
@@ -381,17 +389,32 @@ def test_off_vs_on_params_exact_distributions_and_exported_parity(device):
         construction_seed=123,
     )
     t_off = next(
-        AnalogLinear(128, 128, bias=False, rpu_config=_make_config(deepcopy(dist_dev), False))
+        AnalogLinear(
+            128,
+            128,
+            bias=False,
+            rpu_config=_make_config(deepcopy(dist_dev), ProceduralParamsMode.OFF),
+        )
         .to(device)
         .analog_tiles()
     )
     t_on = next(
-        AnalogLinear(128, 128, bias=False, rpu_config=_make_config(deepcopy(dist_dev), True))
+        AnalogLinear(
+            128,
+            128,
+            bias=False,
+            rpu_config=_make_config(deepcopy(dist_dev), ProceduralParamsMode.ON),
+        )
         .to(device)
         .analog_tiles()
     )
     t_on_same = next(
-        AnalogLinear(128, 128, bias=False, rpu_config=_make_config(deepcopy(dist_dev), True))
+        AnalogLinear(
+            128,
+            128,
+            bias=False,
+            rpu_config=_make_config(deepcopy(dist_dev), ProceduralParamsMode.ON),
+        )
         .to(device)
         .analog_tiles()
     )
@@ -407,12 +430,12 @@ def test_off_vs_on_params_exact_distributions_and_exported_parity(device):
 
     # 3. Export ON params into OFF tile -> identical updates and aux ops
     manual_seed(7)
-    l_on = AnalogLinear(11, 9, bias=False, rpu_config=_make_config(deepcopy(dist_dev), True)).to(
-        device
-    )
-    l_off = AnalogLinear(11, 9, bias=False, rpu_config=_make_config(deepcopy(dist_dev), False)).to(
-        device
-    )
+    l_on = AnalogLinear(
+        11, 9, bias=False, rpu_config=_make_config(deepcopy(dist_dev), ProceduralParamsMode.ON)
+    ).to(device)
+    l_off = AnalogLinear(
+        11, 9, bias=False, rpu_config=_make_config(deepcopy(dist_dev), ProceduralParamsMode.OFF)
+    ).to(device)
     tile_on = next(l_on.analog_tiles())
     tile_off = next(l_off.analog_tiles())
     tile_off.set_hidden_parameters(tile_on.get_hidden_parameters())

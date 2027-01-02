@@ -354,6 +354,30 @@ class AnalogMVType(Enum):
     """
 
 
+class ProceduralParamsMode(Enum):
+    """Mode for procedural on-the-fly generation of static device parameters."""
+
+    OFF = "Off"
+    """Store per-weight static D2D parameter arrays explicitly (default)."""
+
+    ON = "On"
+    """Strictly generate static D2D parameters procedurally on the fly.
+
+    Avoids allocating static D2D parameter arrays in host RAM and GPU VRAM.
+    Raises an error if ``set_hidden_parameters`` is called or if a device
+    does not support procedural parameter generation.
+    """
+
+    AUTO = "Auto"
+    """Start procedurally for all supported devices and materialize on demand.
+
+    Automatically materializes stored parameter arrays if
+    ``set_hidden_parameters`` is called with user-defined values, and falls
+    back to stored arrays for devices that do not support procedural
+    generation.
+    """
+
+
 # legacy
 class CountLRFeedbackPolicy(Enum):
     """Depreciated. Legacy."""

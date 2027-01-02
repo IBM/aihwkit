@@ -4,6 +4,7 @@
  * Licensed under the MIT license. See LICENSE file in the project root for details.
  */
 
+#include "procedural_param_gen.h"
 #include "rpu_base.h"
 #include "rpu_dynamic_transfer_device.h"
 #include "rpu_forward_backward_pass.h"
@@ -89,4 +90,9 @@ void declare_utils(py::module &m_devices, py::module &m_tiles) {
       .value("OnePass", RPU::AnalogMVType::OnePass)
       .value("PosNegSeparate", RPU::AnalogMVType::PosNegSeparate)
       .value("PosNegSeparateDigitalSum", RPU::AnalogMVType::PosNegSeparateDigitalSum);
+
+  py::enum_<RPU::ProceduralParamsMode>(m_devices, "ProceduralParamsMode")
+      .value("Off", RPU::ProceduralParamsMode::Off)
+      .value("On", RPU::ProceduralParamsMode::On)
+      .value("Auto", RPU::ProceduralParamsMode::Auto);
 };

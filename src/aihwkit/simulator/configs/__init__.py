@@ -30,6 +30,7 @@ from aihwkit.simulator.parameters.enums import (
     WeightRemapType,
     VectorUnitCellUpdatePolicy,
     AnalogMVType,
+    ProceduralParamsMode,
     CountLRFeedbackPolicy,
 )
 from .devices import (
